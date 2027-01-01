@@ -2008,6 +2008,13 @@ TEST_CASE("edit: a byte that several encodings have is Windows-1252's only where
              "\223never closed",
              "never opened\224",
              "wait\205", // … or à: no byte says which
+             // The second review's, each taken for Western before.
+             "label = \"100\211~\"",                     // Shift-JIS, yen
+             "fmt = \"%Y\304\352%m\324\302%d\310\325\"", // GBK, year month day
+             "\"5\277\351\"",                            // GBK, yuan again
+             "\"100\277\370\"",                          // EUC-KR, won
+             "rem Det \204r s\206 i v\206r milj\224",    // är så i vår miljö
+             "rem Det \204r en milj\224",                // „r en milj”, or är en miljö
          }) {
         CAPTURE(other);
         CHECK(charset_of(other) == Charset::unknown);
@@ -2023,12 +2030,45 @@ TEST_CASE("edit: a byte that several encodings have is Windows-1252's only where
              "\204Was?\223 (\202ja\221)",
              "\213a\233, \221so\222",
              "\223Well\205\224, c\234ur, \214uvre, Acme\231",
+             // The second review's, each unknown before for the one sign that is not sure.
+             "\223Well\224 \227 don\222t stop\227ever",
+             "don\222t stop\227now",
+             "It\222s 5 o\222clock",
+             "the 1990\222s",
+             "Don\222t get \222em",
+             "\223He said \221no\222 to me.\224",
+             "\223One.\n\n\223Two.\224",
+             "It\222s C++\222s fault",
+             "Han sa \224ja\224 till mig, 5 \200",
+             "foto\222s van zo\222n huis, \222s avonds",
+             "Le c\234ur d\222\214dipe",
+             "\223a\224\227\223b\224",
+             "\223Foo\224\222s",
+             "It\222s fine. It\222s \223open.",
+             "I\222ll go, we\222re late, I\222ve seen it",
+             "L\222utilisateur a cr\351\351 l\222acc\350s", // créé, accès
          }) {
         CAPTURE(it);
         CHECK(charset_of(it) == Charset::windows1252);
     }
-    CHECK(charset_of("caf\351") == Charset::latin1);
+    for (const std::string_view it : {
+             "caf\351",
+             "L'\351t\351 \340 No\353l",
+             "cr\351\351, \253caf\351\273, \253\300 table\273", // créé, «café», «À table»
+             "s\374\337, a\347\365es",                          // süß, ações
+         }) {
+        CAPTURE(it);
+        CHECK(charset_of(it) == Charset::latin1);
+    }
     CHECK(charset_of("don\u2019t") == Charset::utf8);
+    // Its mark at the start says UTF-8, whatever is broken behind it.
+    CHECK(charset_of("\357\273\277caf\351 caf\351") == Charset::utf8);
+    CHECK(charset_of("\357\273caf\351 caf\351") != Charset::utf8);
+    lol::tools::CharsetScan scan;
+    for (const std::string_view piece : {"\357", "\273\277c", "af\351 caf\351"}) {
+        scan.feed(piece);
+    }
+    CHECK(scan.result() == Charset::utf8);
 }
 
 TEST_CASE("edit: a refusal names the character, and a success the encoding", "[tools][edit]") {
@@ -2066,4 +2106,103 @@ TEST_CASE("edit: of several files the one that cannot hold the text is left out 
     CHECK(has(r.content, "left out, 1 matches: edit 1: new has \u20ac, and "));
     CHECK(slurp(h.dir, "a.txt") == "\u20ac\n");
     CHECK(slurp(h.dir, "b.txt") == "caf\xE9 price\n");
+}
+
+TEST_CASE("edit: a file that begins with UTF-8's mark takes UTF-8", "[tools][edit]") {
+    // Failure first: two broken bytes in it made it Latin-1, and the é went in as that.
+    for (const bool replaces : {false, true}) {
+        CAPTURE(replaces);
+        ToolHarness h;
+        const auto p = put(h.dir,
+                           "a.txt",
+                           "\xEF\xBB\xBF"
+                           "change me\ncaf\xE9 caf\xE9\n");
+        auto args = one_edit(p, "change me", "\u00e9");
+        if (replaces) {
+            args.erase("path");
+            args["paths"] = "*.txt";
+        } else {
+            read_it(h, p);
+        }
+        const auto r = h.call(lol::tools::edit_tool(), args);
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        CHECK(slurp(h.dir, "a.txt") == "\xEF\xBB\xBF\u00e9\ncaf\xE9 caf\xE9\n");
+    }
+}
+
+TEST_CASE("edit: an old that the file's encoding cannot hold is not in the file", "[tools][edit]") {
+    // Failure first: a Cyrillic а is the two bytes of `Ð°`, and took their place.
+    const std::string was = "caf\xE9 caf\xE9\n\xD0\xB0 said \"so\"\n";
+    for (const bool big : {false, true}) {
+        for (const bool replaces : {false, true}) {
+            CAPTURE(big, replaces);
+            ToolHarness h;
+            const auto text = was + (big ? std::string(6UZ * 1024 * 1024, '.') + "\n" : "");
+            const auto p = put(h.dir, "a.txt", text);
+            auto args = one_edit(p, "\u0430", "x");
+            if (replaces) {
+                args.erase("path");
+                args["paths"] = "*.txt";
+            } else if (!big) {
+                read_it(h, p);
+            }
+            const auto r = h.call(lol::tools::edit_tool(), args);
+            INFO(r.content);
+            CHECK(r.is_error);
+            CHECK((slurp(h.dir, "a.txt") == text));
+        }
+    }
+    // On no looser rung either, where the line has more than its quotes otherwise.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", was);
+    read_it(h, p);
+    const auto edit = [&h, &p](std::string_view old) {
+        return h.call(lol::tools::edit_tool(), one_edit(p, old, "x"));
+    };
+    CHECK(edit("\u0430 said \u201cso\u201d").is_error);
+    CHECK(edit("  \u0430 said \"so\"\n").is_error);
+    CHECK(slurp(h.dir, "a.txt") == was);
+    // Curly quotes stand for the file's own, as in any other file.
+    const auto quoted = edit("said \u201cso\u201d");
+    INFO(quoted.content);
+    CHECK_FALSE(quoted.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "caf\xE9 caf\xE9\n\xD0\xB0 x\n");
+}
+
+TEST_CASE("edit: XML-unescaping writes ASCII alone, into a file of any encoding", "[tools][edit]") {
+    // Only `<`, `>`, `&`, quotes and a line break are unescaped: no other character comes of it
+    // behind the look at the encoding.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "caf\xE9\n<x>\n<y>\n");
+    read_it(h, p);
+    for (const auto& [old, with] : {std::pair{"&lt;x&gt;", "&#233;"}, {"&lt;y&gt;", "&lt;z&gt;"}}) {
+        const auto r = h.call(lol::tools::edit_tool(), one_edit(p, old, with));
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+    }
+    CHECK(slurp(h.dir, "a.txt") == "caf\xE9\n&#233;\n<z>\n");
+}
+
+TEST_CASE("edit: a file that cannot hold a new is left out before its edits are put together",
+          "[tools][edit]") {
+    // Failure first: in the file that no edit goes into, two overlapped, and that ended the call.
+    for (const bool big : {false, true}) {
+        CAPTURE(big);
+        ToolHarness h;
+        const auto pad = big ? std::string(6UZ * 1024 * 1024, '.') + "\n" : std::string();
+        put(h.dir, "a.txt", "price\n");
+        put(h.dir, "b.txt", "caf\xE9 price\n" + pad);
+        const auto r = h.call(lol::tools::edit_tool(),
+                              {{"paths", "*.txt"},
+                               {"edits",
+                                json::array{{{"old", "price"}, {"new", "cost"}},
+                                            {{"old", "caf\u00e9 price"}, {"new", "\u20ac"}}}}});
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        CHECK(has(r.content, "1 replacements in 1 files"));
+        CHECK(has(r.content, "left out, 2 matches: edit 2: new has \u20ac, and "));
+        CHECK(slurp(h.dir, "a.txt") == "cost\n");
+        CHECK((slurp(h.dir, "b.txt") == "caf\xE9 price\n" + pad));
+    }
 }

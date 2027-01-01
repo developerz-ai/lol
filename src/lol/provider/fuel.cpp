@@ -665,8 +665,12 @@ void FuelGauge::update(std::string_view provider, FuelReading reading) {
 void FuelGauge::mark_exhausted(std::string_view provider,
                                std::string_view model,
                                SystemTime until,
-                               std::string accounts) {
+                               std::string accounts,
+                               std::optional<std::uint64_t> seen) {
     const std::scoped_lock lock(mutex_);
+    if (seen && *seen != asked_again_) {
+        return;
+    }
     spent_.insert_or_assign({std::string{provider}, std::string{model}},
                             Spent{.until = until, .accounts = std::move(accounts)});
 }

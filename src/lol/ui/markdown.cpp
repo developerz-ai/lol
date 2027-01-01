@@ -1213,6 +1213,19 @@ Blocks render_blocks(std::string_view markdown,
     return {.lines = r.take(), .list_end = r.list_end()};
 }
 
+// Where the next run of exactly `length` backticks starts, in `text` from `at` on: only that closes
+// a code span, a longer one does not.
+std::size_t find_ticks(std::string_view text, std::size_t at, std::size_t length) {
+    while ((at = text.find('`', at)) != std::string_view::npos) {
+        const auto end = std::min(text.find_first_not_of('`', at), text.size());
+        if (end - at == length) {
+            break;
+        }
+        at = end;
+    }
+    return at;
+}
+
 } // namespace
 
 std::string literal(std::string_view text) {
@@ -1230,12 +1243,12 @@ std::string literal(std::string_view text) {
         const auto end = std::min(text.find_first_of(" \n"), text.size());
         if (const auto open = text.find('`'); open < end) { // up to as many again, on its line
             const auto inside = std::min(text.find_first_not_of('`', open), text.size());
-            const auto ticks = text.substr(open, inside - open);
-            const auto close = text.substr(0, text.find('\n')).find(ticks, inside);
+            const auto ticks = inside - open;
+            const auto close = find_ticks(text.substr(0, text.find('\n')), inside, ticks);
             if (close != std::string_view::npos) {
                 add(text.substr(0, open));
-                out += text.substr(open, close + ticks.size() - open);
-                text.remove_prefix(close + ticks.size());
+                out += text.substr(open, close + ticks - open);
+                text.remove_prefix(close + ticks);
                 continue;
             }
         }

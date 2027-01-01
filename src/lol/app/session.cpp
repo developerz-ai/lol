@@ -760,19 +760,10 @@ std::expected<void, Error> Session::open_tools() {
             [this](std::string branch, std::string head, fs::path cwd) {
                 return only_here(*probe_shell_, std::move(cwd), std::move(branch), std::move(head));
             },
-        .merge_asked = [this,
-                        home = shared_git_dir(cwd_),
-                        by_model = config::process_env()("LOL_AGENT").has_value()](
-                           std::int64_t pr,
-                           const fs::path& cwd) -> std::optional<guards::MergeAsked> {
-            // `lol -p "merge #7 although it is red"` in the shell of another lol: its model's
-            // words. And #7 is that of the project, not of a checkout the model went to.
-            if (by_model || home.empty() || shared_git_dir(cwd) != home) {
-                return std::nullopt;
-            }
-            const std::scoped_lock lock(agent_mutex_);
-            return merges_asked_.of(pr);
-        },
+        .in_project =
+            [home = shared_git_dir(cwd_)](const fs::path& cwd) {
+                return !home.empty() && shared_git_dir(cwd) == home;
+            },
         .main_news = [this] { return main_tools_.toolbox->reminders("main"); },
         .blocking = blocking_.get_executor()});
 

@@ -242,6 +242,10 @@ public:
 
     virtual void on_text(std::string_view /*agent*/, std::string_view /*delta*/) {}
 
+    // lol's own lines under main's text, each name in them as it is: who renders text as markdown
+    // marks those up first (ui::literal).
+    virtual void on_lines_below(std::string_view text) { on_text("main", text); }
+
     virtual void on_tool(std::string_view /*agent*/, const provider::ToolCall& /*call*/) {}
 
     virtual void on_tool_result(std::string_view /*agent*/,

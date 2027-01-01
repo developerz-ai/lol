@@ -90,6 +90,8 @@ TEST_CASE("ui markdown: a name in a line of lol's own comes out as it is", "[ui]
           "New: a~b~c, x.c~, ~/app, app/[id](group)/page.tsx, [id]:x, a&amp;b, <b>, a\\*b\\*.",
           "- __tests__/a.js:1 test skipped (`it.skip`)",
           "- **/x.js: tests left out (*.spec.js), `a * b` and `c * d`",
+          "New: a`b``c and b.txt.", // a run of backticks is closed by one of its length alone
+          "New: x``y`z and b.txt.",
           "Stopped: grep -E '^__x__|*y*' `tick"}) {
         CAPTURE(line);
         const auto rows = render_markdown(literal(line), 200, Style{.color = false});

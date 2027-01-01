@@ -487,8 +487,60 @@ TEST_CASE("e2e: a name in a line of lol's own comes out as it is", "[e2e]") {
     repl.type("/goal make both");
     REQUIRE(repl.done());
     INFO(repl.rows());
-    CHECK(repl.rows().contains("Changed, not committed: __init__.py, pkg/__main__.py."));
+    const auto rows = repl.rows();
+    constexpr std::string_view kLine = "Changed, not committed: __init__.py, pkg/__main__.py.";
+    CHECK(rows.contains(kLine));
+    CHECK(rows.find("not committed") == rows.rfind("not committed")); // once
     CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: where nothing renders markdown a name has no marks around it", "[e2e]") {
+    // `Changed, not committed: `__init__.py`.` in a pipe: a script that takes the names from there
+    // took the backticks with them.
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"__init__.py","content":"x = 1\n"})"},
+                 Call{"t1", "write", R"({"path":"pkg/__main__.py","content":"x = 1\n"})"}},
+                {Say{report("MADE")}}});
+    model.judge({ScriptedModel::met()});
+    const auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    LolWorld world{(*provider)->base_url()};
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const TempDir link{"link"};
+    world.set("LOL_LINK=" + link.path().string());
+    constexpr std::string_view kLine = "\nChanged, not committed: __init__.py, pkg/__main__.py.";
+    const bool json = GENERATE(false, true);
+    CAPTURE(json);
+    const auto ran = world.run(repo->root(),
+                               json ? std::vector<std::string>{"-p", "--json", "make both"}
+                                    : std::vector<std::string>{"-p", "make both"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    if (!json) {
+        CHECK(ran->out.contains(kLine));
+    }
+    // The last event of a kind, main's.
+    const auto last = [](std::istream&& events, std::string_view kind, const char* field) {
+        std::string found;
+        for (std::string line; std::getline(events, line);) {
+            const auto event = boost::json::parse(line).as_object();
+            if (event.at("t").as_string() == kind) {
+                found = event.at(field).as_string();
+            }
+        }
+        return found;
+    };
+    if (json) {
+        CHECK(last(std::istringstream{ran->out}, "text", "delta").contains(kLine));
+        CHECK(last(std::istringstream{ran->out}, "done", "report").contains(kLine));
+    }
+    // The page that reads the link renders both, and shows what is the same once.
+    constexpr std::string_view kMarked =
+        "\nChanged, not committed: `__init__.py`, `pkg/__main__.py`.";
+    const auto page = link.path() / "events.jsonl";
+    CHECK(last(std::ifstream{page}, "text", "delta").contains(kMarked));
+    CHECK(last(std::ifstream{page}, "done", "report").contains(kMarked));
 }
 
 TEST_CASE("e2e: a run that is taken up again has its rules once", "[e2e]") {

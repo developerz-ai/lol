@@ -20,6 +20,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cstddef>
+#include <deque>
 #include <format>
 #include <functional>
 #include <optional>
@@ -255,6 +256,102 @@ TEST_CASE("router: a park ends when the user wants the model asked again, and a 
     REQUIRE(run(router->stream(hello(), sink)).has_value());
     CHECK(w.transport.requests.size() == 3);
     CHECK(w.listener.parks == std::vector<SystemTime>{first, later});
+}
+
+TEST_CASE("router: one answer to the user's line goes for every agent on the model",
+          "[provider][router]") {
+    // A hive on one model: whoever wakes after the first was refused anew has its answer, and
+    // sixteen questions would get the same one.
+    constexpr std::size_t kAgents = 16;
+    World w;
+    StandingClock clock;
+    w.transport.push_fixture("router/429-usage-limit.http"); // resetAt 13:00
+    std::size_t waits = 0;
+    clock.on_sleep = [&] {
+        if (++waits % kAgents != 0) {
+            return;
+        }
+        CHECK(w.transport.requests.size() == waits / kAgents); // of all of them together
+        if (waits == kAgents) {
+            w.transport.push(response(429,
+                                      R"({"error":{"message":"limit reached",)"
+                                      R"("resetAt":"2026-12-14T14:00:00Z"}})"));
+        } else {
+            for (std::size_t agent = 0; agent < kAgents; ++agent) {
+                w.transport.push_fixture("zai/text.sse");
+            }
+        }
+        w.gauge.ask_again();
+    };
+    boost::asio::io_context io;
+    std::deque<Router> routers; // one an agent, as a session has them, and one gauge
+    std::deque<RecordingSink> sinks;
+    std::size_t answered = 0;
+    for (std::size_t agent = 0; agent < kAgents; ++agent) {
+        auto router = Router::create({{&w.first, "glm"}},
+                                     {.clock = clock, .gauge = w.gauge, .listener = &w.listener});
+        REQUIRE(router.has_value());
+        routers.push_back(std::move(*router));
+        boost::asio::co_spawn(
+            io,
+            routers.back().stream(hello(), sinks.emplace_back()),
+            [&](const std::exception_ptr& failed, const std::expected<Message, Error>& reply) {
+                CHECK_FALSE(failed);
+                answered += reply.has_value() ? 1 : 0;
+            });
+    }
+    io.run();
+    CHECK(answered == kAgents);
+    CHECK(w.transport.requests.size() == 2 + kAgents);
+    std::vector<SystemTime> parks(kAgents, must(parse_rfc3339("2026-12-14T13:00:00Z")));
+    parks.insert(parks.end(), kAgents, must(parse_rfc3339("2026-12-14T14:00:00Z")));
+    CHECK(w.listener.parks == parks);
+}
+
+TEST_CASE("router: a refusal of what was asked before the user's line is no answer to it",
+          "[provider][router]") {
+    // They top up and type while a request is under way: its 429 is of the time before, and lol
+    // would wait an hour for a limit that is gone.
+    class Typed final : public Transport {
+    public:
+        Typed(FakeTransport& inner, FuelGauge& gauge) : inner_(inner), gauge_(gauge) {}
+
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        request(lol::net::Request request) override {
+            return inner_.request(std::move(request));
+        }
+
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        stream(lol::net::Request request, lol::net::OnChunk on_chunk) override {
+            auto reply = co_await inner_.stream(std::move(request), std::move(on_chunk));
+            if (inner_.requests.size() == 1) {
+                gauge_.ask_again();
+            }
+            co_return reply;
+        }
+
+    private:
+        FakeTransport& inner_;
+        FuelGauge& gauge_;
+    };
+
+    World w;
+    w.transport.push_fixture("router/429-usage-limit.http");
+    w.transport.push_fixture("zai/text.sse");
+    Typed typed{w.transport, w.gauge};
+    Provider provider{endpoint("zai"), {.transport = typed}};
+    auto router = w.router({{&provider, "glm"}});
+    RecordingSink sink;
+    auto request = hello();
+    SECTION("main") {
+    }
+    SECTION("a subagent, whose wait has an end") {
+        request.longest_park = std::chrono::minutes{30};
+    }
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    CHECK(w.transport.requests.size() == 2);
+    CHECK(w.clock.sleeps.empty());
+    CHECK(w.listener.parks.empty());
 }
 
 TEST_CASE("router: an Esc still ends a park that the user could have cut short",

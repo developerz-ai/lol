@@ -914,6 +914,9 @@ land(Rig& rig, std::vector<lol::provider::ToolCall> steps, std::vector<int> proo
     rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "it resumes"); });
     rig.tools.add("pr_write", [&rig](const auto& c, const auto&) {
         const auto pr = static_cast<int>(c.args.at("pr").as_int64());
+        if (c.args.contains("dir")) { // of another repository: none of this ledger's
+            return ok(c, std::format("PR #{} merged: merge sha fffffff (head 1a via squash)", pr));
+        }
         rig.ledger.upsert({.number = pr,
                            .base = rig.ledger.find(pr).value_or(PrEntry{.base = "main"}).base,
                            .state = "merged",
@@ -1127,6 +1130,22 @@ TEST_CASE("run: a check between two merges has to have seen those before it alon
     REQUIRE(git != asked.end());
     CHECK(git->contains("'0000007'"));
     CHECK_FALSE(git->contains("'0000046'"));
+}
+
+TEST_CASE("run: a merge of that number in another repository is none of this one's",
+          "[agent][run][judge]") {
+    Rig rig;
+    holds(rig, "g", "bin/check");
+    auto there = merges(9);
+    there.id = "m9-there";
+    there.args["dir"] = "/other";
+    (void)land(rig, {runs("t", "make test"), merges(7), merges(9), there, runs("g", "bin/check")});
+    const auto asked = rig.shell.commands();
+    const auto git = std::ranges::find_if(
+        asked, [](const std::string& c) { return c.starts_with("git merge-base"); });
+    REQUIRE(git != asked.end());
+    CHECK(git->contains("'0000009'"));
+    CHECK_FALSE(git->contains("fffffff"));
 }
 
 TEST_CASE("run: what failed behind a pipe makes no proof new again", "[agent][run][judge]") {

@@ -282,6 +282,81 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
 }
 
+TEST_CASE("run facts: pr and pr_write with a dir are about that repo's PRs", "[app][ledger]") {
+    // Failure first: #7 merged there was #7 merged here, and the plan's PR was landed.
+    const lol::test::TempDir dir;
+    const auto root = std::filesystem::canonical(dir.path()) / "repo";
+    for (const auto* const repo : {".", ".claude/worktrees/x", "../other"}) {
+        std::filesystem::create_directories(root / repo / ".git");
+    }
+    RunFacts facts{root};
+    facts.begin({.dir = "docs/plans/x", .open_prs = {7}}, {{.number = 7, .state = "open"}});
+    std::vector<int> merged;
+    facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    const auto others = [&facts] {
+        std::vector<std::string> out;
+        for (const auto& pr : facts.other_prs()) {
+            out.push_back(std::format("{}#{} {}", pr.repo, pr.number, pr.state));
+        }
+        return out;
+    };
+    using Names = std::vector<std::string>;
+    const auto there = (root / "../other").lexically_normal().string();
+    const auto status = [](std::string_view repo, std::string_view state) {
+        return std::format("verdict: {0} — so\npr: #7 ({0}) https://github.com/{1}/pull/7\nhead: "
+                           "abcdef0123456789abcdef0123456789abcdef01\n",
+                           state,
+                           repo);
+    };
+
+    // A look at one that is not this run's claims none of them.
+    ran(facts,
+        "main",
+        with_args("1", "pr", {{"pr", 7}, {"dir", there}}),
+        status("team/other", "MERGED"));
+    CHECK(others().empty());
+    ran(facts,
+        "main",
+        with_args("2", "pr_write", {{"action", "create"}, {"title", "t"}, {"dir", there}}),
+        "created PR #7 https://github.com/team/other/pull/7\nnext: …");
+    CHECK(others() == Names{"team/other#7 open"});
+    ran(facts,
+        "main",
+        with_args("3", "pr_write", {{"action", "merge"}, {"pr", 7}, {"dir", there}}),
+        "PR #7 merged: merge sha abc (head d1e2 via squash); branch deleted\n"
+        "https://github.com/team/other/pull/7");
+    CHECK(others() == Names{"team/other#7 merged"});
+    CHECK(merged.empty());
+    REQUIRE(facts.ledger().entries().size() == 1);
+    CHECK(facts.ledger().entries()[0].state == "open");
+    CHECK_FALSE(facts.plan().landed);
+
+    // One that a merge queue there took is merged once a look says so.
+    ran(facts,
+        "main",
+        with_args("4", "pr_write", {{"action", "create"}, {"title", "t"}, {"dir", there}}),
+        "created PR #8 https://github.com/team/other/pull/8\nnext: …");
+    ran(facts,
+        "main",
+        with_args("5", "pr", {{"pr", 8}, {"dir", there}}),
+        "verdict: merged — landed\npr: #8 (MERGED) https://github.com/team/other/pull/8\nhead: "
+        "a\n");
+    CHECK(others() == Names{"team/other#7 merged", "team/other#8 merged"});
+
+    // A worktree of this repo is this repo.
+    ran(facts,
+        "main",
+        with_args(
+            "6",
+            "pr_write",
+            {{"action", "merge"}, {"pr", 7}, {"dir", (root / ".claude/worktrees/x").string()}}),
+        "PR #7 merged: merge sha abc (head d1e2 via squash); branch deleted\n"
+        "https://github.com/o/r/pull/7");
+    CHECK(merged == std::vector<int>{7});
+    CHECK(others().size() == 2);
+    CHECK(facts.plan().landed);
+}
+
 TEST_CASE("run facts: a PR opened by a command left in the background is told once it has ended",
           "[app][ledger]") {
     RunFacts facts{"/repo"};
@@ -341,6 +416,18 @@ TEST_CASE("run facts: GitHub is asked once how an earlier lol's merge in the she
     CHECK(facts->plan().landed);
     look();
     CHECK(github.asked.size() == 1);
+
+    // And about one that the user may have merged at the prompt, with a command of their own.
+    facts->begin({.dir = "docs/plans/x", .open_prs = {7}}, {{.number = 7, .state = "open"}});
+    facts->user_ran("git status");
+    look();
+    CHECK(github.asked.size() == 1);
+    facts->user_ran("gh pr merge 7 --squash");
+    look();
+    CHECK(github.asked.size() == 2);
+    CHECK(merged == std::vector<int>{7, 7});
+    look();
+    CHECK(github.asked.size() == 2);
 }
 
 TEST_CASE("run facts: a review is of the head it started on, not of a later push",

@@ -2,7 +2,6 @@
 // out of quota that fails its check. What the merge starts on the base branch is in
 // forge_wait_test.cpp.
 
-#include "lol/guards/merge_asked.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 
@@ -393,188 +392,39 @@ TEST_CASE("a check out of quota is no CI when it is alone", "[tools][forge]") {
     CHECK(has(f.status(), "verdict: stalled"));
 }
 
-// ---- past what the user let pass ---------------------------------------------------------------
+// ---- what only the user merges past ------------------------------------------------------------
 
-namespace {
-
-// What the session answers when the user typed `line`.
-auto heard(std::string line) {
-    return [line = std::move(line)](std::int64_t pr, const std::filesystem::path&) {
-        lol::guards::MergesAsked user;
-        user.typed(line);
-        return user.of(pr);
-    };
-}
-
-json::value failing() {
-    auto v = json::parse(gh_fixture("status_failing.json"));
-    pr_of(v)["reviewThreads"] = {{"nodes", json::array{{{"isResolved", true}}}}};
-    return v;
-}
-
-} // namespace
-
-TEST_CASE("pr_write merge goes past a red check on the user's own word alone", "[tools][forge]") {
+TEST_CASE("pr_write merge goes past nothing, and names the user's own command", "[tools][forge]") {
     Land f;
-    f.now(failing());
-    f.h.services.merge_asked = heard("fix the average and merge it");
-    const auto refused = f.merge();
-    INFO(refused.content);
-    CHECK(refused.is_error);
-    CHECK(has(refused.content, "not merged: PR #12 is not green\n"));
-    CHECK(has(refused.content, "nothing else in it: `merge #12 although it is red`"));
-    CHECK(f.gh.count("pr merge") == 0);
-
-    f.h.services.merge_asked = heard("merge #13 although it is red");
-    CHECK(f.merge().is_error);
-    CHECK(f.gh.count("pr merge") == 0);
-
-    // The line it names, as typed.
-    f.h.services.merge_asked = heard("merge #12 although it is red");
-    const auto merged = f.merge();
-    INFO(merged.content);
-    CHECK_FALSE(merged.is_error);
-    CHECK(f.gh.count("pr merge 12 --squash --match-head-commit "
-                     "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
-    CHECK(f.gh.count("--admin") == 0);
-    CHECK(f.gh.count("pr update-branch") == 0);
-    CHECK(has(merged.content, "PR #12 merged (past: 1 failed: test; 1 running: lint): merge sha "));
-    CHECK(has(merged.content, "the user let that pass (\"merge #12 although it is red\")"));
-}
-
-TEST_CASE("pr_write merge goes past no more than the user named", "[tools][forge]") {
-    Land f;
-    auto both = json::parse(gh_fixture("status_failing.json")); // a thread is open as well
-    f.now(both);
-    f.h.services.merge_asked = heard("merge #12 although it is red");
-    const auto refused = f.merge();
-    INFO(refused.content);
-    CHECK(refused.is_error);
-    CHECK(has(refused.content, "is not all: 1 unresolved review thread(s)"));
-    CHECK(has(refused.content, "`merge #12 although it is red and its review is open`"));
-    CHECK(f.gh.count("pr merge") == 0);
-
-    auto open = green();
-    pr_of(open)["reviewThreads"] = {{"nodes", json::array{{{"isResolved", false}}}}};
-    f.now(open);
-    const auto thread = f.merge();
-    CHECK(thread.is_error);
-    f.h.services.merge_asked = {};
-    CHECK(has(f.merge().content, "`merge #12 although its review is open`"));
-    f.h.services.merge_asked = heard("merge #12 although its review is open");
-    const auto merged = f.merge();
-    INFO(merged.content);
-    CHECK_FALSE(merged.is_error);
-    CHECK(has(merged.content, "merged (past: 1 unresolved review thread(s)): merge sha "));
-
-    // A conflict or a draft no word gets past.
-    for (const auto& [key, value] :
-         {std::pair<std::string, json::value>{"mergeable", "CONFLICTING"},
-          std::pair<std::string, json::value>{"isDraft", true}}) {
-        CAPTURE(key);
-        Land g;
-        auto status = failing();
-        pr_of(status)[key] = value;
-        g.now(status);
-        g.h.services.merge_asked = heard("merge #12 although it is red");
-        const auto r = g.merge();
-        INFO(r.content);
-        CHECK(r.is_error);
-        CHECK(g.gh.count("pr merge") == 0);
-    }
-}
-
-TEST_CASE("pr_write merge tells all of what the user let pass", "[tools][forge]") {
-    Land f;
-    auto status =
-        json::parse(gh_fixture("status_failing.json")); // a check runs and a thread is open
-    pr_of(status)["reviewDecision"] = "CHANGES_REQUESTED";
-    pr_of(status)["latestReviews"] = {
-        {"nodes", json::array{{{"state", "CHANGES_REQUESTED"}, {"author", {{"login", "bob"}}}}}}};
-    f.now(status);
-    f.h.services.merge_asked = heard("merge #12 although it is red and its review is open");
-    const auto merged = f.merge();
-    INFO(merged.content);
-    CHECK_FALSE(merged.is_error);
-    CHECK(has(merged.content,
-              "merged (past: 1 failed: test; 1 unresolved review thread(s); 1 running: lint; bob "
-              "requested changes): merge sha "));
-    CHECK(has(merged.content, "say all of it in the report"));
-}
-
-TEST_CASE("pr_write merge: a review let pass leaves the checks their say on the base's tip",
-          "[tools][forge]") {
-    Land f;
-    auto open = green();
-    pr_of(open)["reviewThreads"] = {{"nodes", json::array{{{"isResolved", false}}}}};
-    SECTION("that GitHub says nothing about") {
-    }
-    SECTION("that GitHub holds the PR for") {
-        pr_of(open)["mergeStateStatus"] = "BEHIND";
-    }
-    f.now(open);
-    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "3\n", .err = {}});
-    f.gh.on({"pr update-branch"}, {.exit_code = 0, .out = "", .err = {}});
-    CHECK(has(f.merge().content, "`merge #12 although its review is open`")); // not "it is red"
-    for (const std::string_view line :
-         {"merge #12 although its review is open",
-          "merge #12 although it is red and its review is open"}) { // and nothing is red
-        CAPTURE(line);
-        f.h.services.merge_asked = heard(std::string{line});
-        const auto updated = f.merge();
-        INFO(updated.content);
-        CHECK(updated.is_error);
-        CHECK(has(updated.content, "main has 3 commit(s) that head a1b2c3d4e lacks"));
-        CHECK(has(updated.content, "Updated the branch to include them"));
-    }
-    CHECK(f.gh.count("pr update-branch") == 2);
-    CHECK(f.gh.count("pr merge") == 0);
-    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "0\n", .err = {}});
-    const auto merged = f.merge();
-    INFO(merged.content);
-    CHECK_FALSE(merged.is_error);
-    CHECK(has(merged.content, "merged (past: 1 unresolved review thread(s)): merge sha "));
-}
-
-TEST_CASE("pr_write merge: what still runs is not red, and is waited for", "[tools][forge]") {
-    Land f;
-    auto status = green();
-    checks_of(status).front().as_object()["status"] = "IN_PROGRESS";
-    checks_of(status).front().as_object()["conclusion"] = nullptr;
-    f.now(status);
-    f.h.services.merge_asked = heard("merge #12 although it is red");
-    const auto refused = f.merge();
-    INFO(refused.content);
-    CHECK(refused.is_error);
-    CHECK_FALSE(has(refused.content, "in it: `merge #12"));
-    CHECK(f.gh.count("pr merge") == 0);
-}
-
-TEST_CASE("pr_write merge past a required check takes an admin", "[tools][forge]") {
-    for (const bool admin : {false, true}) {
-        CAPTURE(admin);
-        Land f;
-        auto status = failing();
-        pr_of(status)["mergeStateStatus"] = "BLOCKED";
+    const auto failing = json::parse(gh_fixture("status_failing.json"));
+    auto talked = green();
+    pr_of(talked)["reviewThreads"] = {{"nodes", json::array{{{"isResolved", false}}}}};
+    for (const auto& status : {failing, talked}) {
         f.now(status);
-        f.gh.reset(
-            {"pr merge 12"},
-            {.exit_code = 1,
-             .out = "",
-             .err = "GraphQL: Required status check \"test\" is failing. (mergePullRequest)"});
-        f.gh.reset({"pr view 12"}, {.exit_code = 0, .out = R"({"state":"OPEN"})", .err = {}});
-        f.gh.on_json(
-            {"viewerPermission"},
-            std::format(R"({{"data":{{"repository":{{"nameWithOwner":"o/r","defaultBranchRef":)"
-                        R"({{"name":"main"}},"viewerPermission":"{}"}}}}}})",
-                        admin ? "ADMIN" : "WRITE"));
-        f.h.services.merge_asked = heard("merge #12 although it is red");
-        const auto r = f.merge();
-        INFO(r.content);
-        CHECK(f.gh.count("--admin") == (admin ? 1 : 0));
-        if (!admin) {
-            CHECK(has(r.content, "blocked: needs admin: GitHub still holds "));
-            CHECK(has(r.content, "against the merge the user asked for"));
-        }
+        const auto refused = f.merge();
+        INFO(refused.content);
+        CHECK(refused.is_error);
+        CHECK(has(refused.content, "not merged: PR #12 is not green\n"));
+        CHECK(has(refused.content,
+                  "\nOnly the user merges past that, with a command of their own: `!gh pr merge 12 "
+                  "--squash` at the prompt."));
     }
+    // Not where GitHub takes no merge, nor where waiting is the answer.
+    auto conflict = failing;
+    pr_of(conflict)["mergeable"] = "CONFLICTING";
+    auto draft = failing;
+    pr_of(draft)["isDraft"] = true;
+    auto closed = failing;
+    pr_of(closed)["state"] = "CLOSED";
+    auto running = green();
+    checks_of(running).front().as_object()["status"] = "IN_PROGRESS";
+    checks_of(running).front().as_object()["conclusion"] = nullptr;
+    for (const auto& status : {conflict, draft, closed, running}) {
+        f.now(status);
+        const auto refused = f.merge();
+        INFO(refused.content);
+        CHECK(refused.is_error);
+        CHECK_FALSE(has(refused.content, "!gh pr merge"));
+    }
+    CHECK(f.gh.count("pr merge") == 0);
 }

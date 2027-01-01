@@ -823,63 +823,6 @@ Decision decide(const PrFacts& f, TimePoint now) {
     return {.verdict = Verdict::green, .reason = std::move(reason), .rule = std::move(rule)};
 }
 
-Past decide_past(PrFacts f, TimePoint now, bool checks, bool reviews) {
-    Past out{.left = decide(f, now)};
-    // Takes one thing out of the way, in the order decide() looks at them: what it said before is
-    // what stood there. `name`: for one whose reason is mostly advice.
-    const auto lift = [&](bool let, bool red, auto&& take, std::string_view name = {}) {
-        if (!let) {
-            return;
-        }
-        take();
-        const auto before = std::exchange(out.left, decide(f, now));
-        if (before.verdict == Verdict::green || before.reason == out.left.reason) {
-            return;
-        }
-        const auto end = std::min(before.reason.find("; "), before.reason.find(". "));
-        out.passed += out.passed.empty() ? "" : "; ";
-        out.passed += name.empty() ? std::string_view(before.reason).substr(0, end) : name;
-        out.red = out.red || red;
-    };
-    const auto passes = [&f](CheckState state) {
-        for (auto& c : f.checks) {
-            c.state = c.state == state ? CheckState::success : c.state;
-        }
-    };
-    lift(checks, true, [&] { // an account lock
-        std::ranges::for_each(f.checks, [](Check& c) { c.annotations.clear(); });
-    });
-    lift(checks, true, [&] { passes(CheckState::failure); });
-    lift(reviews, false, [&] { f.unresolved_threads = 0; });
-    checks = checks && (out.red || out.left.verdict != Verdict::pending);
-    lift(checks, true, [&] { f.unapproved.clear(); });
-    lift(checks, true, [&] { passes(CheckState::pending); });
-    lift(checks, true, [&] { f.open_runs.clear(); });
-    lift(checks, true, [&] { // none came, or not all are known
-        Check passed;
-        passed.name = "let pass";
-        passed.state = CheckState::success;
-        passed.run_id = 1;
-        f.checks.assign(1, passed);
-        f.required_checks.reset();
-        f.checks_incomplete = false;
-        f.no_ci = false;
-        f.workflow_seen = true;
-    });
-    const auto who = f.changes_by.empty() ? std::string("a reviewer") : join(f.changes_by);
-    lift(
-        reviews && f.review_decision == "CHANGES_REQUESTED",
-        false,
-        [&] { f.review_decision.clear(); },
-        who + " requested changes");
-    lift(
-        out.red && f.merge_state == "BEHIND", // updating it is for its checks alone
-        true,
-        [&] { f.merge_state = "BLOCKED"; },
-        "behind the base branch");
-    return out;
-}
-
 void read_commit(const json::value& commit, PrFacts& f) {
     f.head_committed = parse_time(str_at(commit, {"committedDate"}));
     const auto& rollup = at_or_null(commit, "statusCheckRollup");

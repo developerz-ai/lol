@@ -522,7 +522,9 @@ std::string merge_commit(const std::vector<CommandRecord>& calls, int pr) {
     std::string sha;
     for (const auto& call : calls) {
         const auto at = call.output.find(kSha);
-        if (call.tool == "pr_write" && call.output.starts_with(merged) && at != call.output.npos) {
+        // With a `dir` it is that number of another repository.
+        if (call.tool == "pr_write" && !call.command.contains("\"dir\":") &&
+            call.output.starts_with(merged) && at != call.output.npos) {
             const auto from = at + kSha.size();
             sha = call.output.substr(from, call.output.find(' ', from) - from);
         }

@@ -142,10 +142,14 @@ bool ShellPrs::is_home(std::string_view repo) const {
     return !home_.empty() && lowered(repo) == lowered(home_); // GitHub's names have no case
 }
 
-void ShellPrs::keep(OtherPr pr) {
-    const auto it = std::ranges::find_if(others_, [&pr](const OtherPr& known) {
+std::vector<OtherPr>::iterator ShellPrs::find(const OtherPr& pr) {
+    return std::ranges::find_if(others_, [&pr](const OtherPr& known) {
         return known.number == pr.number && lowered(known.repo) == lowered(pr.repo);
     });
+}
+
+void ShellPrs::keep(OtherPr pr) {
+    const auto it = find(pr);
     if (it == others_.end()) {
         others_.push_back(std::move(pr));
         return;
@@ -157,7 +161,7 @@ void ShellPrs::keep(OtherPr pr) {
 std::optional<agent::PrEntry>
 ShellPrs::note(PrAct act, const std::string& elsewhere, Time from, Time to) {
     using namespace std::chrono_literals;
-    const bool home = elsewhere.empty() && (!act.named || is_home(act.repo));
+    const bool home = is_home(act.repo) || (elsewhere.empty() && !act.named);
     const bool told = act.sure && act.number > 0;
     if (home && told && !act.repo.empty()) {
         home_ = act.repo;
@@ -185,6 +189,12 @@ ShellPrs::note(PrAct act, const std::string& elsewhere, Time from, Time to) {
                          .to = github_time(to, 10s)});
     }
     return std::nullopt;
+}
+
+void ShellPrs::read(OtherPr now) {
+    if (find(now) != others_.end()) {
+        keep(std::move(now));
+    }
 }
 
 namespace {
@@ -222,8 +232,14 @@ std::vector<ShellPrs::Question> ShellPrs::questions(std::span<const agent::PrEnt
         about({});
     }
     for (const auto& pr : own) {
-        if (pr.state == kAsked) {
+        if (pr.state == kAsked || (user_merged_ && pr.state == "open")) {
             about({}).numbers.push_back(pr.number);
+        }
+    }
+    for (const auto& pr : others_) {
+        if (const Question which{.repo = pr.repo};
+            user_merged_ && pr.state == "open" && !pr.repo.starts_with('/') && can_ask({}, which)) {
+            about(which).numbers.push_back(pr.number);
         }
     }
     for (const auto& o : open_) {
@@ -244,6 +260,10 @@ std::vector<agent::PrEntry> ShellPrs::answered(const Question& question, std::st
     const auto told = answer_in(answer);
     if (!told) {
         return out;
+    }
+    user_merged_ = false;
+    for (const auto& pr : told->named) {
+        read({.repo = told->repo, .number = pr.number, .state = pr.state, .url = pr.url});
     }
     const bool asked_home = question.repo.empty() && question.dir.empty();
     if (asked_home) {

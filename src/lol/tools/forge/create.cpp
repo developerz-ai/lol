@@ -57,7 +57,7 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
         co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));
     }
     std::vector<CheckRecord> checks;
-    if (ctx.services.checks) {
+    if (ctx.services.checks && of_project(ctx)) { // they say nothing about another repository
         checks = co_await ctx.services.checks();
     }
     const auto receipt = render_receipt(checks, known);
@@ -100,7 +100,7 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
                                    config::first_bytes(*out, 200, gh->known())));
     }
     const auto n = number_of(url);
-    if (n != 0) {
+    if (n != 0 && of_project(ctx)) {
         gh->state().note_receipt(n, receipt);
     }
     co_return ok(std::format(

@@ -196,7 +196,7 @@ std::vector<PrAct> pr_acts(const provider::ToolCall& call, const provider::ToolR
         return {};
     }
     const auto line = agent::first_line(said);
-    PrAct act{.number = leading_number(after(line, "PR #"))};
+    PrAct act{.number = leading_number(after(line, "PR #")), .dir = arg("dir")};
     if (line.starts_with("created PR #")) {
         const auto url = word_of(after(line, " http"));
         act.url = url.empty() ? std::string{} : "http" + std::string{url};
@@ -209,6 +209,9 @@ std::vector<PrAct> pr_acts(const provider::ToolCall& call, const provider::ToolR
     if (line.starts_with("PR #") && line.contains(": merge sha ")) {
         act.did = Did::merged;
         act.head_sha = word_of(after(line, "(head "));
+        const auto url = agent::first_line(said.substr(std::min(said.size(), line.size() + 1)));
+        act.repo = pull_url(url).repo;
+        act.url = act.repo.empty() ? std::string{} : std::string{url};
         return {std::move(act)};
     }
     return {};

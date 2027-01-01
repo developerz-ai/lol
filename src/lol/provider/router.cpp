@@ -545,6 +545,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
+                    const auto seen = deps_.gauge.asked_again();
                     auto result = co_await try_long(*target, request, room, sink, new_key);
                     report(*target, request, result);
                     if (result) {
@@ -566,7 +567,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                     if (reset) {
                         // Recorded even when output already went out: the next turn must not
                         // call a model that is out of fuel.
-                        deps_.gauge.mark_exhausted(name, target->model, *reset, names(error));
+                        deps_.gauge.mark_exhausted(name, target->model, *reset, names(error), seen);
                     }
                     const bool silent = error.silent.count() > 0;
                     if (silent) {
@@ -699,6 +700,9 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
             co_return std::unexpected(
                 last ? std::move(*last)
                      : Error{.kind = ErrorKind::config, .message = "no target could be tried"});
+        }
+        if (deps_.gauge.asked_again() != asked_again) {
+            continue; // the user wrote meanwhile: nobody waits on an answer from before that
         }
         const auto& [spent, back] = *refill;
         if (!request.wait_out_outages ||

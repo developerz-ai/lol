@@ -669,7 +669,9 @@ TEST_CASE("fuel gauge is safe to share across threads", "[provider][fuel][concur
 TEST_CASE("fuel gauge: one typed line wakes every agent that waits, on whatever thread",
           "[provider][fuel][concurrency]") {
     // The REPL's thread rings, the agents wait on the io threads. Once a round: an agent that it
-    // does not reach would sit out the hour.
+    // does not reach would sit out the hour. So would all of them if a refusal from before it, a
+    // 429 on its way then, were written down after it. Each round has a model of its own: the next
+    // one's refusals come while this one's are looked for.
     constexpr int kAgents = 16;
     constexpr int kRounds = 200;
     SystemClock clock;
@@ -683,9 +685,10 @@ TEST_CASE("fuel gauge: one typed line wakes every agent that waits, on whatever 
                          std::atomic<int>& after) -> boost::asio::awaitable<void> {
         for (int round = 0; round < kRounds; ++round) {
             const auto seen = gauge.asked_again();
-            gauge.mark_exhausted("x", "m", time.now() + std::chrono::hours{1});
             ++before;
-            if (co_await gauge.wait_until(time, time.now() + std::chrono::hours{1}, seen)) {
+            const auto until = time.now() + std::chrono::hours{1};
+            gauge.mark_exhausted("x", std::to_string(round), until, {}, seen);
+            if (co_await gauge.wait_until(time, until, seen)) {
                 ++after;
             }
         }
@@ -708,7 +711,8 @@ TEST_CASE("fuel gauge: one typed line wakes every agent that waits, on whatever 
     int round = 0;
     while (round < kRounds && reaches(asked, kAgents * (round + 1))) {
         g.ask_again();
-        if (!reaches(woken, kAgents * (round + 1))) {
+        if (!reaches(woken, kAgents * (round + 1)) ||
+            g.exhausted_until("x", std::to_string(round), clock.now())) {
             break;
         }
         ++round;

@@ -169,7 +169,19 @@ void go_on_inside(Unfinished& left, const Unfinished& older) {
     left.decided.insert(left.decided.begin(), older.decided.begin(), older.decided.end());
 }
 
+std::string under(const std::string& report, const std::string& below) {
+    return report + (report.empty() || below.empty() ? "" : "\n\n") + below;
+}
+
 } // namespace
+
+std::string Outcome::text() const {
+    return under(report, below);
+}
+
+std::string Outcome::markdown() const {
+    return under(report, ui::literal(below)); // the report is markdown: main wrote it
+}
 
 std::string Session::asks_report(const std::vector<agent::Question>& asked,
                                  std::string_view how_to_answer,
@@ -417,7 +429,7 @@ void Session::tell_left(const Running& now, Outcome& out) {
                                                           work.run.so_far.data,
                                                           work.run.so_far.copies,
                                                           repo_root_.empty() ? cwd_ : repo_root_));
-    const bool cut_short = out.paused || out.interrupted || out.exit == Exit::budget;
+    const bool cut_short = out.cut_short();
     // Without git there is nothing to commit to; `changed` names the files. A plain line owes
     // neither a commit nor a push: the user says when.
     if (work.run.user_work && !repo_root_.empty() && !work.plain &&
@@ -455,15 +467,9 @@ void Session::tell_left(const Running& now, Outcome& out) {
         below += "\n\nGate loosened by this run:\n" +
                  by_file(rows, cut_short ? kLoosenedWhenCut : kLoosenedShown);
     }
-    below = ui::literal(below); // it is read as main's text is
     if (!below.empty()) {
-        if (cut_short) {
-            out.below = below.substr(below.find_first_not_of('\n'));
-        } else {
-            out.report += out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
-        }
-        fanout_.on_text("main", below);
-        fanout_.finish_text("main");
+        out.below = below.substr(below.find_first_not_of('\n'));
+        fanout_.on_lines_below(below);
     }
 }
 

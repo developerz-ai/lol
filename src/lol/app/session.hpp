@@ -44,7 +44,6 @@
 #include "lol/config/scratchpad.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
-#include "lol/guards/merge_asked.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/provider/fuel.hpp"
@@ -126,8 +125,9 @@ struct Launch {
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
-    // Of a run that was cut short: what stands below what lol measured of it. A reader wants to
-    // know first how far it came, then whether the work is safe.
+    // lol's own lines under that, each name in them as it is: whether the work is safe. Of a run
+    // that was cut short a reader wants to know how far it came first, so what lol measured of it
+    // stands above them.
     std::string below{};
     bool paused = false; // Esc stopped a run: the next plain line goes on with it
     // Esc stopped a plain line: that is over, and the next one is the next message (decision 027).
@@ -140,6 +140,14 @@ struct Outcome {
     std::string blocked{};
     bool restart = false; // it is this machine's certificates: the report says how, then lol anew
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
+
+    // An Esc, a signal or a cap ended it, and not its work.
+    [[nodiscard]] bool cut_short() const { return paused || interrupted || exit == Exit::budget; }
+
+    // Report and lines as a pipe and --json have them, and for what renders them as markdown: the
+    // screen, and the page that reads the link.
+    [[nodiscard]] std::string text() const;
+    [[nodiscard]] std::string markdown() const;
 };
 
 // The composition root of one lol session: config, keys, lol.db, the network, the model hub,
@@ -214,10 +222,9 @@ public:
     // Enter while the agent works: delivered at the next tool boundary.
     void queue(std::string text, std::string_view typed);
 
-    // The user's next line, all of it as typed, whatever becomes of it; empty for one that they did
-    // not type alone (a paste, piped text), one taken back and an Esc. What it lets pass for a
-    // merge (guards::merge_line) holds until the next one. Any thread.
-    void hear(std::string_view typed);
+    // A `!` line of the user's has ended: what it did to a PR, GitHub is asked at the end of the
+    // run. Any thread.
+    void user_ran(std::string_view command);
 
     // ↑ on an empty prompt: takes the last queued line back, if the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall();
@@ -968,10 +975,7 @@ private:
     // Of the current request, kept between two, where background agents still work, and stored: the
     // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
-    // What the user's own words let pass: a removal, which bash then does not refuse, and a merge
-    // past what stands against it, which is never stored. Guarded by agent_mutex_.
-    guards::RemovalAsked asked_to_remove_;
-    guards::MergesAsked merges_asked_;
+    guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.
     std::mutex queue_mutex_;
     std::string end_status_;           // what its status is to be, when it is not

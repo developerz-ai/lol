@@ -264,9 +264,8 @@ void Session::queue(std::string text, std::string_view typed) {
     }
 }
 
-void Session::hear(std::string_view typed) {
-    const std::scoped_lock lock(agent_mutex_);
-    merges_asked_.typed(typed);
+void Session::user_ran(std::string_view command) {
+    facts_->user_ran(command);
 }
 
 std::optional<std::string> Session::recall() {

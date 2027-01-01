@@ -94,6 +94,14 @@ void Fanout::on_text(std::string_view agent, std::string_view delta) {
     send_text(agent, ready);
 }
 
+void Fanout::on_lines_below(std::string_view text) {
+    finish_text("main"); // they come whole, under what it said
+    const auto shown = clean(ui::text::strip_ansi(text));
+    for (auto* s : sinks_) {
+        s->on_lines_below(shown);
+    }
+}
+
 void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
     finish_text(agent);
     auto shown = call;

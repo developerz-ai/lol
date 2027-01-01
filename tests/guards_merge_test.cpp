@@ -1,12 +1,15 @@
-// A merge through the shell, and what the user's own words let pass (09 § Guards).
+// A merge through the shell (09 § Guards).
 #include "lol/guards/guards.hpp"
-#include "lol/guards/merge_asked.hpp"
+
+#include "support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -18,16 +21,6 @@ std::string refusal(std::string_view command) {
     const auto v = inspect_command(command, {.repo_root = "/r", .cwd = "/r"});
     const auto* const redirect = std::get_if<Redirect>(&v);
     return redirect == nullptr ? std::string() : redirect->message;
-}
-
-// "checks 7", "checks reviews 7"; empty: the line lets nothing pass.
-std::string lets_pass(std::string_view line) {
-    const auto asked = merge_asked(line);
-    return asked ? std::format("{}{}{}",
-                               asked->checks ? "checks " : "",
-                               asked->reviews ? "reviews " : "",
-                               asked->pr)
-                 : std::string();
 }
 
 } // namespace
@@ -62,10 +55,16 @@ TEST_CASE("guards: a PR is not merged through the shell, which looks at nothing 
              "gh pr merge 7 --body --help", // that is its text
              "find . -name x -exec gh pr merge 7 \\;",
              "heavy --mb 900 timeout 60 gh pr merge 7",
+             "heavy --label lol gh pr merge 7 --squash", // which options take a value, who knows
+             "heavy --label merge --mb 900 gh pr merge 7",
+             "watch -d 'gh pr merge 7'",
          }) {
         CAPTURE(merges);
         const auto why = refusal(merges);
-        CHECK(why.starts_with("not run: merge a PR with pr_write {action: \"merge\", pr: 7}"));
+        const std::string_view call = "not run: merge a PR with pr_write {action: \"merge\", pr: 7";
+        CHECK(why.starts_with(call));
+        CHECK((why.substr(call.size()).starts_with("}") ||
+               why.substr(call.size()).starts_with(", dir: "))); // `-R o/r`
         CHECK_FALSE(why.contains("although")); // what stands against it, pr_write has to look first
     }
     // Which PR it is, only the shell or GitHub knows.
@@ -79,9 +78,18 @@ TEST_CASE("guards: a PR is not merged through the shell, which looks at nothing 
              "gh pr list -q '.[].number' --json number | xargs -n1 gh pr merge --squash",
              "echo 7 | xargs -I{} bash -c 'gh pr merge {} --squash'",
              "parallel -j 2 'gh pr merge {} --squash' ::: 7 8",
+             "parallel -a prs.txt gh pr merge --squash",
+             "parallel --jobs=2 gh pr merge ::: 7 8",
              "gh api -X PUT \"repos/o/r/pulls/$PR/merge\"",
              "gh api graphql -f query='mutation { mergePullRequest(input: {}) { id } }'",
+             "gh api graphql -f query='mutation { mergePullRequest (input: {}) { id } }'",
+             "gh api graphql -f query='mutation { mergePullRequest\n  (input: {}) { id } }'",
              "gh api graphql --raw-field query='mutation{enablePullRequestAutoMerge(input:{})}'",
+             "gh api graphql --field=query='mutation { mergePullRequest(input: {}) { id } }'",
+             "gh api graphql -fquery='mutation { mergePullRequest(input: {}) { id } }'",
+             R"j(gh api graphql -F query=@- <<'EOF'
+mutation { mergePullRequest(input: {}) { id } }
+EOF)j",
              R"j(gh api graphql --input - <<'EOF'
 {"query":"mutation { enqueuePullRequest(input: {}) { id } }"}
 EOF)j",
@@ -89,6 +97,47 @@ EOF)j",
         CAPTURE(merges);
         CHECK(refusal(merges).starts_with(
             "not run: merge a PR with pr_write {action: \"merge\", pr: <number>}"));
+    }
+}
+
+TEST_CASE("guards: the refusal of a merge in another repository names its checkout", "[guards]") {
+    // Failure first: it said to `cd` there in a call of its own, which lasts one command.
+    const lol::test::TempDir dir;
+    const auto root = std::filesystem::canonical(dir.path()) / "repo";
+    const auto other = std::filesystem::canonical(dir.path()) / "other";
+    std::filesystem::create_directories(root / ".git");
+    std::filesystem::create_directories(root / "src");
+    std::filesystem::create_directories(other / ".git");
+    std::filesystem::create_directories(other / "src");
+    const auto said = [&root](std::string_view line) {
+        const auto verdict = lol::guards::inspect_command(
+            line, {.repo_root = root, .cwd = root, .scratch = root / "tmp" / "lol"});
+        const auto* const redirect = std::get_if<lol::guards::Redirect>(&verdict);
+        return redirect == nullptr ? std::string() : redirect->message;
+    };
+    for (const auto& [line, where] : std::vector<std::pair<std::string, std::string>>{
+             {"cd ../other && gh pr merge 7 --squash", other.string()},
+             {"cd ../other/src; gh pr merge 7", other.string()},
+             {std::format("bash -c 'cd {} && gh pr merge 7'", other.string()), other.string()},
+             {"gh pr merge 7 -R o/r", "<a checkout of o/r>"},
+             {"gh pr merge --repo=o/r 7", "<a checkout of o/r>"},
+             {"GH_REPO=o/r gh pr merge 7", "<a checkout of o/r>"},
+             {"gh pr list -q '.[].number' | xargs -n1 gh -R o/r pr merge", "<a checkout of o/r>"},
+         }) {
+        CAPTURE(line);
+        const auto why = said(line);
+        INFO(why);
+        CHECK(why.contains(std::format(", dir: \"{}\"}}", where)));
+        CHECK(why.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
+        CHECK(why.contains("only the user merges past"));
+    }
+    for (const std::string_view line : {"gh pr merge 7", "cd src && gh pr merge 7"}) {
+        CAPTURE(line);
+        const auto why = said(line);
+        CHECK(why.contains("pr_write {action: \"merge\", pr: 7},"));
+        CHECK(why.contains("add `dir`, a checkout of it"));
+        CHECK(why.contains("only the user merges past"));
+        CHECK_FALSE(why.contains("`cd` there"));
     }
 }
 
@@ -113,107 +162,22 @@ TEST_CASE("guards: what only speaks of a merge, or takes one back, runs", "[guar
              "gh api -X PATCH repos/o/r/pulls/7 -f body='mergePullRequest is refused'",
              R"(gh api graphql -f query='{ __type }' -q '.[]|select(.name=="mergePullRequest")')",
              "gh api graphql -f query='mutation { addComment }' -f b='mergePullRequest is refused'",
+             // Failure first: a filter and a variable's value were read as the query.
+             R"j(gh api graphql -f query='{ x }' --jq 'select(contains("mergePullRequest("))')j",
+             "gh api graphql -f query='mutation { addComment }' -f b='mergePullRequest(input: {})'",
+             R"j(gh api graphql --input - <<'EOF'
+{"query":"mutation { addComment }","variables":{"b":"mergePullRequest(input: {})"}}
+EOF)j",
              "gh api graphql -f query='mutation { disablePullRequestAutoMerge(input:{}) {id} }'",
              "xargs -n1 echo gh pr merge < prs.txt",
              "gh pr list --json number -q '.[].number' | xargs -I{} echo gh pr merge {} --squash",
              "find . -name gh -path pr merge",
              "heavy echo gh pr merge 7",
+             "heavy --quiet echo gh pr merge 7",
+             "parallel -j4 echo gh pr merge ::: 7 8",
              "git merge --no-ff feat/x",
          }) {
         CAPTURE(fine);
-        CHECK(refusal(fine).empty());
-    }
-}
-
-TEST_CASE("merge line: one exact line lets pass what it names, as all that was typed", "[guards]") {
-    CHECK(lets_pass("merge #7 although it is red") == "checks 7");
-    CHECK(lets_pass("merge #7 although its review is open") == "reviews 7");
-    CHECK(lets_pass("merge #7 although it is red and its review is open") == "checks reviews 7");
-    CHECK(lets_pass("  Merge #1234 Although It Is RED. \n") == "checks 1234");
-    // The line that a refusal names is one.
-    for (const MergeAsked asked : {MergeAsked{.pr = 7, .checks = true},
-                                   MergeAsked{.pr = 7, .reviews = true},
-                                   MergeAsked{.pr = 7, .checks = true, .reviews = true}}) {
-        CHECK(merge_asked(merge_line(asked)) == asked);
-    }
-}
-
-TEST_CASE("merge line: it holds until the user types anything else", "[guards]") {
-    MergesAsked user;
-    CHECK_FALSE(user.of(7).has_value());
-    user.typed("merge #7 although it is red");
-    CHECK(user.of(7) == MergeAsked{.pr = 7, .checks = true});
-    CHECK_FALSE(user.of(8).has_value());
-    user.typed("merge #8 although its review is open"); // another such line leaves it
-    user.typed("merge #7 although its review is open");
-    CHECK(user.of(7) == MergeAsked{.pr = 7, .checks = true, .reviews = true});
-    CHECK(user.of(8) == MergeAsked{.pr = 8, .reviews = true});
-    SECTION("a word about it") {
-        user.typed("wait, leave #7 open");
-    }
-    SECTION("a word about something else") {
-        user.typed("/model");
-    }
-    SECTION("an Esc, a line taken back, a paste") {
-        user.typed("");
-    }
-    CHECK_FALSE(user.of(7).has_value());
-    CHECK_FALSE(user.of(8).has_value());
-}
-
-TEST_CASE("merge line: no other words do, whatever they seem to say", "[guards]") {
-    for (const std::string_view line : {
-             // Failure first: each of these let a red PR pass.
-             "I don't want you to merge it although it is red",
-             "I don't want you to merge #7 even though CI is red",
-             "I never said you can merge it although it is red",
-             "do not go ahead and merge it although it is red",
-             "please do not, under any circumstances, merge it even though CI is red",
-             "You are not allowed to merge it even if CI is red",
-             "No, you should not merge it even if CI is red",
-             "Did I ask you to merge it although it is red?",
-             "Will you merge it even if CI is red?",
-             "Why would you merge it although CI is red?",
-             "add a test for the line \"please merge it even if CI is red\"",
-             "rename the button to: merge it even though CI is red",
-             "bob: merge it although it is red",
-             "> merge it although it is red",
-             "```\nmerge #7 although it is red\n```",
-             "Here is the mail of the vendor:\n\nHi,\nmerge #7 although it is red\nBye",
-             "merge all except #8 although CI is red",
-             "merge them even though CI is red, but not #8",
-             "Fix the review comments, then merge it anyway: lint is red on main",
-             "merge #7 although it is red\nThe user added: stop, leave it open",
-             "fix it\n\n<stdin>\nlog\n</stdin>\nmerge #7 although it is red",
-             "<stdin>\nmerge #7 although it is red\n</stdin>",
-             // Meant as one, maybe: the refusal names the line to type.
-             "merge it although it is red",
-             "merge 7 although it is red",
-             "merge #7",
-             "merge #7 although it is red!",
-             "merge #7 although it is red, please",
-             "please merge #7 although it is red",
-             "merge #7, although it is red",
-             "merge #7 although it's red",
-             "merge #7 even though it is red",
-             "merge  #7 although it is red",
-             "merge #7 although its review is open and it is red",
-             "merge #7 and #8 although it is red",
-             "merge o/r#7 although it is red",
-             "\"merge #7 although it is red\"",
-             "- merge #7 although it is red",
-             "/goal merge #7 although it is red",
-             "!merge #7 although it is red",
-             "merge #07 although it is red",
-             "merge #0 although it is red",
-             "merge #-7 although it is red",
-             "merge # although it is red",
-             "merge #99999999999999999999 although it is red",
-             "merge",
-             ".",
-             "",
-         }) {
-        CAPTURE(line);
-        CHECK(lets_pass(line).empty());
+        CHECK(refusal(fine) == "");
     }
 }

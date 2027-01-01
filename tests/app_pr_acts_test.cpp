@@ -99,6 +99,16 @@ TEST_CASE("app prs: pr_write says what it did", "[app]") {
         REQUIRE(merged.size() == 1);
         CHECK(merged[0] == PrAct{.did = Did::merged, .number = 12, .head_sha = "d1e2"});
     }
+    const auto there = forge(R"({"action":"merge","pr":12,"dir":"../other"})",
+                             "PR #12 merged: merge sha abc (head d1e2 via squash); branch deleted\n"
+                             "https://github.com/o/other/pull/12\nThe PR is of …");
+    REQUIRE(there.size() == 1);
+    CHECK(there[0] == PrAct{.did = Did::merged,
+                            .number = 12,
+                            .repo = "o/other",
+                            .dir = "../other",
+                            .url = "https://github.com/o/other/pull/12",
+                            .head_sha = "d1e2"});
     CHECK(forge(R"({"action":"merge"})",
                 "PR #12 queued to merge (state OPEN) at head d1e2 via squash; not merged yet")
               .empty());

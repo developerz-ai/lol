@@ -209,6 +209,18 @@ TEST_CASE("shell prs: another repo's PR is listed with its repo", "[app]") {
     CHECK(prs.unknown().empty());
     CHECK(prs.others()[1].url == "https://github.com/x/pull/3");
 
+    // The user may have merged one of them at the prompt.
+    CHECK(prs.questions({}).empty());
+    prs.user_merged();
+    const auto asked = prs.questions({});
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0].repo == "team/lib");
+    CHECK(asked[0].numbers == std::vector<int>{9});
+    CHECK(prs.answered(asked[0], answer("team/lib", {}, {pr(9, "MERGED", kLongAgo, kMeanwhile)}))
+              .empty());
+    CHECK(of() == Rows{"team/lib#9 merged", "team/app#3 open"});
+    CHECK(prs.questions({}).empty());
+
     // A directory or a repo that only the shell knows cannot be asked about.
     prs.begin();
     CHECK_FALSE(note(prs, create, "$APP"));

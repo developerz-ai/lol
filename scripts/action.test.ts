@@ -601,6 +601,16 @@ describe.concurrent('the end', () => {
     expect(r.failed).toBe(false);
   });
 
+  test('GitHub shows a name in the report with its underscores', async () => {
+    const report =
+      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: __init__.py, pkg/__main__.py.';
+    const shown =
+      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: `__init__.py`, `pkg/__main__.py`.';
+    const r = await use({ ...issue, lol: runs(0, [{ t: 'done', exit: 0, report }]) });
+    expect(r.posted).toContain(shown);
+    expect(r.summary).toContain(shown.replaceAll('\n', '  \n'));
+  });
+
   test('a pull request that only the report names', async () => {
     const report = `PRs: ${url} · open. Like https://github.com/else/where/pull/3`;
     const r = await use({ inputs: { task: 'x' }, lol: runs(0, [{ t: 'done', exit: 0, report }]) });

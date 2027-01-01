@@ -33,8 +33,8 @@ namespace {
 // The whole block the main agent of a REPL run sends, on every step: the registry with forge on
 // (kToolBlockBudgetBytes and kToolCountBudget, tools/builtin.hpp, hold that part), the MCP
 // gateway, task, send, done_when, set_models and ask. Raise these only in a reviewed diff that
-// says what the bytes buy.
-constexpr std::size_t kWholeBlockBudgetBytes = 12'000;
+// says what the bytes buy (the last one: `dir` of pr and pr_write, tools/builtin.hpp).
+constexpr std::size_t kWholeBlockBudgetBytes = 12'100;
 constexpr std::size_t kWholeBlockCountBudget = 18;
 
 // Each tool's effect: all-read or all-write (a tool never mixes them). The exception is mcp: its

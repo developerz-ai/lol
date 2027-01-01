@@ -53,6 +53,10 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
     }
 }
 
+void ScreenObserver::on_lines_below(std::string_view text) {
+    on_text("main", ui::literal(text));
+}
+
 void ScreenObserver::show_open() {
     const std::scoped_lock lock(mutex_);
     if (unseen_) {

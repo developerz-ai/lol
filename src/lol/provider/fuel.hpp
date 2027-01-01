@@ -128,19 +128,23 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 class FuelGauge {
 public:
     void update(std::string_view provider, FuelReading reading);
-    // `accounts`: whose quota it is, as Park names them.
+    // `accounts`: whose quota it is, as Park names them. `seen`: asked_again() as the request went
+    // out that was refused. A refusal from before the last of them says nothing: the user's word is
+    // newer.
     void mark_exhausted(std::string_view provider,
                         std::string_view model,
                         SystemTime until,
-                        std::string accounts = {});
+                        std::string accounts = {},
+                        std::optional<std::uint64_t> seen = {});
     // Another key or URL goes by this name now: what the old one had left, or had used up, is no
     // word on it.
     void forget(std::string_view provider);
     // The user wrote, or picked a model: they may have topped up, and no reset says so. Every model
     // is asked for real once more, by those in wait_until() at once; one that refuses again is
-    // mark_exhausted() until the time it says then.
+    // mark_exhausted() until the time it says then. That is the answer for everybody: who has not
+    // asked by then does not.
     void ask_again();
-    // How often that was called: what wait_until() goes by.
+    // How often that was called: what wait_until() and mark_exhausted() go by.
     [[nodiscard]] std::uint64_t asked_again() const;
     // Waits for `until`, or for an ask_again() after the first `seen` of them. False when the
     // awaiting coroutine was cancelled.

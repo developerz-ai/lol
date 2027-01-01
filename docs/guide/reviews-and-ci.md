@@ -13,7 +13,7 @@ lol takes its pull requests to the merge by itself. This needs a GitHub remote a
 lol does not wait for a review that has not come. What reviewers wrote by the time it merges is fixed or answered first. A change it judges risky it may give to its own review agent.
 
 ## When it stops
-lol never merges past a red or pending check, an open thread or requested changes, also not with `gh` in its shell, unless [you say so](#merge-it-although-it-is-red). It reports the pull request as blocked when:
+lol never merges past a red or pending check, an open thread or requested changes, also not with `gh` in its shell, and also not when you tell it to: [that is yours to do](#merge-it-although-it-is-red). It reports the pull request as blocked when:
 
 - a person asked for changes;
 - a required check can't be fixed from the code;
@@ -24,17 +24,20 @@ lol never merges past a red or pending check, an open thread or requested change
 Approve or fix what it names, then type a line such as "go on".
 
 ## Merge it although it is red
-Type one of these lines, with the number of the pull request and nothing else:
+lol does not, whoever asks. You can, with a command of your own at the prompt:
 
 ```
-merge #7 although it is red
-merge #7 although its review is open
-merge #7 although it is red and its review is open
+!gh pr merge 7 --squash
 ```
 
-lol then merges #7 past that and past nothing else, and the report names all it went past. No other words do it, and neither does such a line inside a longer message, a paste or piped text: lol does not guess about this. When a merge is refused, the refusal spells out the line that fits.
+A line that starts with `!` runs in your shell and not by the agent. It works while a task runs, too; the agent hears of it, and the report then lists the pull request as merged. When lol refuses a merge that GitHub would take, it names this command. With a conflict, or on a draft, GitHub refuses as well. Where a rule of the branch requires the check, add `--admin`, which needs admin rights on the repo.
 
-It works at the prompt, while a task runs and as `lol -p "…"`, and holds until you type anything else or press Esc. After `lol -c` you type it again. While nothing is red, checks that still run are waited for. lol cannot type the line itself, nor can a second lol that it starts. A conflict or a draft stays in the way, and where a rule of the branch requires the check, you need admin rights on the repo.
+In a script with `lol -p` there is no prompt: call `gh pr merge` in the script, after lol.
+
+## A task over two repositories
+Name the other repository in the task, with the path of your checkout if you have one: "add the field to the API in ../api and use it here, land both". lol opens, waits for and merges the pull requests of both, each by its own checks. Without a checkout it clones one into its scratch directory. The report lists the other repository's pull requests with its name, since both can have a #7.
+
+The table `Checks lol ran` is for the project you started lol in alone. To merge a red one of the other repository yourself, name it: `!gh pr merge 7 --squash -R owner/name`.
 
 ## Keep it on a shorter lead
 Say it in the task: "draft PR", "open the PR but don't merge", "no PR". For every task, write the rule into your `CLAUDE.md` or `AGENTS.md`. What must never happen belongs in GitHub's branch protection: a rule in a file is only an instruction to the model.

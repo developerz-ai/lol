@@ -419,6 +419,13 @@ std::vector<ShellPrs::Question> RunFacts::pr_questions() const {
     return shell_prs_.questions(own);
 }
 
+void RunFacts::user_ran(std::string_view command) {
+    if (command.contains("gh ") && command.contains("merge")) {
+        const std::scoped_lock lock(mutex_);
+        shell_prs_.user_merged();
+    }
+}
+
 void RunFacts::prs_answered(const ShellPrs::Question& question, std::string_view answer) {
     std::vector<agent::PrEntry> learned;
     {
@@ -965,6 +972,13 @@ agent::PrEntry RunFacts::with_gate_locked(std::string_view agent, agent::PrEntry
     return entry;
 }
 
+// The checkout of another repo that a call went to: the `cd` of its line, its `dir`. Empty: an
+// agent's own directory, which is of this repo.
+std::string RunFacts::elsewhere_locked(const Pending& pending, std::string_view to) const {
+    const auto dir = after_cd(pending.home, to);
+    return dir == home_locked(pending.agent) ? std::string{} : outside(dir, root_);
+}
+
 // The run's own PRs that a finished call opened or merged.
 std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
                                                        const provider::ToolResult& result) {
@@ -972,10 +986,7 @@ std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
     const auto now = std::chrono::system_clock::now();
     for (auto& act : pr_acts(pending.call, result)) {
         const bool merged = act.did == PrAct::Did::merged;
-        // An agent's own directory is of this repo.
-        const auto dir = after_cd(pending.home, act.dir);
-        const auto elsewhere =
-            dir == home_locked(pending.agent) ? std::string{} : outside(dir, root_);
+        const auto elsewhere = elsewhere_locked(pending, act.dir);
         auto entry = shell_prs_.note(std::move(act), elsewhere, pending.since, now);
         if (!entry) {
             continue;
@@ -1003,7 +1014,13 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(const Pending& pending
     }
     if (call.name == "pr") {
         // A look at a PR is no claim to it: only one this run opened or merged is updated.
-        if (auto entry = agent::pr_entry_of_status(said); entry && ledger_.find(entry->number)) {
+        auto entry = agent::pr_entry_of_status(said);
+        if (entry && !elsewhere_locked(pending, text_arg(call, "dir")).empty()) {
+            shell_prs_.read({.repo = pull_url(entry->url).repo, // its number is another PR's here
+                             .number = entry->number,
+                             .state = entry->state,
+                             .url = entry->url});
+        } else if (entry && ledger_.find(entry->number)) {
             if (entry->state == "merged") {
                 note_pr_locked(entry->number, true);
             }

@@ -23,10 +23,9 @@
 - Why: a dev hands the work over and leaves. Once lol's own gates have passed, a rule only a human can satisfy would end the run with finished work unmerged. A repo that must not be merged that way keeps the user without admin rights, or makes it a required check.
 - So the first consequence above now reads: a repo whose protection needs an approval is merged by an admin user's lol once the gates pass, and reported as such.
 
-**Changed 2027-01-01.** The same bar for the shell, and one way past it.
+**Changed 2027-01-01.** The same bar for the shell.
 - `gh pr merge` in bash merged a PR right after `pr` had said that a check failed, as no rule of the branch stood against it: the promise above was kept by one of two doors. The shell's is closed: the guard names `pr_write merge` ([09](../idea/09-hygiene.md)).
-- A user who wants a red PR merged types one exact line, `merge #7 although it is red` (or `although its review is open`, or both), and nothing else with it. lol reads that line, never a model's account of it: an argument such as the `waiver` of the first version is filled in by whoever wants to be done.
-- Why no other words: the first draft read English ("merge it even though CI is failing"), and took "I don't want you to merge it although it is red", "will you merge it even if CI is red?" and a pasted mail for a yes. A yes that is guessed wrong merges; a line that is not understood costs one more line, which the refusal spells out.
-- It holds until the user types anything else, and is not stored with the run.
+- lol still goes past a red or pending check, an open thread or requested changes on nobody's word. A user who wants such a PR merged does it themselves, `!gh pr merge 7 --squash` at the prompt: their own command, which no model types. The refusal names it.
+- Two ways to say it to lol were built and taken out before they shipped. Reading English took "I don't want you to merge it although it is red" for a yes. One exact line, `merge #7 although it is red`, was safe to read, but it gave lol a door past its own gates that the user never needed, as they have `gh`.
 
 2026-12-15

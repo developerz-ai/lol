@@ -31,6 +31,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -148,6 +149,7 @@ struct Spec {
     std::string old;
     std::string replacement;
     bool all = false;
+    bool foreign = false; // `old` has a character the file's encoding lacks, and is UTF-8 still
 };
 
 std::expected<std::vector<Spec>, std::string> specs_of(const Args& args) {
@@ -187,8 +189,7 @@ does_not_fit(std::string_view text, const std::filesystem::path& path, Charset c
         to_string(charset));
 }
 
-// `specs` with their text as the file at `path` has it. An `old` with a character that is not in
-// `charset` stays as it is, and is not in the file either. What was written that way goes into
+// `specs` with their text as the file at `path` has it. What was written that way goes into
 // `notes`.
 std::expected<std::vector<Spec>, std::string> as_in_file(std::vector<Spec> specs,
                                                          Charset charset,
@@ -204,7 +205,11 @@ std::expected<std::vector<Spec>, std::string> as_in_file(std::vector<Spec> specs
         }
         changed = changed || *with != s.replacement;
         s.replacement = std::move(*with);
-        s.old = in_charset(s.old, charset).value_or(s.old);
+        if (auto old = in_charset(s.old, charset)) {
+            s.old = std::move(*old);
+        } else {
+            s.foreign = true;
+        }
     }
     if (changed) {
         notes.push_back(std::format("the file is {}, and new went in as that", to_string(charset)));
@@ -262,15 +267,34 @@ struct Located {
     std::string note{};           // how it was read, when not as it was sent
 };
 
+// A character that the file's encoding lacks is not in the file: an `old` with one may stand for
+// ASCII (its curly quotes for straight ones), and never for the bytes that UTF-8 has for it, which
+// are other characters there.
+void drop_raw(std::optional<edit::Match>& match, std::string_view text, bool foreign) {
+    if (match && foreign) {
+        std::erase_if(match->spans, [text](const edit::Span& at) {
+            return !search::is_ascii(text.substr(at.begin, at.end - at.begin));
+        });
+        if (match->spans.empty()) {
+            match.reset();
+        }
+    }
+}
+
 std::expected<Located, std::string>
 locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubber* keys) {
-    Located out{.match = edit::find(text, s.old), .old = s.old, .replacement = s.replacement};
+    const auto find = [&](std::string_view old) {
+        auto match = edit::find(text, old);
+        drop_raw(match, text, s.foreign);
+        return match;
+    };
+    Located out{.match = find(s.old), .old = s.old, .replacement = s.replacement};
     if (out.match) {
         return out;
     }
     // Some models send XML-escaped arguments (&lt; &#10;): retry unescaped.
     if (auto unescaped = edit::xml_unescape(s.old)) {
-        if (auto match = edit::find(text, *unescaped)) {
+        if (auto match = find(*unescaped)) {
             return Located{.match = std::move(match),
                            .old = std::move(*unescaped),
                            .replacement = edit::xml_unescape(s.replacement).value_or(s.replacement),
@@ -283,7 +307,12 @@ locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubb
         return std::unexpected(std::format("edit {}: {}", n, found.error()));
     }
     if (std::optional<edit::Unnumbered>& bare = *found) {
-        return Located{.match = std::move(bare->match),
+        std::optional match(std::move(bare->match));
+        drop_raw(match, text, s.foreign);
+        if (!match) {
+            return out;
+        }
+        return Located{.match = std::move(match),
                        .old = std::move(bare->old),
                        .replacement = std::move(bare->replacement),
                        .from_line_start = true,
@@ -541,7 +570,7 @@ std::vector<Fold> fold_into_earlier(std::string_view text,
     std::vector<Fold> folds(specs.size());
     for (std::size_t i = 1; i < specs.size(); ++i) {
         const auto& old = specs[i].old;
-        if (old.empty() || simd::find_literal(text, old) != simd::kNpos) {
+        if (old.empty() || (!specs[i].foreign && simd::find_literal(text, old) != simd::kNpos)) {
             continue;
         }
         const auto earlier = specs.first(i);
@@ -1029,7 +1058,9 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
         const auto& old = owned.emplace_back(edit::with_endings(s.old, big->crlf));
         const auto& with = owned.emplace_back(edit::with_endings(s.replacement, big->crlf));
         std::vector<std::uint64_t> hits;
-        if (s.all && big->basis.known) {
+        if (s.foreign) {
+            // its bytes are other characters there
+        } else if (s.all && big->basis.known) {
             auto all = literal_hits(file, old);
             if (!all) {
                 return std::unexpected(all.error());
@@ -1266,6 +1297,7 @@ struct Rule {
     std::optional<search::Alphabet> alphabet{};
     boost::regex narrow_re = boost::regex();
     bool refers_back = false; // then the characters of the file need bytes of their own too
+    bool foreign = false;     // a literal `old` the file's encoding lacks: Spec::foreign
 };
 
 // `.` stops at a line end, as in grep and sed: `from .*;` must not run on to the last `;` of the
@@ -1516,6 +1548,9 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
             }
             continue;
         }
+        if (r.foreign) {
+            continue;
+        }
         const auto& old = owned.emplace_back(edit::with_endings(r.old, crlf));
         const auto& with = owned.emplace_back(edit::with_endings(r.with, crlf));
         mark = config::mark_in(with);
@@ -1582,7 +1617,7 @@ struct FilePlan {
     FileStamp stamp{};
     bool binary = false;
     bool too_big = false; // over kInMemoryEditBytes, and a rule is a regex
-    std::string unfit{};  // why the `new` of a rule that matches does not go in
+    std::string unfit{};  // why the `new` of a rule that matches does not go in: then no splices
     bool whole = false;   // FileState::Seen::whole after the replace
     std::size_t added = 0;
     std::size_t removed = 0;
@@ -1614,8 +1649,10 @@ FileRules as_in_file(std::span<const Rule> rules, Charset charset) {
         } else {
             out.unfit.push_back(i);
         }
-        if (!r.re) {
-            r.old = in_charset(r.old, charset).value_or(r.old);
+        if (auto old = r.re ? std::nullopt : in_charset(r.old, charset)) {
+            r.old = std::move(*old);
+        } else {
+            r.foreign = !r.re;
         }
     }
     return out;
@@ -1664,7 +1701,7 @@ plan_file(const std::filesystem::path& f,
         const auto start = conventions.bom ? kUtf8Bom.size() : 0;
         const auto text = std::string_view(p.bytes).substr(start);
         Keys file_keys(text, keys, kKeysAhead);
-        const auto charset = past_ascii(rules) ? charset_of(text) : Charset::utf8;
+        const auto charset = past_ascii(rules) ? charset_of(p.bytes) : Charset::utf8;
         FileRules fitted;
         if (charset != Charset::utf8) {
             fitted = as_in_file(rules, charset);
@@ -1678,11 +1715,15 @@ plan_file(const std::filesystem::path& f,
                        per_rule,
                        p.added,
                        p.removed);
+        // First: nothing goes into such a file, so nothing of it can be in the way of the others.
+        p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, charset);
+        if (!p.unfit.empty()) {
+            return p;
+        }
         if (!splices) {
             return std::unexpected(std::format("{}: {}", f.string(), splices.error()));
         }
         p.splices = std::move(*splices);
-        p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, charset);
         for (auto& splice : p.splices) {
             splice.begin += start;
             splice.end += start;
@@ -1711,6 +1752,9 @@ plan_file(const std::filesystem::path& f,
     std::vector<Tagged> found;
     Keys file_keys(big->file, keys, kKeysAhead);
     for (std::size_t i = 0; i < rules.size(); ++i) {
+        if (fitted.own[i].foreign) {
+            continue;
+        }
         const auto& old = p.owned.emplace_back(edit::with_endings(fitted.own[i].old, big->crlf));
         const auto& with = p.owned.emplace_back(edit::with_endings(fitted.own[i].with, big->crlf));
         auto hits = literal_hits(big->file, old);
@@ -1732,6 +1776,10 @@ plan_file(const std::filesystem::path& f,
         p.removed += hits->size() * edit::count_lines(rules[i].old);
         p.added += hits->size() * edit::count_lines(rules[i].with);
     }
+    p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, *charset);
+    if (!p.unfit.empty()) {
+        return p;
+    }
     auto in_order = ordered(std::move(found));
     if (!in_order) {
         return std::unexpected(std::format("{}: edits {} and {} overlap; merge them",
@@ -1740,7 +1788,6 @@ plan_file(const std::filesystem::path& f,
                                            in_order.error().second));
     }
     p.splices = std::move(*in_order);
-    p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, *charset);
     p.mapped = std::move(big->file);
     return p;
 }
@@ -1833,11 +1880,14 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
             left_out.add("left out, not searched: " + why);
             continue;
         }
-        if (p.splices.empty()) {
+        if (p.splices.empty() && p.unfit.empty()) {
             continue;
         }
         if (const auto& why = writable ? p.unfit : f.refused; !why.empty()) {
-            left_out.add(std::format("left out, {} matches: {}", p.splices.size(), why));
+            const auto matches = p.unfit.empty()
+                                     ? p.splices.size()
+                                     : std::accumulate(met.begin(), met.end(), std::size_t{0});
+            left_out.add(std::format("left out, {} matches: {}", matches, why));
             continue;
         }
         if (!job.dry) {

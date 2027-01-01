@@ -33,6 +33,7 @@ public:
     void finish_text(std::string_view agent);
 
     void on_text(std::string_view agent, std::string_view delta) override;
+    void on_lines_below(std::string_view text) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
     void on_agent(std::string_view name,

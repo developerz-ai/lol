@@ -138,7 +138,6 @@ void HeadlessLink::hear_locked() {
         if (line != nullptr && agent::trim_chars(line->text, " \t\r\n").empty()) {
             continue; // nothing was entered, as at the prompt
         }
-        session_.hear(line != nullptr ? std::string_view{line->text} : std::string_view{});
         if (line != nullptr && over_) {
             link_.on_notice(std::format("not kept: {}: the run is over, and lol leaves",
                                         session_.scrubbed_line(line->text, kQuotedMax)));

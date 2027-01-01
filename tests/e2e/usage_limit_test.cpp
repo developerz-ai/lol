@@ -2,8 +2,10 @@
 // larger plan. lol by itself asks nobody until the reset; a line they type is asked for real.
 #include "support/repl.hpp"
 
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <format>
@@ -16,14 +18,19 @@ namespace {
 
 constexpr const char* kModel = "claude-e2e-1";
 
+std::string model_of(const std::string& body) {
+    return std::string{boost::json::parse(body).at("model").as_string()};
+}
+
 // The provider's limit: every model call is refused until so many hours from now. 0: lifted.
 struct Limit {
     std::atomic<int> hours{1};
+    std::string of{}; // of this model alone
 
     [[nodiscard]] Responder before(Responder model) {
         return [this, model = std::move(model)](const HttpRequest& q) {
             const int left = hours;
-            if (q.method != "POST" || left == 0) {
+            if (q.method != "POST" || left == 0 || (!of.empty() && model_of(q.body) != of)) {
                 return model(q);
             }
             const auto reset = std::chrono::floor<std::chrono::seconds>(
@@ -63,17 +70,48 @@ TEST_CASE("e2e: after a usage limit the line that says it is lifted reaches the 
     SECTION("while the run still waits") {
         repl.type("I topped up, go on");
     }
-    SECTION("after the same model was picked again") {
-        repl.esc();
-        REQUIRE(repl.shows("stopped"));
-        repl.type(std::format("/model {}", kModel));
-        REQUIRE(repl.shows("saved as the default"));
-        repl.type("go on");
-    }
     INFO(repl.since());
     CHECK(repl.shows("WENT-ON", 30s));
     CHECK(repl.asked_with("THE-ASK") > refused);
     CHECK(repl.done());
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a model that is picked is asked for real before any line is typed", "[e2e]") {
+    // An agent found it out of fuel for three hours. They topped up and picked it; what wakes main
+    // then is the end of a command, and no line of theirs.
+    constexpr const char* kSpent = "claude-e2e-2";
+    ScriptedModel model{kModel};
+    model.also_lists(kSpent);
+    const Gate gate{"", "command"};
+    auto in_background = gate.bash();
+    in_background.insert(in_background.size() - 1, R"(,"background":true)");
+    model.main(
+        {{Call{"t0", "bash", in_background},
+          Call{"t1",
+               "task",
+               std::format(R"({{"prompt":"THE-ERRAND","why":"test","model":"{}"}})", kSpent)}},
+         {Say{"IT-IS-OUT"}},
+         {Say{"HEARD-THE-COMMAND"}}});
+    model.agent("THE-ERRAND", {{Say{"ERRAND-DONE"}}}); // the next of its models does it
+    Limit limit{.hours = 3, .of = kSpent};
+    Repl repl{limit.before(model.responder())};
+    const Gate here{repl.root(), "command"};
+    repl.start({"-m", kModel});
+    repl.type("THE-ASK");
+    REQUIRE(repl.shows("IT-IS-OUT"));
+    REQUIRE(repl.done());
+    const auto asked = [&] { return std::ranges::count(repl.asked(), limit.of, model_of); };
+    REQUIRE(asked() == 1);
+    limit.hours = 0;
+    repl.mark();
+    repl.type(std::format("/model {}", kSpent));
+    REQUIRE(repl.shows("saved as the default"));
+    here.open();
+    CHECK(repl.shows("HEARD-THE-COMMAND", 30s));
+    INFO(repl.since());
+    CHECK_FALSE(repl.since().contains("out of fuel"));
+    CHECK(asked() == 2);
     CHECK(repl.quit());
 }
 

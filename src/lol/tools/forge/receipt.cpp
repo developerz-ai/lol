@@ -2,6 +2,7 @@
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/forge/body_file.hpp"
+#include "lol/tools/forge/common.hpp"
 
 #include <boost/system/system_error.hpp>
 
@@ -180,7 +181,7 @@ std::string with_receipt(std::string_view body, std::string_view receipt) {
 }
 
 asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, const Ctx& ctx) {
-    if (!ctx.services.checks) {
+    if (!ctx.services.checks || !of_project(ctx)) {
         co_return std::string();
     }
     const auto not_updated = [](std::string_view why) {

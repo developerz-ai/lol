@@ -122,12 +122,13 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                     notify->push(
                         std::format("pr wait {}: PR #{} could not be checked {} times in a "
                                     "row; last error: {}. Nothing waits for it now: pr {{action: "
-                                    "\"wait\", pr: {}}} starts again",
+                                    "\"wait\", pr: {}}} starts again{}",
                                     handle->id,
                                     pr,
                                     errors,
                                     s.error(),
-                                    pr));
+                                    pr,
+                                    watcher.where));
                     co_return;
                 }
                 continue;
@@ -149,16 +150,18 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
             const auto watched = f.state == "MERGED" && gh->state().merging(f.url)
                                      ? watch_merge(f, watcher)
                                      : std::string();
-            notify->push(std::format("pr wait {}: PR #{} is no longer pending\n{}{}",
+            notify->push(std::format("pr wait {}: PR #{} is no longer pending\n{}{}{}",
                                      handle->id,
                                      pr,
                                      settled.text,
-                                     watched));
+                                     watched,
+                                     watcher.where));
             co_return;
         }
     } catch (const std::exception& e) {
         if (!handle->stop) {
-            notify->push(std::format("pr wait {}: PR #{} stopped: {}", handle->id, pr, e.what()));
+            notify->push(std::format(
+                "pr wait {}: PR #{} stopped: {}{}", handle->id, pr, e.what(), watcher.where));
         }
     }
 }
@@ -170,23 +173,8 @@ struct Merge {
     std::string base;
     TimePoint at;
     bool base_unchecked = false; // before it: PrFacts
+    std::string where;           // Watcher::where
 };
-
-// `https://github.com/acme/widget/pull/12`
-std::optional<Repo> repo_of(std::string_view pr_url) {
-    std::array<std::string, 3> parts;
-    auto rest = pr_url.substr(std::min(pr_url.size(), pr_url.find("://"))); // npos: nothing
-    rest.remove_prefix(std::min<std::size_t>(rest.size(), 3));
-    for (auto& part : parts) {
-        const auto slash = rest.find('/');
-        if (slash == rest.npos || slash == 0) {
-            return std::nullopt;
-        }
-        part = rest.substr(0, slash);
-        rest.remove_prefix(slash + 1);
-    }
-    return Repo{.host = parts[0], .owner = parts[1], .name = parts[2]};
-}
 
 constexpr std::size_t kNamed = 8; // red jobs in one reminder
 
@@ -210,7 +198,7 @@ std::string told_red(const Merge& m,
     return std::format(
         "PR #{} is merged, and {} is red at its merge commit {}: {}.{}{} Mend {} in a "
         "new PR before the next merge, or revert it. When that was red before this "
-        "merge too (`gh run list --branch {}`), say so in the report",
+        "merge too (`gh run list --branch {}`), say so in the report{}",
         m.pr,
         m.base,
         sha.substr(0, 9),
@@ -218,7 +206,8 @@ std::string told_red(const Merge& m,
         billing.empty() ? "" : std::format(" {}.", billing),
         logs.empty() ? "" : logs + ".",
         m.base,
-        m.base);
+        m.base,
+        m.where);
 }
 
 // One that waits for an approval does not: nobody may be there to give it.
@@ -375,12 +364,13 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
                     lost = std::format(
                         "the checks of PR #{} on {} after its merge could not be read {} times in "
                         "a row, and nothing watches them now; last error: {}. Look once: `gh run "
-                        "list --commit {}`",
+                        "list --commit {}`{}",
                         merge.pr,
                         merge.base,
                         errors,
                         landed ? later.error : landed.error(),
-                        landed ? later.unread : sha);
+                        landed ? later.unread : sha,
+                        merge.where);
                     break;
                 }
                 continue;
@@ -403,10 +393,11 @@ asio::awaitable<void> watch_loop(GhRunner* gh,
         if (!watch->stop) {
             tell(held);
             notify->push(std::format("the checks of PR #{} on {} after its merge are not watched "
-                                     "any more: {}",
+                                     "any more: {}{}",
                                      merge.pr,
                                      merge.base,
-                                     e.what()));
+                                     e.what(),
+                                     merge.where));
         }
     }
 }
@@ -443,10 +434,26 @@ asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
                              *pr));
 }
 
+std::optional<Repo> repo_of(std::string_view pr_url) {
+    std::array<std::string, 3> parts;
+    auto rest = pr_url.substr(std::min(pr_url.size(), pr_url.find("://"))); // npos: nothing
+    rest.remove_prefix(std::min<std::size_t>(rest.size(), 3));
+    for (auto& part : parts) {
+        const auto slash = rest.find('/');
+        if (slash == rest.npos || slash == 0) {
+            return std::nullopt;
+        }
+        part = rest.substr(0, slash);
+        rest.remove_prefix(slash + 1);
+    }
+    return Repo{.host = parts[0], .owner = parts[1], .name = parts[2]};
+}
+
 Watcher::Watcher(const Ctx& ctx)
     : gh(ctx.services.gh)
     , executor(ctx.services.executor)
-    , main(ctx.services.main_news ? ctx.services.main_news() : ctx.agent.reminders) {
+    , main(ctx.services.main_news ? ctx.services.main_news() : ctx.agent.reminders)
+    , where(where_it_is(ctx)) {
 }
 
 std::string watch_merge(const PrFacts& merged, const Watcher& watcher) {
@@ -476,7 +483,8 @@ std::string watch_merge(const PrFacts& merged, const Watcher& watcher) {
                                     .repo = std::move(*repo),
                                     .base = merged.base_ref,
                                     .at = now,
-                                    .base_unchecked = merged.base_unchecked},
+                                    .base_unchecked = merged.base_unchecked,
+                                    .where = watcher.where},
                               watcher.main),
                    asio::detached);
     return std::format("\nlol watches what {} runs on {} now: red wakes main, green says nothing. "
