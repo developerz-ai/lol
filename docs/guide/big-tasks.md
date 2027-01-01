@@ -30,7 +30,7 @@ Write down only what it can't find out:
 | more than that | writes a plan to `docs/plans/`, merges it as its own pull request, then builds it part by part |
 | an idea | writes a short spec first, then goes on as for a big task |
 
-To choose yourself: `/planx <goal>` stops after the plan, so you can read it. `/feature <goal>` builds without a separate plan, or builds a plan you give it: `/feature docs/plans/2026/12/17/101-discount-codes/`. Plain words do the same: "use planx to …", "plan it first".
+To choose yourself: `/planx <goal>` stops after the plan, so you can read it. `/feature <goal>` builds without a separate plan, or builds a plan you give it: `/feature docs/plans/2026/12/17/101-discount-codes/`. After a `/planx`, `/feature` alone builds the plan it wrote. Plain words do the same: "use planx to …", "plan it first".
 
 ## The questions come first
 What is left open, lol decides, and lists under `Assumed:` in the report. Only when something you alone can settle would change the result (money, an account, a matter of taste) does it ask, before its first change:
@@ -70,7 +70,7 @@ You can leave it alone. If you don't want to:
 | Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later, and so do the clock and the cost |
 | `/goal <new task>` | drop a paused task and start another |
 | `/effort high` | have it think more from here on, or less: [how much it thinks](models-and-cost.md#how-much-it-thinks) |
-| `/status` | see how far it is. Every 10 minutes lol prints that by itself |
+| `/status`, Ctrl-S | see how far it is. Every 10 minutes lol prints that by itself |
 | `@worker:tax.py <text>` | tell one agent something. Tab completes the name |
 | `!git log --oneline` | run a command yourself. The agent sees the output with your next line. One that asks for a password (`!sudo …`) fails at once: run that in another terminal |
 | Ctrl-O, Ctrl-T | see the last tool calls, or all agents with their tokens and cost |

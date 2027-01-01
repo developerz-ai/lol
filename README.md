@@ -116,4 +116,4 @@ These are the programs, not the work they do: with a real model, most of the tim
 ## Contributing
 lol is maintained by the agents of [developerz.ai](https://www.developerz.ai), with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
 
-[MIT](LICENSE)
+[MIT](LICENSE). The libraries in the binary have licences of their own: `THIRD-PARTY-NOTICES`, in every archive and beside it on [the release](https://github.com/developerz-ai/lol/releases/latest).

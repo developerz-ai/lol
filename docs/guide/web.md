@@ -62,7 +62,7 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 On top stands how the server does: cpu, with the processor it has, memory and disk, in percent and in GB. Memory or a disk over 85 % is red. Press the red disk to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
 
-The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
+`?`, or the keyboard button beside **Settings**, shows all shortcuts; in a menu and in the tooltip of a button you see the key for it. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
 
 On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
 
@@ -78,7 +78,7 @@ Going to a terminal on another server and back is at once: the last six you left
 |---|---|
 | T, N | new terminal, new task |
 | R, D | split to the right, split down |
-| an arrow | go to the terminal on that side |
+| an arrow | go to the terminal on that side; from the top one up to the tabs, from the left one to the sidebar, and back |
 | +, - | larger, smaller |
 | X | close |
 | B | fold the left sidebar |
@@ -98,12 +98,14 @@ Press a file to see its changes. The button at the right end of the page's head,
 | To | Do |
 |---|---|
 | read a file | press it. It is read again when an agent writes it |
-| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a bar for the old lines, and **Roll back** to have them again. **Roll back all** puts the whole file back to the last commit. What is staged of it is lost too, and the question says so when that is a third version |
-| go through all changes | `F7`, and `Shift+F7` to go back; after the last one in a file comes the next file of the list |
+| see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a blue bar or a wedge for the old lines. To have them back, tell lol |
+| go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list |
 | change a file | **Edit**, or `E`, then `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. What you typed and did not save is still there when you open the file again |
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
 | find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |
-| make a file or folder | the buttons over the tree, or the menu of a row. `docs/notes/today.md` makes the folders too |
+| make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |
+| bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first |
+| go from files to changes to search | `Ctrl+Shift+E`, `Ctrl+Shift+G`, `Ctrl+Shift+F` |
 | rename or move | `F2`, or drag it onto a folder |
 | delete | `Delete`. It asks, as it is for good: only what the last commit has can be brought back |
 

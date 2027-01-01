@@ -26,7 +26,7 @@ lol sizes it and runs the whole thing in one go:
 The judge keeps it going until done ([03](03-agent-loop.md)). The other commands choose the path themselves: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
 ## `/planx <goal>` — plan only
-Writes a plan another agent (or a later `/feature`) executes with no other context. No source edits.
+Writes a plan another agent (or a later `/feature`) executes with no other context. No source edits. Alone it is refused: lol asks for a goal and starts nothing.
 
 ```
 docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 1, else 101
@@ -47,7 +47,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - Skip for a one-file fix: say so and do nothing.
 
 ## `/feature <goal>` — idea to merged, never stops early
-A `/goal` that starts at the build: no sizing, no plan of its own.
+A `/goal` that starts at the build: no sizing, no plan of its own. Alone it builds the plan this session wrote and has not built; with none it is refused as `/planx` is.
 
 1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a question about scope.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
@@ -87,8 +87,9 @@ Then `git init`, first commit. (`gh repo create --private` only when the idea or
 Claude Code's `/init`, done properly: read the tree, build files, CI config, test layout, recent `git log`; then write or **update** (never clobber):
 - `CLAUDE.md`: stack + versions, exact commands (setup/dev/test/lint/gate), layout map, conventions observed in code, preventive rules (bugs an agent would write without the rule), status. Under ~200 lines; index, don't inline.
 - `AGENTS.md` symlink if absent.
-- One gate command: the repo's own named, else a `bin/check` around its real lint, typecheck and test.
-- `docs/plans/`; `tmp/` and `.claude/worktrees/` in `.gitignore`.
+- One gate command: the repo's own named, else a `bin/check` around its real lint, typecheck and test. Its line stands under `## Commands` and ends in `# the gate`: there lol reads which command is heavy whatever its name ([15 § 8](15-contracts.md)), and which check a PR shows first.
+- `docs/plans/`; `tmp/` and `.claude/worktrees/` in `.gitignore`, for teammates without lol; no other run touches it for lol's own state ([09](09-hygiene.md)).
+- No `planx.md` or `feature.md` of its own: lol's are built in, and such a file is `/lplanx` or `/lfeature` beside them.
 Existing `.claude/` content is kept; lol merges, and reports what it added or changed.
 
 ## `/resume [n]` — back to where it was
@@ -132,25 +133,29 @@ The slider has the levels this model really has ([02](02-providers-and-profiles.
 ### Auto staff: a smart plan, cheap code, a strong check
 For a bigger goal lol plans with the smartest model, codes with the cheapest one that is good enough, and has the work checked by a strong model of another family. Small tasks stay on main: no planner, no staff.
 
-**On by default** (owner, 2026-12-20: "main = boss, plan = smart guys, feature = workers"); `LOL_AUTO_STAFF=0` keeps every role on main. Without Epoch's index, or a score of main's in it, prices stand for strength. The one measured comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min: the default is the owner's call, the A/B is still owed ([00 § Limits](00-thesis.md)).
+**On by default** (owner, 2026-12-20: "main = boss, plan = smart guys, feature = workers"); `LOL_AUTO_STAFF=0` keeps every role on main. Without Epoch's index prices stand for strength; for a main that the index does not know, its price does (below). The one measured comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min: the default is the owner's call, the A/B is still owed ([00 § Limits](00-thesis.md)).
 
-**Capability** is the [Epoch Capabilities Index](https://epoch.ai/benchmarks) (Epoch AI, CC BY 4.0; [decision 012](../decisions/012-auto-staff-on-an-open-index.md)). It says how capable a model is in general, not how well it codes. Two models are equal when each score lies inside the other's interval. "Top" is the best score in the index.
+**Capability** is the [Epoch Capabilities Index](https://epoch.ai/benchmarks) (Epoch AI, CC BY 4.0; [decision 012](../decisions/012-auto-staff-on-an-open-index.md)). It says how capable a model is in general, not how well it codes. Two models are equal when each score lies inside the other's interval. "Top" is the best score in the index of a model that anybody can call: one that Epoch lists with limited access, unreleased or without an API sets no floor for the others (GPT-Ada, 2026-12-21, pushed each floor up by 1.2 points and GPT-6.1 Terra out of the judges).
 **Price** is $ per million tokens at the mix lol's runs have: 94 % cached reads, 4 % input, 2 % output, so a cheap input price with a dear cache does not look cheap. An unknown cache price counts as the input price.
 
 | Role | Auto pick |
 |---|---|
 | `main` | your `/model` choice |
-| `plan` | equal to the best in the profile, also when that is above main; of those main itself, then main's family, then the cheapest |
-| `worker`, `explore`, `compact`, pulse | the cheapest within 15 points of top, and never dearer than main. Main keeps the role when it clears that floor and the pick would not save 40 % |
+| `plan` | equal to the best in the profile that costs at most 50 times main's price, also when that is above main; of those main itself, then main's family, then the cheapest |
+| `worker`, `explore`, `compact`, pulse | the cheapest within 20 points of top, and never dearer than main. Main keeps the role when it clears that floor and the pick would not save 40 % |
 | `judge`, `review` | the cheapest within 10 points of top from another family than the models that did the work; none → main |
 
 - **Main on a subscription** → only models that are paid for too, or free, are picked: a model billed by the token, as a router's OpenRouter account serves them, waits for your words.
 - **Never picked**: no score (where main has one), no price, no tool calling, less than 128k context, a `:variant`, a `~latest` alias, free, preview, beta, deprecated or expiring, and any model that says it uses what is sent to it (the cheap "contributor" tiers). On OpenRouter such requests also carry `data_collection: "deny"`. Other gateways publish nothing about this: there lol only knows the name and the description.
 - `compact` also needs main's context window, and its input price must be under main's cached one: summing up on main reads main's cache.
+- **A main without a score** (69 of the 109 priced models that came to OpenRouter from September to December 2026, `:variants` aside: Epoch scores a model later, or never) → the others are picked by their scores all the same, and main's price stands for its strength: the best plans when it is dearer than main (else main does), the worker is the cheapest good enough that is cheaper, main judges and sums up. Prices alone decided before: the dearest model of the list planned, GPT-5.5 Pro, weaker than GPT-6.1 Terra, at 11 to 6,400 times main's price.
+- **No index, or no score for anything in the profile** → the dearest within ten times main's price plans, the cheapest under $1/M input works. A price alone is no reason to pay more.
+- **Why at most 50 times main's price**: nobody should pay a hundred times main's price for a plan they did not ask for. The best model costs 31 times Claude Haiku 5.5 or GPT-6 Luna and 40 times DeepSeek V4.1 Flash, so these keep it; 102 of those 109 mains do. The other seven cost under $0.014 per million tokens and get the best below the line. GPT-6.3 Astra, 62 times Luna's price, no longer plans for it: GPT-6.1 Terra does, at 8 times. A main that costs nothing plans itself. Your own words name any model.
+- **Why 20 points for a worker**: the floor was 15 points, and the best score rose from 175 to 176.5 in two weeks while the cheap models stood still at 157 to 160. That alone moved the work from Claude Haiku 5.5 to Claude Sonnet 5.6, at 16 times the price. Cheap models do this work by design: main and the judge check it, and a worker that fails climbs.
 - **Main under the floor and nothing cheaper is good enough** → main codes, and only slices specified down to files, steps and checks.
 - **Escalation per slice**: a worker that has failed its check twice goes on on the planner's model, with the findings so far. The judge is then picked again, from another family than that one. A round failed when its report was `partial` or said no status, or claimed a pass that no run of its own backs, or when by the next follow-up a test or a build of main's had come out red, or a reviewer had found something, in a file of its set or its worktree: what names no file of its own is not held against it. Another model that main itself names for the slice starts anew: it has two failed checks of its own before the planner's model takes over. New work for a worker whose last slice was done is no failure, nor is an end that says nothing of the model (`blocked` by a key or a collision, an Esc, a provider that is gone): a cheap worker given its third slice went to the dearest model, and the user read that it had failed twice.
 - **Per job**: main staffs each job by what it needs, with `task {model}`: mechanical work on the cheapest that will do, an everyday slice on the worker, a hard one (design, concurrency, a bug that survived a try) on a step up, the top of the list only where a miss costs more than its price.
-  - Main sees a short list, not the catalog: capability and price against its own. It is a ladder, cheapest first: the cheapest that is good enough (within 20 points of top, or as good as main), then only clear steps up (neither score inside the other's interval), and nothing that is dearer than main and no better; a step the next one beats for less than half as much again is left out. No step between main's price and ten times it → the cheapest there that is clearly better than main joins (without a score of main's: the cheapest good enough to code). At most six.
+  - Main sees a short list, not the catalog: capability and price against its own. It is a ladder, cheapest first: the cheapest that is good enough (within 20 points of top, or as good as main), then only clear steps up (neither score inside the other's interval), and nothing that is dearer than main and no better; a step the next one beats for less than half as much again is left out. No step between main's price and ten times it → the cheapest there that is clearly better than main joins (without a score of main's: the cheapest good enough). At most six.
   - The ladder ends with the first step beyond ten times main's price. Words did not hold the cost: shown the strongest model at 40 times its own price, a cheap main put the hard job there nearly every time, "only where a miss costs more than its price" or not. What a step up cannot do still reaches the planner's model by itself (escalation, above).
   - **A model far dearer than main is never main's own idea.** Off the list, a cheap main still read the planner's name on its staff line and gave it each hard job. So `task {model}` with one that costs more than ten times main's price, or that is billed by the token beside a main on a subscription, holds only when you named it, its family or its vendor in a line you typed (also before a resume; lol's own pages, a file you attach, what you pipe in beside your words, `CLAUDE.md` and `.claude/` name no model), when your words or a role file gave it a role, or when it is on the list. Else the top of the list does the job (no list: main), and the answer says so with the price. A plan's `strong` seat is no such idea: `task {model: "strong"}` ([05](05-subagents.md) § Roles → models).
   - **The price is in sight.** Main's staff line has the planner's beside its name (`plan claude-fable-5.2 (40x)`), and you get one line as the first agent runs on a model that dear, whoever chose it: `worker:src/net runs on claude-fable-5.2: 40x main's price`.
@@ -165,13 +170,17 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
 - Order of precedence: your words (a model or a list, § Dynamic), then `model:` in a command or role file, then a plan seat's `Model` cell ([05](05-subagents.md)), then auto staff. Auto staff never crosses profiles: a work `/model` never spends a personal account. Your words may ("workers gpt from personal", [02](02-providers-and-profiles.md) § Mixing).
 
-What it picks, worked out on the lists of 2026-12-16 (score; $ per million tokens at lol's mix):
-| Profile, main | plan | worker, explore | judge |
-|---|---|---|---|
-| OpenRouter, GLM-5.4 (157; $0.37) | Claude Fable 5.2 (172; $1.13) | Muse Ember 1.1 (160; $0.01) | GPT-6.1 Terra (167; $0.17) |
-| Anthropic, Claude Sonnet 5.5 (166; $0.33) | Claude Fable 5.2 | Claude Haiku 5.5 (160; $0.02) | main: one family |
-| OpenAI, GPT-6 Luna (157; $0.02) | GPT-6.3 Astra (175; $1.32) | main: nothing better is as cheap | main |
-| z.ai, GLM-5.4 | main | main | main |
+What it picks, worked out on the lists of 2027-01-01 (score; $ per million tokens at lol's mix), and what v1.17.1 picked on the same lists:
+| Profile, main | plan | worker, explore | judge | v1.17.1 |
+|---|---|---|---|---|
+| OpenRouter, Claude Opus 5.6 (176; $0.66) | main | Muse Ember 1.1 (160; $0.01) | GPT-6.1 Terra (168; $0.17) | worker GPT-6.1 Terra, judge Claude Sonnet 5.6 (170; $0.33) |
+| OpenRouter, GLM-5.4 (157; $0.37) | Claude Opus 5.6 | Muse Ember 1.1 | GPT-6.1 Terra | worker GPT-6.1 Terra, judge Claude Sonnet 5.6 |
+| OpenRouter, Kimi K3.2 Flash (no score; $0.04) | Claude Opus 5.6, 18x | Muse Ember 1.1 | main | plan GPT-5.5 Pro (163; $32), 882x |
+| Anthropic, Claude Opus 5.6 | main | Claude Haiku 5.5 (160; $0.02) | main: one family | worker Claude Sonnet 5.6 |
+| Anthropic, Claude Sonnet 5.6 | Claude Opus 5.6 | Claude Haiku 5.5 | main | worker main |
+| OpenAI, GPT-6.3 Astra (175; $1.32) | main | GPT-6 Luna (157; $0.02) | main | worker GPT-6.1 Terra |
+| OpenAI, GPT-6 Luna | GPT-6.1 Terra, 8x | main: nothing better is as cheap | main | plan GPT-6.3 Astra, 62x |
+| z.ai, GLM-5.4 | main | GLM-5.3 (157; $0.10) | main | worker main |
 | a list without prices lol can read (Requesty, most local servers) | main | main | main |
 
 ### Dynamic: say it in words, per command

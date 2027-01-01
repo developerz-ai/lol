@@ -80,8 +80,9 @@ Next: [give it something big](big-tasks.md).
 | You want | Do |
 |---|---|
 | the commands | type `/`: they show as you type, your project's own too. `/help` says what each does |
-| a text of several lines | paste it, or start a new line with Ctrl-J. More than three pasted lines show as `[pasted #1: 40 lines]` and are sent whole |
+| a text of several lines | paste it, or start a new line with Ctrl-J (in many terminals Shift-Enter too). More than three pasted lines show as `[pasted #1: 40 lines]` and are sent whole |
 | what you typed before | `↑`, also from earlier sessions; Ctrl-R searches |
+| the last change to your line back | Ctrl-Z |
 | to leave, and go on later | `/exit` or Ctrl-C twice, then `lol -c` in the same project |
 
 In your shell, `lol -h` lists every command and flag, and a mistyped one gets the right one named. Each subcommand has its own `-h`: `lol connect -h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
@@ -120,5 +121,7 @@ Install what is missing first, as root:
 | Fedora | `dnf install -y openssl git` |
 
 The signature check needs OpenSSL 3 or `ssh-keygen` (every Mac has it). Without either nothing is installed, and the script prints the command that installs OpenSSL.
+
+lol may be the container's first process (`docker run … lol -p "…"`): it waits for what commands leave behind itself, so `--init` is not needed. With a limit of processes (`--pids-limit`), leave room for lol's own threads beside what your build starts.
 
 Without a terminal the script does not start `lol init`: set the provider's key in the environment, and run tasks with [`lol -p`](scripts.md).
