@@ -300,6 +300,9 @@ void ReplDesk::submit(ui::Input input) {
         link_->say(typed_text(input));
     }
     session_.typed(input.pieces); // none for argv's prompt: run_session() stored it
+    session_.hear(std::ranges::any_of(input.pieces, &ui::Pastes::Piece::pasted)
+                      ? std::string{}
+                      : typed_text(input));
     switch (input.kind) {
     case K::shell:
         shell(input.text);
@@ -438,6 +441,7 @@ std::optional<std::string> ReplDesk::recall() {
         }
         q->sent = false;
     }
+    session_.hear({});
     auto typed = std::move(line->typed);
     queued_.erase(line);
     deliver_locked();
@@ -447,6 +451,7 @@ std::optional<std::string> ReplDesk::recall() {
 
 void ReplDesk::interrupt() {
     log::info("repl: interrupt");
+    session_.hear({});
     std::optional<std::string> paused;
     bool ends_run = false;
     {

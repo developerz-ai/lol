@@ -107,7 +107,7 @@ Looked looked_at(std::string_view result) {
     return out;
 }
 
-// `cd ../other && gh pr merge 7`: the directory when it may be of another repo, or of a submodule;
+// `cd ../other && gh pr create`: the directory when it may be of another repo, or of a submodule;
 // empty in this one. lol's worktrees are of this one.
 std::string outside(const std::string& dir, const fs::path& root) {
     if (dir == root) {
@@ -965,13 +965,13 @@ agent::PrEntry RunFacts::with_gate_locked(std::string_view agent, agent::PrEntry
     return entry;
 }
 
-// The run's own PRs that a finished call opened, merged or asked to merge.
+// The run's own PRs that a finished call opened or merged.
 std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
                                                        const provider::ToolResult& result) {
     std::vector<agent::PrEntry> out;
     const auto now = std::chrono::system_clock::now();
     for (auto& act : pr_acts(pending.call, result)) {
-        const auto did = act.did;
+        const bool merged = act.did == PrAct::Did::merged;
         // An agent's own directory is of this repo.
         const auto dir = after_cd(pending.home, act.dir);
         const auto elsewhere =
@@ -980,15 +980,13 @@ std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
         if (!entry) {
             continue;
         }
-        if (did == PrAct::Did::merged) {
+        if (merged) {
             entry->merged_at = now_iso();
-        } else if (did == PrAct::Did::opened) {
+        } else {
             entry = with_gate_locked(pending.agent, std::move(*entry));
             entry->by = pending.agent;
         }
-        if (did != PrAct::Did::asked) {
-            note_pr_locked(entry->number, did == PrAct::Did::merged);
-        }
+        note_pr_locked(entry->number, merged);
         out.push_back(std::move(*entry));
     }
     return out;

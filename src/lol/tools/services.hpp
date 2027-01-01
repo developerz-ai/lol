@@ -4,6 +4,7 @@
 // every tool runs in tests against a fake. A null pointer means "not available on this box": the
 // tool says so in its result instead of pretending.
 
+#include "lol/guards/merge_asked.hpp"
 #include "lol/guards/user_work.hpp"
 
 #include <sys/types.h>
@@ -124,7 +125,7 @@ struct Services {
     std::function<boost::asio::awaitable<std::vector<std::string>>(
         std::string branch, std::string head, std::filesystem::path cwd)>
         unpushed{};
-    // What the user's own lines let pass for the merge of this PR ("merge #7 although it is red").
+    // What the user's own line lets pass for the merge of this PR (guards::merge_line).
     // Empty: nobody heard the user, and nothing may pass.
     std::function<std::optional<guards::MergeAsked>(std::int64_t pr)> merge_asked{};
     // Where the news goes that is main's, whichever agent's call brought it. Empty: the caller's.

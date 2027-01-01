@@ -35,13 +35,6 @@ std::string_view word_of(std::string_view text) {
     return text.substr(0, text.find_first_of(" \n"));
 }
 
-// `7` or `#7`; 0 for a branch, or for what only the shell knows.
-int pr_number(std::string_view operand) {
-    operand.remove_prefix(operand.starts_with('#') ? 1 : 0);
-    const bool digits = operand.find_first_not_of("0123456789") == operand.npos;
-    return digits ? leading_number(operand) : 0;
-}
-
 // `o/r`, `github.com/o/r` and `https://github.com/o/r.git` → `o/r`; empty for what only the shell
 // knows. It goes into a command, so nothing else gets through.
 std::string repo_slug(std::string_view text) {
@@ -73,67 +66,6 @@ std::optional<std::string> repo_named(std::span<const std::string> words) {
         }
         if (word.starts_with("-R")) {
             return repo_slug(word.substr(2));
-        }
-    }
-    return std::nullopt;
-}
-
-// The words of a command that are no option, nor the value of one of `with_value`.
-std::vector<std::string_view> operands(std::span<const std::string> words,
-                                       std::span<const std::string_view> with_value) {
-    std::vector<std::string_view> out;
-    for (std::size_t i = 0; i < words.size(); ++i) {
-        if (words[i].contains('>')) {
-            i += words[i].ends_with('>') ? 1U : 0U; // `2>&1`, `> file`
-        } else if (!words[i].starts_with('-')) {
-            out.emplace_back(words[i]);
-        } else {
-            i += std::ranges::contains(with_value, words[i]) ? 1U : 0U;
-        }
-    }
-    return out;
-}
-
-// The merge that a `gh` command asks for: `pr merge 7`, or the API's own call.
-std::optional<PrAct> merge_in(std::span<const std::string> args) {
-    static constexpr std::array<std::string_view, 10> kWithValue{"-b",
-                                                                 "--body",
-                                                                 "-F",
-                                                                 "--body-file",
-                                                                 "-t",
-                                                                 "--subject",
-                                                                 "-A",
-                                                                 "--match-head-commit",
-                                                                 "-R",
-                                                                 "--repo"};
-    const auto has = [args](std::string_view word) { return std::ranges::contains(args, word); };
-    PrAct act{.did = Did::asked};
-    if (starts(args, {"pr", "merge"})) {
-        if (has("--disable-auto") || has("--help") || has("-h")) {
-            return std::nullopt;
-        }
-        const auto named = operands(args.subspan(2), kWithValue);
-        const auto which = named.empty() ? std::string_view{} : named.front();
-        if (auto url = pull_url(which); url.number > 0) {
-            act.number = url.number;
-            act.repo = std::move(url.repo);
-            act.named = true;
-        } else {
-            act.number = pr_number(which);
-        }
-        return act;
-    }
-    if (starts(args, {"api"}) && (has("PUT") || has("-XPUT") || has("--method=PUT"))) {
-        for (const auto& word : args) { // repos/o/r/pulls/7/merge
-            const auto rest = after(word, "/pulls/");
-            if (!rest.ends_with("/merge")) {
-                continue;
-            }
-            const auto repo = std::string_view{word}.substr(0, word.find("/pulls/"));
-            act.number = pr_number(rest.substr(0, rest.find('/')));
-            act.repo = repo_slug(after(repo, "repos/"));
-            act.named = !repo.contains("{owner}") && !repo.contains(":owner");
-            return act;
         }
     }
     return std::nullopt;
@@ -183,11 +115,10 @@ std::vector<PrAct> gh_acts(std::string_view line, std::string_view result) {
     }
 
     struct Create {
-        std::size_t at = 0; // in `out`
+        PrAct act;
         bool failed = false;
     };
 
-    std::vector<PrAct> out;
     std::vector<Create> creates;
     // `gh pr create && gh pr checks --watch` that ended red: nothing else on the line prints a PR's
     // URL, so one that is there tells that the create worked. Unless it names the PR in its way.
@@ -198,37 +129,30 @@ std::vector<PrAct> gh_acts(std::string_view line, std::string_view result) {
         const auto args = told(words, "gh");
         const bool creates_one =
             starts(args, {"pr", "create"}) || creates_in_quotes(commands[i].text);
-        auto act = creates_one ? std::optional{PrAct{}} : merge_in(args);
         // `| tee url.txt`, `| tail -1`: what it prints is what came down the pipe.
         const bool passes_on = i > 0 && commands[i - 1].then == Then::pipe && !words.empty() &&
                                std::ranges::contains(kPassOn, std::string_view{words.front()});
         only_creates_tell = only_creates_tell &&
-                            (act || passes_on || starts(args, {"pr", "checks"}) ||
+                            (creates_one || passes_on || starts(args, {"pr", "checks"}) ||
                              starts(words, {"cd"}) || starts(words, {"git", "add"}) ||
                              starts(words, {"git", "commit"}) || starts(words, {"git", "push"}));
-        if (!act) {
+        // Without its URL on the screen, where gh prints it, nothing was opened.
+        if (!creates_one || in_the_way || (urls.empty() && !captured(commands, i))) {
             continue;
-        }
-        if (auto repo = repo_named(words)) {
-            act->repo = std::move(*repo);
-            act->named = true;
         }
         const auto ok = worked(exits, i);
-        act->dir = dirs[i];
-        act->sure = ok.value_or(false);
-        act->command = ok ? as_written(commands, i, i) : with_what_hides(commands, i, i);
-        // Without its URL on the screen, where gh prints it, nothing was opened.
-        if (creates_one ? in_the_way || (urls.empty() && !captured(commands, i)) : ok == false) {
-            continue;
+        PrAct act{.dir = dirs[i],
+                  .sure = ok.value_or(false),
+                  .command = ok ? as_written(commands, i, i) : with_what_hides(commands, i, i)};
+        if (auto repo = repo_named(words)) {
+            act.repo = std::move(*repo);
+            act.named = true;
         }
-        if (creates_one) {
-            creates.push_back({.at = out.size(), .failed = ok == false});
-        }
-        out.push_back(std::move(*act));
+        creates.push_back({.act = std::move(act), .failed = ok == false});
     }
     if (urls.size() == creates.size()) { // else which is whose is not known
         for (std::size_t n = 0; n < urls.size(); ++n) {
-            auto& act = out[creates[n].at];
+            auto& act = creates[n].act;
             if (only_creates_tell || act.sure) {
                 auto url = pull_url(urls[n]);
                 act.number = url.number;
@@ -239,9 +163,10 @@ std::vector<PrAct> gh_acts(std::string_view line, std::string_view result) {
             }
         }
     }
-    for (const auto& create : creates | std::views::reverse) {
-        if (create.failed) {
-            out.erase(out.begin() + static_cast<std::ptrdiff_t>(create.at));
+    std::vector<PrAct> out;
+    for (auto& create : creates) {
+        if (!create.failed) {
+            out.push_back(std::move(create.act));
         }
     }
     return out;

@@ -715,6 +715,7 @@ int run_headless(const cli::Run& run,
     {
         // Gone before the session.
         Beacon beacon(**session, board, run.json ? &json : nullptr, window ? &*window : nullptr);
+        (*session)->hear(prompt == run.prompt ? prompt : ""); // nothing was piped in with it
         outcome = (*session)->run_line(prompt);
         for (int again = 1;
              again <= kSelfResumes &&

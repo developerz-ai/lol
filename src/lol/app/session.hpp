@@ -44,6 +44,7 @@
 #include "lol/config/scratchpad.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/guards/guards.hpp"
+#include "lol/guards/merge_asked.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/provider/fuel.hpp"
@@ -97,6 +98,8 @@ class ProcessGhRunner;
 
 namespace lol::app {
 
+class RecordGate;
+
 // Asks the user which session a bare `-r` resumes (newest first): its index, or why none.
 using PickSession =
     std::function<std::expected<std::size_t, Error>(std::span<const store::Session>)>;
@@ -144,9 +147,9 @@ struct Outcome {
 // owned by the session and released in reverse order; the io threads stop before anything they
 // touch is destroyed.
 //
-// Four files define it: session.cpp opens and ends it, session_record.cpp is its row in lol.db
-// (resume, saves), session_staff.cpp its models, its prompt and what is read again, and
-// session_run.cpp a run.
+// Five files define it: session.cpp opens and ends it, session_record.cpp is its row in lol.db
+// (resume, saves), session_staff.cpp its models, its prompt and what is read again, session_run.cpp
+// a run and session_run_end.cpp what one leaves.
 class Session {
 public:
     // Opens everything a run needs; an Error carries the exit code (2 for setup problems).
@@ -210,6 +213,11 @@ public:
 
     // Enter while the agent works: delivered at the next tool boundary.
     void queue(std::string text, std::string_view typed);
+
+    // The user's next line, all of it as typed, whatever becomes of it; empty for one that they did
+    // not type alone (a paste, piped text), one taken back and an Esc. What it lets pass for a
+    // merge (guards::merge_line) holds until the next one. Any thread.
+    void hear(std::string_view typed);
 
     // ↑ on an empty prompt: takes the last queued line back, if the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall();
@@ -477,7 +485,60 @@ private:
         bool plain = false; // a plain line: no run, so nothing of it is left to go on with
     };
 
-    [[nodiscard]] Outcome run(Work work);
+    struct Running; // one of them, at work
+    struct GateBefore;
+    struct PendingGate;
+    [[nodiscard]] Outcome run(Work asked);
+    // Its parts, in the order they come. First the bill, the staff and what the run was before.
+    void open_run(Running& now);
+    // What main starts with: the prompt and the environment, or what is new in them.
+    [[nodiscard]] agent::AgentSpec spec_for(const Running& now);
+    // Main takes the conversation, and cancel() finds it. An Outcome: it does not start, and what
+    // it was asked is kept for the next line.
+    [[nodiscard]] std::optional<Outcome> take_up(Running& now, agent::Agent& agent);
+    // The run is at work from here on, for lol.db too.
+    void note_start(Running& now);
+    // Main works until the judge says met; a run without one, until its turn ends.
+    boost::asio::awaitable<agent::RunResult> drive(Running& now,
+                                                   agent::Agent& agent,
+                                                   agent::Observer& observer,
+                                                   RecordGate& tools,
+                                                   std::string prompt);
+    // The agent has ended: what it was `asked` stays in the conversation, then the next three.
+    [[nodiscard]] Outcome end_run(Running& now,
+                                  const agent::Agent& agent,
+                                  const RecordGate& tools,
+                                  const std::string& asked,
+                                  const agent::RunResult& result);
+    [[nodiscard]] Outcome
+    outcome_of(const Running& now, const agent::RunResult& result, bool closing) const;
+    // `recorded`: it came as far as to change something. `closing`: nothing waits for git.
+    void store_end(const Running& now,
+                   const agent::RunResult& result,
+                   const Outcome& out,
+                   bool recorded,
+                   bool closing);
+    // Lol's own lines under the report: what is not committed, not pushed, left on the disk.
+    void tell_left(const Running& now, Outcome& out);
+
+    [[nodiscard]] bool begun(const Running& now) const;
+    // What it did in every lol that worked on it.
+    [[nodiscard]] SoFar so_far(const Running& now) const;
+    // The run as lol.db keeps it, neither paused nor asked. Without the commit it stopped at.
+    [[nodiscard]] Unfinished as_it_stands(const Running& now, std::vector<std::string> gaps) const;
+    // Kept so while it works: a crash leaves it unfinished and not paused.
+    void mark(Running& now, const std::vector<std::string>& gaps);
+    // What its changes are measured from, and what it did to them, a row each: the judge weighs
+    // these, and the report names them. The checks it loosened (09 § No gate loosening), whom the
+    // code talks to now, and its commits that stayed here, unless the user wants them to.
+    [[nodiscard]] RunStart run_start(const Running& now) const;
+    [[nodiscard]] boost::asio::awaitable<std::string> loosened(const Running& now);
+    [[nodiscard]] boost::asio::awaitable<std::string> hosts(const Running& now);
+    [[nodiscard]] boost::asio::awaitable<std::string> unpushed(const Running& now);
+    // The report of a run that stopped to ask. `said`: what it reported before that.
+    [[nodiscard]] static std::string asks_report(const std::vector<agent::Question>& asked,
+                                                 std::string_view how_to_answer,
+                                                 std::string_view said = {});
     // What every run checks before anything is prepared; an Outcome = do not start.
     [[nodiscard]] std::optional<Outcome> refuse_run();
     [[nodiscard]] Outcome run_input(const std::string& line,
@@ -760,6 +821,41 @@ private:
         std::optional<Hosts> hosts{};       // the user's own uncommitted ones
     };
 
+    // What the parts of run() share. run() declares it first: the tools, the observer and the agent
+    // hold references into it, and it is gone after all of them.
+    struct Running {
+        explicit Running(Work asked) : work(std::move(asked)), goal(work.run.goal) {}
+
+        // The goal as it stands: what the user typed while the run worked is part of it, and an
+        // agent knows only the lines of its own run.
+        [[nodiscard]] agent::Pins pins() const;
+
+        // News about a run that stopped does not end that run: its status stays what it was.
+        [[nodiscard]] bool aside() const { return work.wake && before_run; }
+
+        std::chrono::system_clock::time_point began = std::chrono::system_clock::now();
+        std::chrono::steady_clock::time_point at_work_since = std::chrono::steady_clock::now();
+        Work work;
+        std::optional<Unfinished> before_run{}; // as it stood when this one came
+        agent::Goal goal;
+        std::string model{};
+        // It goes with the run until that is done, however often it stops. Empty: the session's.
+        std::string own_model{};
+        agent::Report reported{}; // stored with the run
+        bool at_work = false;     // its record is complete: what changes from here on is the run's
+        GateBefore before{};
+        // What the judge's evidence counts from; complete once the tools say recorded.
+        agent::EvidenceCollector::Start started{};
+        const agent::Asking* asking = nullptr; // both live in run(), once they are there
+        const agent::Agent* main = nullptr;
+        // On main's strand. "Like /feature": main loaded the prompt of a run, and its line is that
+        // run's goal from there on (prompts/system.md § A run or a message).
+        std::string loaded_run{};
+        // The same, like its todo list: a PR the ledger learned of reaches status.yml at main's
+        // next exchange, a judge round at once.
+        std::vector<agent::PrEntry> ledger_seen{};
+    };
+
     // What `/compact` must not lose, with no run in flight.
     [[nodiscard]] agent::Pins pins_between_runs();
     // Tells whoever shows or writes text of the keys there are now. A key renewed in the middle of
@@ -872,8 +968,10 @@ private:
     // Of the current request, kept between two, where background agents still work, and stored: the
     // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
-    // Guarded by agent_mutex_; bash then refuses nothing. And what may pass for a merge.
+    // What the user's own words let pass: a removal, which bash then does not refuse, and a merge
+    // past what stands against it, which is never stored. Guarded by agent_mutex_.
     guards::RemovalAsked asked_to_remove_;
+    guards::MergesAsked merges_asked_;
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.
     std::mutex queue_mutex_;
     std::string end_status_;           // what its status is to be, when it is not

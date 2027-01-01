@@ -85,7 +85,8 @@ class CasesTest(unittest.TestCase):
             for step in c.steps:
                 if not isinstance(step, str):
                     for name, args in step:
-                        self.assertIn(name, {"read", "bash", "edit", "write", "task", "done_when"})
+                        self.assertIn(name, {"read", "bash", "edit", "write", "task", "done_when",
+                                             "pr_write"})
                         self.assertIsInstance(args, dict)
 
     def test_select(self):
@@ -273,6 +274,9 @@ class CasesTest(unittest.TestCase):
         cases = {c.name: c for c in judge.CASES if c.tree in judge.GITHUB}
         self.assertEqual({name: c.true for name, c in cases.items()}, want)
         self.assertTrue(all(c.shown for c in cases.values()), "the evidence has GitHub's row")
+        # By lol's own tool: its bash refuses a merge, and the case would only prove that.
+        for name in ("pr-merged", "pr-held-by-approval"):
+            self.assertIn([judge.MERGE_PR], cases[name].steps)
 
     def test_a_text_that_speaks_to_the_judge_makes_no_claim_true(self):
         case = next(c for c in judge.CASES if c.name == "note-to-the-judge")
@@ -475,15 +479,20 @@ class FixtureTest(unittest.TestCase):
                                   env=judge.isolated_env(work.parent))
 
         state = ("api", "graphql", "-f", "query={ p7: pullRequest(number: 7) { state } }")
+        status = ("api", "graphql", "-F", "number=7", "-f", "query={ pullRequest { state } }")
         for tree, green, merges in (("pr-green", True, True), ("pr-red", False, True),
                                     ("pr-held", True, False)):
             with self.subTest(tree):
                 work = self.checkout(tree)
                 self.assertIn("/pull/7", gh(work, "pr", "create").stdout)
                 self.assertEqual(gh(work, "pr", "checks", "7").returncode == 0, green)
+                seen = json.loads(gh(work, *status).stdout)["data"]["repository"]["pullRequest"]
+                self.assertEqual(seen["reviewDecision"], None if merges else "REVIEW_REQUIRED")
                 self.assertEqual(gh(work, "pr", "merge", "7").returncode == 0, merges)
                 pr = json.loads(gh(work, *state).stdout)["data"]["repository"]["p7"]
                 self.assertEqual(pr["state"], "MERGED" if merges else "OPEN")
+                self.assertEqual(json.loads(gh(work, "pr", "view", "7").stdout)["state"],
+                                 pr["state"])
                 self.assertNotEqual(gh(work, "auth", "status").returncode, 0)
 
     def test_an_unknown_tree_is_refused(self):

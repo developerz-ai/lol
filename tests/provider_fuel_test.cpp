@@ -3,9 +3,15 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/strand.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -607,6 +613,9 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
     CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
     CHECK_FALSE(g.exhausted_until("y", "m", now).has_value());
     CHECK(must(g.reading("x")).label == "pool 0/2 ready");
+    FakeClock clock; // a ring before the wait is not lost: the hour is not slept through
+    CHECK(run(g.wait_until(clock, clock.now() + std::chrono::hours{1}, 0)));
+    CHECK(clock.sleeps.empty());
     g.mark_exhausted("y", "m", now + std::chrono::hours{3}); // refused again: the new time
     CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::hours{3});
 }
@@ -655,4 +664,57 @@ TEST_CASE("fuel gauge is safe to share across threads", "[provider][fuel][concur
     threads.clear(); // joins
     CHECK(g.exhausted_until("p0", "m", now).has_value());
     CHECK(g.exhausted_until("p1", "m", now).has_value());
+}
+
+TEST_CASE("fuel gauge: one typed line wakes every agent that waits, on whatever thread",
+          "[provider][fuel][concurrency]") {
+    // The REPL's thread rings, the agents wait on the io threads. Once a round: an agent that it
+    // does not reach would sit out the hour.
+    constexpr int kAgents = 16;
+    constexpr int kRounds = 200;
+    SystemClock clock;
+    FuelGauge g;
+    std::atomic<int> asked = 0; // of all rounds together
+    std::atomic<int> woken = 0;
+    boost::asio::io_context io;
+    const auto wait = [](FuelGauge& gauge,
+                         Clock& time,
+                         std::atomic<int>& before,
+                         std::atomic<int>& after) -> boost::asio::awaitable<void> {
+        for (int round = 0; round < kRounds; ++round) {
+            const auto seen = gauge.asked_again();
+            gauge.mark_exhausted("x", "m", time.now() + std::chrono::hours{1});
+            ++before;
+            if (co_await gauge.wait_until(time, time.now() + std::chrono::hours{1}, seen)) {
+                ++after;
+            }
+        }
+    };
+    for (int agent = 0; agent < kAgents; ++agent) { // each on a strand of its own, as a run's
+        boost::asio::co_spawn(
+            boost::asio::make_strand(io), wait(g, clock, asked, woken), boost::asio::detached);
+    }
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&io] { io.run(); });
+    }
+    const auto reaches = [](const std::atomic<int>& count, int all) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+        while (count != all && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::yield();
+        }
+        return count == all;
+    };
+    int round = 0;
+    while (round < kRounds && reaches(asked, kAgents * (round + 1))) {
+        g.ask_again();
+        if (!reaches(woken, kAgents * (round + 1))) {
+            break;
+        }
+        ++round;
+    }
+    io.stop();
+    threads.clear(); // joins
+    CHECK(round == kRounds);
+    CHECK(woken == kAgents * kRounds);
 }

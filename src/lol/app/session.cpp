@@ -751,7 +751,7 @@ std::expected<void, Error> Session::open_tools() {
         .merge_asked =
             [this](std::int64_t pr) {
                 const std::scoped_lock lock(agent_mutex_);
-                return asked_to_remove_.merge_past(pr);
+                return merges_asked_.of(pr);
             },
         .main_news = [this] { return main_tools_.toolbox->reminders("main"); },
         .blocking = blocking_.get_executor()});

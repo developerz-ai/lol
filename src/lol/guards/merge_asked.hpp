@@ -1,10 +1,11 @@
 #pragma once
 
-// A merge that the user's own words ask for although something stands against it: "merge #7
-// although it is red" (09 § Guards, contracts § 3b). lol merges past a red check or an open thread
-// on no other word than theirs, and never on a model's.
+// The one line by which the user lets a merge go past what stands against it (09 § Guards,
+// contracts § 3b). No other words of theirs do, and none of a model's: free text was read once, and
+// "I don't want you to merge it although it is red" merged.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,23 +13,31 @@
 namespace lol::guards {
 
 struct MergeAsked {
-    std::string words{};             // the sentence, as typed
-    std::vector<std::int64_t> prs{}; // those it names; empty: the one at hand
-    bool checks = false;             // although CI is red, or not over
-    bool reviews = false;            // although a thread is open or changes are requested
+    std::int64_t pr = 0;
+    bool checks = false;  // although it is red
+    bool reviews = false; // although a thread is open or changes are requested
+
+    bool operator==(const MergeAsked&) const = default;
 };
 
-// What the user's line says of it in the end. `forbids`: it takes back what an earlier line asked
-// for ("don't merge it").
-struct MergeWords {
-    std::vector<MergeAsked> asked{};
-    bool forbids = false;
-};
+// The line to type: `merge #7 although it is red`, `merge #7 although its review is open` or
+// `merge #7 although it is red and its review is open`.
+[[nodiscard]] std::string merge_line(const MergeAsked& asked);
 
-// Only an order counts, and only one that says what stands against the merge: "merge it" alone asks
-// for none of this, "merge it anyway" does not say what it is about, and "merge it once CI is
-// green, even if that fails first" has a condition. Of what is not understood the refusal names the
-// line to type. What was piped in with the request is not the user's.
-[[nodiscard]] MergeWords merge_words(std::string_view text);
+// What `typed` lets pass when all of it is such a line, in any case, with blanks around it or a
+// full stop behind it; nullopt: nothing.
+[[nodiscard]] std::optional<MergeAsked> merge_asked(std::string_view typed);
+
+// What the user's lines let pass by now. They hold until the user types anything else.
+class MergesAsked {
+public:
+    // The user's next line, whole. Empty: one that they did not type alone (a paste, a file), took
+    // back, or an Esc.
+    void typed(std::string_view line);
+    [[nodiscard]] std::optional<MergeAsked> of(std::int64_t pr) const;
+
+private:
+    std::vector<MergeAsked> lines_;
+};
 
 } // namespace lol::guards

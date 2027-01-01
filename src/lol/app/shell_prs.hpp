@@ -14,10 +14,10 @@
 #include <string_view>
 #include <vector>
 
-// The pull requests that shell lines opened or merged without saying so, or in another repo: a
-// number in a variable, a merge behind a pipe, `-R o/r`. GitHub is asked about them once, when the
-// run ends. It tells by login and time, so where more PRs fit than there are lines, one is of
-// another lol; that, and what GitHub does not tell either, is listed as unknown.
+// The pull requests that shell lines opened without saying which, or in another repo: a URL in a
+// variable, `-R o/r`. GitHub is asked about them once, when the run ends. It tells by login and
+// time, so where more PRs fit than there are lines, one is of another lol; that, and what GitHub
+// does not tell either, is listed as unknown.
 namespace lol::app {
 
 class ShellPrs {
@@ -26,9 +26,9 @@ public:
 
     // One call to GitHub, about one repository.
     struct Question {
-        std::string repo{}; // empty: the one of `dir`
-        std::string dir{};  // empty: the run's own checkout
-        std::vector<int> numbers{};
+        std::string repo{};         // empty: the one of `dir`
+        std::string dir{};          // empty: the run's own checkout
+        std::vector<int> numbers{}; // of its own PRs
 
         [[nodiscard]] std::string command() const; // prints the answer on stdout
     };
@@ -49,14 +49,14 @@ public:
 
     [[nodiscard]] const std::vector<OtherPr>& others() const { return others_; }
 
-    // A row each: `whether #7 was merged: gh pr merge 7 | cat`.
+    // A row each: `which PR was opened: url=$(gh pr create --fill)`.
     [[nodiscard]] std::vector<std::string> unknown() const;
 
 private:
     struct Open {
         PrAct act;
         std::string dir{};  // as Question has it
-        std::string from{}; // as GitHub writes a time
+        std::string from{}; // as GitHub writes a time; empty once its number is known
         std::string to{};
     };
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <iterator>
 #include <ranges>
 #include <utility>
 
@@ -18,7 +19,8 @@ namespace {
 using Did = PrAct::Did;
 
 constexpr std::size_t kNumbersAsked = 50;
-constexpr std::string_view kAsked = "asked to merge"; // until a look says more
+// A merge that an earlier lol left to the shell, in a run that goes on: nobody has looked since.
+constexpr std::string_view kAsked = "asked to merge";
 
 std::string lowered(std::string_view text) {
     std::string out(text);
@@ -39,7 +41,6 @@ struct Seen {
     std::string url{};
     std::string opened_at{}; // empty: not by this login
     std::string merged_at{};
-    bool merged_by_me = false;
 
     bool operator==(const Seen&) const = default;
 };
@@ -47,7 +48,7 @@ struct Seen {
 struct Answer {
     std::string repo{};
     std::vector<Seen> named{};
-    std::vector<Seen> newest{}; // the last ones merged and opened, whoever did it
+    std::vector<Seen> newest{}; // the last ones opened, whoever did it
 };
 
 std::string text_at(const json::value& v, std::string_view pointer) {
@@ -69,8 +70,7 @@ std::optional<Seen> seen_in(const json::value& pr, const std::string& me) {
                 .head_sha = text_at(pr, "/headRefOid"),
                 .url = text_at(pr, "/url"),
                 .opened_at = text_at(pr, "/author/login") == me ? text_at(pr, "/createdAt") : "",
-                .merged_at = text_at(pr, "/mergedAt"),
-                .merged_by_me = !me.empty() && text_at(pr, "/mergedBy/login") == me};
+                .merged_at = text_at(pr, "/mergedAt")};
 }
 
 std::optional<Answer> answer_in(std::string_view text) {
@@ -123,11 +123,10 @@ std::string ShellPrs::Question::command() const {
     return std::format(
         "command -v gh >/dev/null 2>&1 || exit 127; {}gh api graphql -F owner='{{owner}}' -F "
         "name='{{repo}}' -f query='query($owner: String!, $name: String!) {{ viewer {{ login }} "
-        "repository(owner: $owner, name: $name) {{ nameWithOwner{} merged: pullRequests(states: "
-        "MERGED, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} "
-        "}} opened: pullRequests(first: 50, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ "
-        "nodes {{ ...pr }} }} }} }} fragment pr on PullRequest {{ number state url createdAt "
-        "mergedAt headRefOid author {{ login }} mergedBy {{ login }} }}' 2>/dev/null",
+        "repository(owner: $owner, name: $name) {{ nameWithOwner{} opened: pullRequests(first: 50, "
+        "orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }} "
+        "fragment pr on PullRequest {{ number state url createdAt mergedAt headRefOid author {{ "
+        "login }} }}' 2>/dev/null",
         repo.empty() ? std::string{} : std::format("GH_REPO='{}' ", repo),
         named);
 }
@@ -163,12 +162,10 @@ ShellPrs::note(PrAct act, const std::string& elsewhere, Time from, Time to) {
     if (home && told && !act.repo.empty()) {
         home_ = act.repo;
     }
-    if (told) {
+    if (told && act.did == Did::opened) {
         told_.push_back({.act = act, .dir = elsewhere});
     }
-    const std::string state{act.did == Did::asked    ? kAsked
-                            : act.did == Did::merged ? std::string_view{"merged"}
-                                                     : std::string_view{"open"}};
+    const std::string state{act.did == Did::merged ? "merged" : "open"};
     if (home && told) {
         return agent::PrEntry{.number = act.number,
                               .base = std::move(act.base),
@@ -181,9 +178,7 @@ ShellPrs::note(PrAct act, const std::string& elsewhere, Time from, Time to) {
               .number = act.number,
               .state = state,
               .url = act.url});
-    }
-    // One whose state is told for good is not asked about.
-    if (!told || (act.did == Did::asked && !home)) {
+    } else {
         open_.push_back({.act = std::move(act),
                          .dir = elsewhere,
                          .from = github_time(from, -10s),
@@ -239,10 +234,7 @@ std::vector<ShellPrs::Question> ShellPrs::questions(std::span<const agent::PrEnt
         if (is_home(which.repo)) {
             which = {};
         }
-        auto& question = about(which);
-        if (o.act.number > 0) {
-            question.numbers.push_back(o.act.number);
-        }
+        about(which);
     }
     return out;
 }
@@ -256,77 +248,48 @@ std::vector<agent::PrEntry> ShellPrs::answered(const Question& question, std::st
     const bool asked_home = question.repo.empty() && question.dir.empty();
     if (asked_home) {
         home_ = told->repo;
+        std::ranges::transform(told->named, std::back_inserter(out), entry_of);
     }
     const bool home = is_home(told->repo);
-    const auto learn = [&](const Seen& pr) {
-        if (home) {
-            out.push_back(entry_of(pr));
-        } else {
-            keep({.repo = told->repo, .number = pr.number, .state = pr.state, .url = pr.url});
-        }
-    };
-    if (asked_home) {
-        std::ranges::for_each(told->named, learn);
-    }
     const auto here = [&](const Open& o) {
         const auto which = asks_of(o.act, o.dir);
         return lowered(which.repo) == lowered(told->repo) ||
                (which.repo == question.repo && which.dir == question.dir) ||
                (home && which.repo.empty() && which.dir.empty());
     };
-    // The PRs a line may have opened or merged: the one of its number, else what this login did
-    // while it ran, less what other lines are known for.
-    const auto fits = [&](const Open& o, bool opened) {
+    // The PRs a line may have opened: what this login opened while it ran, less what other lines
+    // are known for.
+    const auto fits = [&](const Open& o) {
         std::vector<Seen> found;
-        if (!here(o) || (o.act.did == Did::opened) != opened) {
-            return found;
-        }
-        for (const auto& pr : o.act.number > 0 ? told->named : told->newest) {
-            const auto& at = opened ? pr.opened_at : pr.merged_by_me ? pr.merged_at : std::string{};
-            const bool fit = o.act.number > 0
-                                 ? pr.number == o.act.number
-                                 : !at.empty() && at >= o.from && at <= o.to &&
-                                       std::ranges::none_of(told_, [&](const Open& known) {
-                                           return known.act.number == pr.number && here(known) &&
-                                                  (known.act.did == Did::opened) == opened;
-                                       });
-            if (fit && !std::ranges::contains(found, pr)) { // it is in both lists
-                found.push_back(pr);
-            }
+        if (here(o)) {
+            std::ranges::copy_if(told->newest, std::back_inserter(found), [&](const Seen& pr) {
+                return !pr.opened_at.empty() && pr.opened_at >= o.from && pr.opened_at <= o.to &&
+                       std::ranges::none_of(told_, [&](const Open& known) {
+                           return known.act.number == pr.number && here(known);
+                       });
+            });
         }
         return found;
     };
     // PRs that fit as many lines as they are: theirs. Of more than that one is another lol's, with
     // the same login, and nobody can tell which.
     const auto settled = [&](const Open& o) {
-        const bool opened = o.act.did == Did::opened;
-        const auto prs = fits(o, opened);
-        const auto lines = std::ranges::count_if(
-            open_, [&](const Open& other) { return fits(other, opened) == prs; });
+        const auto prs = fits(o);
+        const auto lines =
+            std::ranges::count_if(open_, [&](const Open& other) { return fits(other) == prs; });
         return !prs.empty() && std::cmp_greater_equal(lines, prs.size());
     };
     for (auto it = std::ranges::find_if(open_, settled); it != open_.end();
          it = std::ranges::find_if(open_, settled)) {
-        const auto did = it->act.did;
-        const bool opened = did == Did::opened;
-        const auto prs = fits(*it, opened);
-        std::erase_if(open_, [&](const Open& o) {
-            if (fits(o, opened) != prs) {
-                return false;
-            }
-            // It was listed by the name the line gave its repo.
-            std::erase_if(others_, [&](const OtherPr& known) {
-                return std::ranges::contains(prs, known.number, &Seen::number) &&
-                       ((known.repo != told->repo &&
-                         (known.repo == o.dir || lowered(known.repo) == lowered(o.act.repo))) ||
-                        (home && is_home(known.repo)));
-            });
-            return true;
-        });
+        const auto prs = fits(*it);
+        std::erase_if(open_, [&](const Open& o) { return fits(o) == prs; });
         for (const auto& pr : prs) {
-            learn(pr);
-            told_.push_back(
-                {.act = {.did = did, .number = pr.number, .repo = told->repo}, .dir = {}});
+            if (home) {
+                out.push_back(entry_of(pr));
+            } else {
+                keep({.repo = told->repo, .number = pr.number, .state = pr.state, .url = pr.url});
+            }
+            told_.push_back({.act = {.number = pr.number, .repo = told->repo}});
         }
     }
     return out;
@@ -334,18 +297,11 @@ std::vector<agent::PrEntry> ShellPrs::answered(const Question& question, std::st
 
 std::vector<std::string> ShellPrs::unknown() const {
     auto out = before_;
-    for (const auto& [act, dir, from, to] : open_) {
-        if (act.sure && act.number > 0) {
-            continue; // listed, as asked to merge
-        }
-        const auto what =
-            act.number > 0 ? std::format("whether {}#{} was merged",
-                                         act.repo.empty() ? dir : act.repo,
-                                         act.number)
-            : act.did == Did::opened
-                ? std::string{act.sure ? "which PR was opened" : "whether a PR was opened"}
-                : std::string{act.sure ? "which PR was asked to merge" : "whether a PR was merged"};
-        if (auto row = std::format("{}: {}", what, act.command); !std::ranges::contains(out, row)) {
+    for (const auto& o : open_) {
+        auto row = std::format("{}: {}",
+                               o.act.sure ? "which PR was opened" : "whether a PR was opened",
+                               o.act.command);
+        if (!std::ranges::contains(out, row)) {
             out.push_back(std::move(row));
         }
     }

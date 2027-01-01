@@ -8,10 +8,12 @@
 #include "lol/guards/push.hpp"
 #include "lol/guards/shell.hpp"
 #include "lol/guards/variables.hpp"
+#include "lol/guards/xargs_line.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -335,7 +337,6 @@ private:
 // branch says which. nullopt: it merges none. `input`: the here-document it reads.
 std::optional<std::string_view> merged_by(std::span<const std::string> args,
                                           std::string_view input) {
-    const auto has = [args](std::string_view word) { return std::ranges::contains(args, word); };
     const auto digits = [](std::string_view text) {
         text.remove_prefix(text.starts_with('#') ? 1 : 0);
         text = text.substr(0, text.find('/'));
@@ -353,15 +354,18 @@ std::optional<std::string_view> merged_by(std::span<const std::string> args,
                                                                  "-A",
                                                                  "--match-head-commit"};
     std::vector<std::string_view> named; // the words that are no option, nor the value of one
+    std::vector<std::string_view> options;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (std::ranges::contains(kWithValue, args[i])) {
             ++i;
-        } else if (!args[i].starts_with('-')) {
-            named.emplace_back(args[i]);
+        } else {
+            (args[i].starts_with('-') ? options : named).emplace_back(args[i]);
         }
     }
     if (named.size() > 1 && named[0] == "pr" && named[1] == "merge") {
-        if (has("--disable-auto") || has("--help") || has("-h")) { // takes one back, or asks
+        // These take one back, or ask how.
+        static constexpr std::array<std::string_view, 3> kNone{"--disable-auto", "--help", "-h"};
+        if (std::ranges::find_first_of(options, kNone) != options.end()) {
             return std::nullopt;
         }
         const auto which = named.size() > 2 ? named[2] : std::string_view();
@@ -371,24 +375,36 @@ std::optional<std::string_view> merged_by(std::span<const std::string> args,
     if (named.empty() || named[0] != "api") {
         return std::nullopt;
     }
+    // By its call, `mergePullRequest(input: …)`: a comment or a filter may have the name too.
     static constexpr std::array<std::string_view, 3> kMutations{
-        "mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"};
+        "mergePullRequest(", "enablePullRequestAutoMerge(", "enqueuePullRequest("};
     const auto mutates = [](std::string_view text) {
         return std::ranges::any_of(kMutations,
                                    [text](std::string_view name) { return text.contains(name); });
     };
-    if (mutates(input) || std::ranges::any_of(args, mutates)) {
-        return std::string_view();
+    if (std::ranges::contains(named, "graphql")) {
+        return mutates(input) || std::ranges::any_of(args, mutates)
+                   ? std::optional(std::string_view())
+                   : std::nullopt;
     }
-    // A GET asks whether it is merged.
-    bool puts = has("-XPUT") || has("-X=PUT") || has("--method=PUT");
-    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
-        puts = puts || ((args[i] == "-X" || args[i] == "--method") && args[i + 1] == "PUT");
+    std::string method;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        for (const std::string_view option : {"-X", "--method"}) {
+            if (args[i] == option && i + 1 < args.size()) {
+                method = args[i + 1];
+            } else if (args[i].starts_with(option)) {
+                method = args[i].substr(option.size() + (args[i][option.size()] == '=' ? 1 : 0));
+            }
+        }
     }
+    std::ranges::transform(method, method.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c)); // gh does, too
+    });
     for (const std::string_view arg : args) {
-        const auto at = arg.find("pulls/");
-        if (puts && at != std::string_view::npos && arg.ends_with("/merge")) {
-            return digits(arg.substr(at + 6));
+        const auto path = arg.substr(0, arg.find('?'));
+        const auto at = path.find("pulls/");
+        if (method == "PUT" && at != std::string_view::npos && path.ends_with("/merge")) {
+            return digits(path.substr(at + 6)); // a GET asks whether it is merged
         }
     }
     return std::nullopt;
@@ -401,30 +417,64 @@ Redirect use_pr_write(std::string_view pr) {
         "not run: merge a PR with pr_write {{action: \"merge\", pr: {0}}}, not in the shell: it "
         "looks at the checks, the review and the base first, then merges (squash; `method` for "
         "another way). It takes the PR of the checkout you are in: for another, `cd` there in a "
-        "call of its own. Past a red check or an open thread only the user's own line takes it: "
-        "`merge #{0} although it is red`.",
+        "call of its own. Where a red check or an open thread stands against it, it names the line "
+        "that only the user can type.",
         pr.empty() ? "<number>" : pr)};
 }
 
-// A `gh` of command `at` that merges a PR, also one that `xargs` or a shell behind it runs.
-std::optional<Redirect> check_merge(const Parsed& parsed, std::size_t at) {
-    static constexpr std::array<std::string_view, 5> kRunners{
-        "xargs", "parallel", "find", "heavy", "watch"};
-    const auto& w = parsed.commands[at];
-    const auto i = command_index(w);
-    const bool runner = i < w.size() && std::ranges::contains(kRunners, basename(w[i]));
-    const auto* const input = here_document(parsed, at);
-    for (auto k = i; k < (runner ? w.size() : std::min(i + 1, w.size())); ++k) {
-        if (basename(w[k]) == "gh") {
-            if (const auto pr = merged_by(std::span(w).subspan(k + 1),
-                                          input == nullptr ? std::string_view() : input->body)) {
-                return use_pr_write(*pr);
+// Where the programs stand that the one at `at` of `w` starts: `xargs -n1 gh`, `find … -exec gh`,
+// `heavy --mb 900 gh`.
+std::vector<std::size_t> started_by(const Words& w, std::size_t at) {
+    static constexpr std::array<std::string_view, 3> kRunners{"parallel", "heavy", "watch"};
+    static constexpr std::array<std::string_view, 4> kExec{"-exec", "-execdir", "-ok", "-okdir"};
+    const auto name = basename(w[at]);
+    auto next = at + 1;
+    if (name == "xargs") {
+        return {next +
+                XargsLine(Words(w.begin() + static_cast<std::ptrdiff_t>(next), w.end())).program};
+    }
+    std::vector<std::size_t> out;
+    if (name == "find") {
+        for (; next < w.size(); ++next) {
+            if (std::ranges::contains(kExec, w[next])) {
+                out.push_back(next + 1);
             }
         }
-        if (k == i) {
-            continue; // a shell of its own is read as a line (inspect_one)
+    } else if (std::ranges::contains(kRunners, name)) {
+        const auto number = [&w](std::size_t k) {
+            return k < w.size() && w[k].find_first_not_of("0123456789.") == std::string::npos;
+        };
+        while (next < w.size() && w[next].starts_with('-')) {
+            next += number(next + 1) ? 2U : 1U; // `-n 5`, `--mb 900`
         }
-        const auto inner = parse_commands(inner_line(parsed, at, k));
+        out.push_back(next);
+    }
+    return out;
+}
+
+// A `gh` that merges a PR, from word `from` of command `at` on: the one that runs there, or that
+// it starts.
+std::optional<Redirect> check_merge(const Parsed& parsed, std::size_t at, std::size_t from = 0) {
+    const auto& w = parsed.commands[at];
+    const auto i =
+        from + command_index(Words(w.begin() + static_cast<std::ptrdiff_t>(from), w.end()));
+    if (i >= w.size()) {
+        return std::nullopt;
+    }
+    if (basename(w[i]) == "gh") {
+        const auto* const input = here_document(parsed, at);
+        const auto pr = merged_by(std::span(w).subspan(i + 1),
+                                  input == nullptr ? std::string_view() : input->body);
+        return pr ? std::optional(use_pr_write(*pr)) : std::nullopt;
+    }
+    for (const auto k : started_by(w, i)) {
+        if (auto r = check_merge(parsed, at, std::min(k, w.size()))) {
+            return r;
+        }
+    }
+    if (from > 0) { // a shell that nothing starts is read as a line (inspect_one)
+        // `parallel 'gh pr merge {}'` is one word, and a shell's line too.
+        const auto inner = parse_commands(w[i].contains(' ') ? w[i] : inner_line(parsed, at, i));
         for (std::size_t n = 0; n < inner.commands.size(); ++n) {
             if (auto r = check_merge(inner, n)) {
                 return r;

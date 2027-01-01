@@ -75,11 +75,6 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(tool_line_of(bash, red).note == "(exit 2)");
     CHECK(tool_line_of(bash, red).output.contains("boom"));
     CHECK(worth_showing(bash, red));
-    // What it did is GitHub's to say: the line says what was asked.
-    const auto merge =
-        tool_line_of(call("bash", R"({"command":"gh pr merge 7"})"), result("exit=0 (9 ms)"));
-    CHECK(merge.name == "bash");
-    CHECK(merge.summary == "gh pr merge 7");
     // Which one failed, when two directories have one.
     CHECK(ends(check_facts(call("bash", R"({"command":"cd app && make test"})"), red)) ==
           Ends{{"cd app && make test", 2}});
@@ -203,9 +198,9 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
     CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
               .summary == "#7 opened · rm -rf w");
-    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh pr merge --squash"),
+    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh issue close 3"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
-              .summary == "#7 opened · gh pr merge --squash");
+              .summary == "#7 opened · gh issue close 3");
 }
 
 TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {

@@ -3,8 +3,6 @@
 // What the user had not committed when the request started (09 § The user's uncommitted work,
 // contracts § 4): the judge's evidence sets it apart, and a command that would lose it is refused.
 
-#include "lol/guards/merge_asked.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -80,16 +78,12 @@ public:
     [[nodiscard]] std::shared_ptr<const UserWork>
     applied_to(std::shared_ptr<const UserWork> work) const;
 
-    // What those lines let pass for the merge of PR `pr` (merge_asked.hpp); nullopt: nothing.
-    [[nodiscard]] std::optional<MergeAsked> merge_past(std::int64_t pr) const;
-
 private:
     struct Asked {
         std::string words{};  // the parts that ask; empty when they ask for nothing
         std::string spared{}; // the parts that keep something
         bool all = false;
         bool untracked = false;
-        MergeWords merge{};
     };
 
     static Asked read(std::string_view words);

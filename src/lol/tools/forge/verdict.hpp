@@ -166,9 +166,16 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 
 [[nodiscard]] Decision decide(const PrFacts& facts, TimePoint now);
 
-// The same without what the user let pass: what its checks say, or its reviews. Green: nothing else
-// is in the way of the merge but a rule of the branch.
-[[nodiscard]] Decision decide_past(PrFacts facts, TimePoint now, bool checks, bool reviews);
+// The same past what the user let pass: what its checks say, or its reviews. Checks that only still
+// run are no red ones, and are waited for.
+struct Past {
+    Decision left; // green: nothing else is in the way of the merge but a rule of the branch
+    // Each thing it goes past: "1 failed: test; 2 unresolved review thread(s)".
+    std::string passed{};
+    bool red = false; // a check is among them, so the head has no green to lose
+};
+
+[[nodiscard]] Past decide_past(PrFacts facts, TimePoint now, bool checks, bool reviews);
 
 // ISO 8601 UTC as GitHub prints it ("2026-12-14T10:00:00Z", fractional seconds allowed).
 [[nodiscard]] std::optional<TimePoint> parse_time(std::string_view iso);

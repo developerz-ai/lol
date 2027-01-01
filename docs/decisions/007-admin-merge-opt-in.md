@@ -25,6 +25,8 @@
 
 **Changed 2027-01-01.** The same bar for the shell, and one way past it.
 - `gh pr merge` in bash merged a PR right after `pr` had said that a check failed, as no rule of the branch stood against it: the promise above was kept by one of two doors. The shell's is closed: the guard names `pr_write merge` ([09](../idea/09-hygiene.md)).
-- A user who wants a red PR merged says so in their own line, `merge #7 although it is red`. lol reads that line, never a model's account of it: an argument such as the `waiver` of the first version is filled in by whoever wants to be done.
+- A user who wants a red PR merged types one exact line, `merge #7 although it is red` (or `although its review is open`, or both), and nothing else with it. lol reads that line, never a model's account of it: an argument such as the `waiver` of the first version is filled in by whoever wants to be done.
+- Why no other words: the first draft read English ("merge it even though CI is failing"), and took "I don't want you to merge it although it is red", "will you merge it even if CI is red?" and a pasted mail for a yes. A yes that is guessed wrong merges; a line that is not understood costs one more line, which the refusal spells out.
+- It holds until the user types anything else, and is not stored with the run.
 
 2026-12-15

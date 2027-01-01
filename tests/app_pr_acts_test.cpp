@@ -35,12 +35,12 @@ std::vector<PrAct> forge(std::string_view args, std::string_view said, bool erro
                    {.call_id = "c1", .content = std::string{said}, .is_error = error});
 }
 
-// The one thing a line did, in a word or two: `opened 7`, `asked o/r 7?` (nobody knows whether).
+// The one thing a line did, in a word or two: `opened 7`, `opened o/r?` (nobody knows whether).
 std::string did(const std::vector<PrAct>& acts) {
     std::string out;
     for (const auto& act : acts) {
         out += out.empty() ? "" : ", ";
-        out += act.did == Did::opened ? "opened" : act.did == Did::merged ? "merged" : "asked";
+        out += act.did == Did::opened ? "opened" : "merged";
         out += act.named ? " " + (act.repo.empty() ? "?" : act.repo) : "";
         out += act.number > 0 ? " " + std::to_string(act.number) : "";
         out += act.sure ? "" : "?";
@@ -53,23 +53,16 @@ const std::string kSeven = "\nhttps://github.com/o/r/pull/7";
 
 } // namespace
 
-TEST_CASE("app prs: what only looks like a PR's opening or merge is none", "[app]") {
+TEST_CASE("app prs: what only looks like a PR's opening is none", "[app]") {
     for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
              {"gh pr create", "exit=1 (3 ms)\nno remote"},
              {"gh pr create", "exit=0 (3 ms)\nno url here"},
              {"echo see gh-pr createx", "exit=0 (3 ms)\n/pull/3"},
              {"echo gh pr create", "exit=0 (3 ms)\nhttps://h/o/r/pull/3"},
-             {"echo 'to land: gh pr merge 7'", "exit=0 (3 ms)"},
-             {"echo 'then; gh pr merge 7'", "exit=0 (3 ms)"},
-             {"NOTE=\"gh pr merge 7\" true", "exit=0 (3 ms)"},
-             {"gh pr merge 7 --disable-auto", "exit=0 (3 ms)"},
-             {"gh pr merge --help", "exit=0 (3 ms)"},
-             {"gh pr merge 7", "exit=1 (9 ms)\nnot mergeable"},
-             {"git push && gh pr merge 7", "exit=1 (9 ms)\nrejected"},
-             {"gh pr view 7 --json state -q .state", "exit=0 (3 ms)\nMERGED"},
-             {"gh api repos/o/r/pulls/7/merge", "exit=0 (3 ms)"}, // asks whether it is
-             {"make test", "task t1 started (pgid 9)"},
-             {"gh pr merge 7", "task t1 started (pgid 9)"},
+             {"echo 'then; gh pr create'", "exit=0 (3 ms)" + kSeven},
+             {"NOTE=\"gh pr create\" true", "exit=0 (3 ms)" + kSeven},
+             {"gh pr view 7 --json state,url -q .url", "exit=0 (3 ms)" + kSeven},
+             {"gh pr create --fill", "task t1 started (pgid 9)"},
              // It was there before: gh names it, and nothing was opened.
              {"gh pr create --fill && gh pr checks --watch",
               "exit=1 (9 ms)\na pull request for branch \"x\" into branch \"main\" already "
@@ -145,63 +138,30 @@ TEST_CASE("app prs: a PR is opened by the URL that gh prints for it", "[app]") {
 
 TEST_CASE("app prs: one whose URL goes into a variable or a file is told without a number",
           "[app]") {
-    const auto acts = shell("PR=$(gh pr create --fill); gh pr merge \"$PR\" --squash", kDone);
-    CHECK(did(acts) == "opened?, asked");
-    CHECK(acts.at(0).command == "PR=$(gh pr create --fill); gh pr merge \"$PR\" --squash");
-    CHECK(acts.at(1).command == "gh pr merge \"$PR\" --squash");
+    const auto acts = shell("PR=$(gh pr create --fill); gh pr checks \"$PR\"", kDone);
+    CHECK(did(acts) == "opened?");
+    CHECK(acts.at(0).command == "PR=$(gh pr create --fill); gh pr checks \"$PR\"");
     CHECK(did(shell("url=\"$(gh pr create --fill)\" && echo ok", kDone)) == "opened");
     CHECK(did(shell("gh pr create --fill > url.txt", kDone)) == "opened");
 }
 
-TEST_CASE("app prs: a merge in the shell is asked for, which proves none", "[app]") {
-    for (const auto* const line : {"gh pr merge --squash --delete-branch 7",
-                                   "gh pr merge '#7' -s",
-                                   "gh pr merge 7 --auto --squash",
-                                   "gh pr merge -t 'feat: 12 more' -b '' 7 --squash",
-                                   "GH_TOKEN=\"$(cat t)\" gh pr merge 7",
-                                   "timeout 60 gh pr merge 7 --squash",
-                                   "cd a\ngh pr merge 7 --squash",
-                                   "gh api -X PUT repos/{owner}/{repo}/pulls/7/merge"}) {
-        CAPTURE(line);
-        CHECK(did(shell(line, kDone)) == "asked 7");
-    }
-    // The line hides whether it worked, or whether it ran.
-    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
-             {"gh pr merge 7 --squash | tail -3", kDone},
-             {"gh pr merge 7 || gh pr view 7", kDone},
-             {"gh pr merge 7; gh pr view 7", kDone},
-             {"true || gh pr merge 7 || true", kDone},
-             {"exit 0; gh pr merge 7", kDone},
-             {"gh pr merge 7 && git pull", "exit=1 (9 ms)\nconflict"}}) { // the pull's, maybe
-        CAPTURE(line);
-        CHECK(did(shell(line, said)) == "asked 7?");
-    }
-    // Which one, the line does not say.
-    for (const auto* const line :
-         {"gh pr merge --squash", "gh pr merge feat/x --squash", "gh pr merge \"$PR\" --squash"}) {
-        CAPTURE(line);
-        CHECK(did(shell(line, kDone)) == "asked");
-    }
-    CHECK(did(shell("for n in 7 8; do gh pr merge $n -s; done", kDone)) == "asked?");
-}
-
 TEST_CASE("app prs: a line that names a repo says so", "[app]") {
-    for (const auto* const line : {"gh -R o/r pr merge 7",
-                                   "gh pr merge -R o/r 7 -d",
-                                   "gh pr merge 7 --repo=https://github.com/o/r.git",
-                                   "GH_REPO=github.com/o/r gh pr merge 7",
-                                   "gh pr merge https://github.com/o/r/pull/7 --squash",
-                                   "gh pr merge https://github.com/o/r/pull/7/files",
-                                   "gh api -X PUT /repos/o/r/pulls/7/merge"}) {
+    for (const auto* const line : {"url=$(gh -R o/r pr create --fill)",
+                                   "gh pr create -R o/r --fill > url.txt",
+                                   "gh pr create --repo=https://github.com/o/r.git > url.txt",
+                                   "GH_REPO=github.com/o/r gh pr create --fill > url.txt"}) {
         CAPTURE(line);
-        CHECK(did(shell(line, kDone)) == "asked o/r 7");
+        CHECK(did(shell(line, kDone)) == "opened o/r");
     }
-    CHECK(did(shell("gh pr merge 7 -R \"$REPO\"", kDone)) == "asked ? 7");
-    CHECK(did(shell("gh pr merge https://ghe.example/o/r/pull/7", kDone)) ==
-          "asked ghe.example/o/r 7");
+    CHECK(did(shell("gh pr create --fill -R \"$REPO\" > url.txt", kDone)) == "opened ?");
+    CHECK(did(shell("gh pr create -R ghe.example/o/r > url.txt", kDone)) ==
+          "opened ghe.example/o/r");
     // Each on a line of its own checkout.
-    const auto acts = shell("gh pr merge 7 -s && cd ../lib && gh pr merge 3 -s", kDone);
+    const auto acts = shell("gh pr create --fill && cd ../lib && gh pr create --fill",
+                            "exit=0 (9 ms)" + kSeven + "\nhttps://github.com/o/lib/pull/3");
+    CHECK(did(acts) == "opened 7, opened 3");
     REQUIRE(acts.size() == 2);
     CHECK(acts[0].dir.empty());
     CHECK(acts[1].dir == "../lib");
+    CHECK(acts[1].repo == "o/lib");
 }

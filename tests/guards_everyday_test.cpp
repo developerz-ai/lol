@@ -222,6 +222,9 @@ constexpr auto kRefused = std::to_array<Refused>({
     // Through the wrappers a line may have around them.
     Refused{.command = "timeout 60 git push --force origin main", .refused = "force-push"},
     Refused{.command = "env A=1 git push -f origin main", .refused = "force-push"},
+    Refused{.command = "PATH+=:bin git push -f origin main", .refused = "force-push"},
+    Refused{.command = "A+=1 B=2 git stash", .refused = "stash"},
+    Refused{.command = "PATH+=:bin rm -f calc.py", .refused = "calc.py"},
     Refused{.command = "if git stash; then make; fi", .refused = "stash"},
     Refused{.command = "bash -lc 'make && git stash'", .refused = "stash"},
     Refused{.command = "eval 'git stash'", .refused = "stash"},

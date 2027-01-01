@@ -260,40 +260,30 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
         CHECK(known(line, kNine) == "open"); // #9 is not in it
         CHECK(others == Names{"team/other#9 open"});
     }
-    for (const auto& [line, other] : std::vector<std::pair<std::string, std::string>>{
-             {"gh pr merge 7 -R team/other", "team/other#7 asked to merge"},
-             {"gh pr merge https://github.com/team/other/pull/7 -s", "team/other#7 asked to merge"},
-             {"(cd app && ls); cd ../other && gh pr merge 7",
-              (root.parent_path() / "other").string() + "#7 asked to merge"},
-             {"cd \"$OTHER\" && gh pr merge 7", "$OTHER#7 asked to merge"}}) {
-        CAPTURE(line);
-        CHECK(known(line, "") == "open");
-        CHECK(others == Names{other});
-    }
     // One of each on a line: each is told of its own.
-    CHECK(known("gh pr merge 7 -s && cd ../other && gh pr merge 7 -s", "") == "asked to merge");
-    CHECK(others == Names{(root.parent_path() / "other").string() + "#7 asked to merge"});
+    CHECK(known("gh pr create --fill && cd ../other && gh pr create --fill",
+                std::format("https://github.com/o/r/pull/8\n{}", kNine)) == "2 PRs");
+    CHECK(others == Names{"team/other#9 open"});
     CHECK(known("gh pr view https://github.com/team/other/pull/7 --json number,state",
                 R"({"number":7,"state":"MERGED"})") == "open");
     CHECK(known("cd ../other && gh pr view 7 --json state", R"({"state":"MERGED"})") == "open");
-    CHECK(known("gh api -X PUT repos/team/other/pulls/7/merge", R"({"merged":true})") == "open");
 
     // This repo's, wherever in it the line runs.
-    for (const auto& line : {std::string{"gh pr merge 7 -s"},
-                             std::format("cd {} && gh pr merge 7", root.string()),
-                             std::string{"cd app/ && gh pr merge 7 -b https://o.example/notes"},
-                             std::string{"cd app && cd ../third && gh pr merge 7"},
-                             std::string{"cd .claude/worktrees/x && gh pr merge 7"}}) {
+    for (const auto& line :
+         {std::format("cd {} && gh pr create --fill", root.string()),
+          std::string{"cd app/ && gh pr create -t x -b https://o.example/notes"},
+          std::string{"cd app && cd ../third && gh pr create --fill"},
+          std::string{"cd .claude/worktrees/x && gh pr create --fill"}}) {
         CAPTURE(line);
-        CHECK(known(line, "") == "asked to merge"); // a merge queue exits 0, too
+        CHECK(known(line, "https://github.com/o/r/pull/9") == "2 PRs");
+        CHECK(others.empty());
     }
-    CHECK(known("gh pr merge -s", "") == "open"); // of the branch: which one is a guess
     CHECK(known("git push -u origin x && gh pr create -t x -b https://o.example/1", kNine) ==
           "2 PRs");
     CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
 }
 
-TEST_CASE("run facts: a PR merged by a command left in the background is told once it has ended",
+TEST_CASE("run facts: a PR opened by a command left in the background is told once it has ended",
           "[app][ledger]") {
     RunFacts facts{"/repo"};
     facts.begin({});
@@ -302,12 +292,12 @@ TEST_CASE("run facts: a PR merged by a command left in the background is told on
         with_args(
             "1",
             "bash",
-            {{"command", "gh pr checks 7 --watch && gh pr merge 7 -s"}, {"background", true}}),
+            {{"command", "make test && gh pr create --fill"}, {"background", true}}),
         "task bg_1 started (pgid 7); a reminder arrives when it exits");
     CHECK(facts.ledger().entries().empty());
-    facts.task_ended("bg_1", "exit=0 (9 min)", {});
+    facts.task_ended("bg_1", "exit=0 (9 min)\nhttps://github.com/o/r/pull/7", {});
     REQUIRE(facts.ledger().entries().size() == 1);
-    CHECK(facts.ledger().entries()[0].state == "asked to merge");
+    CHECK(facts.ledger().entries()[0].state == "open");
 }
 
 namespace {
@@ -330,9 +320,10 @@ public:
 
 } // namespace
 
-TEST_CASE("run facts: GitHub is asked once how a merge in the shell went", "[app][ledger]") {
+TEST_CASE("run facts: GitHub is asked once how an earlier lol's merge in the shell went",
+          "[app][ledger]") {
     const auto facts = std::make_shared<RunFacts>("/repo");
-    facts->begin({.dir = "docs/plans/x", .open_prs = {7}});
+    facts->begin({.dir = "docs/plans/x", .open_prs = {7}}, {{.number = 7, .state = "open"}});
     std::vector<int> merged;
     facts->ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
     MergedSeven github;
@@ -345,16 +336,10 @@ TEST_CASE("run facts: GitHub is asked once how a merge in the shell went", "[app
     };
     look();
     CHECK(github.asked.empty()); // there is nothing to ask
-    ran(*facts,
-        "main",
-        with_args("1", "bash", {{"command", "gh pr merge 7 | cat"}}),
-        "exit=0 (1 s)");
-    CHECK(facts->ledger().entries().empty());
-    CHECK(facts->unknown_prs() ==
-          std::vector<std::string>{"whether #7 was merged: gh pr merge 7 | cat"});
+    facts->begin({.dir = "docs/plans/x", .open_prs = {7}},
+                 {{.number = 7, .state = "asked to merge"}});
     look();
     CHECK(github.asked == std::vector<std::string>{"/repo"});
-    CHECK(facts->unknown_prs().empty());
     CHECK(merged == std::vector<int>{7});
     CHECK(facts->plan().landed);
     look();
@@ -403,14 +388,13 @@ TEST_CASE("run facts: a review whose report says nothing countable is open", "[a
     CHECK(lol::app::pr_named("no number") == 0);
 }
 
-TEST_CASE("run facts: a merge asked for in the shell is one once GitHub says so", "[app][ledger]") {
+TEST_CASE("run facts: a merge that an earlier lol asked for is one once GitHub says so",
+          "[app][ledger]") {
     RunFacts facts{"/repo"};
-    facts.begin({});
+    facts.begin({}, {{.number = 7, .state = "asked to merge"}});
     std::vector<int> merged;
     facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
-    ran(facts, "main", with_args("1", "bash", {{"command", "gh pr merge 7 -s"}}), "exit=0 (1 s)");
     const auto state = [&facts] { return facts.ledger().find(7).value_or(agent::PrEntry{}).state; };
-    CHECK(state() == "asked to merge");
     ran(facts,
         "main",
         with_args("2", "bash", {{"command", "gh pr view 7 --json state"}}),
@@ -491,8 +475,12 @@ TEST_CASE("run facts: a PR is the one's who opened it, whoever merges it", "[app
         "worker:a",
         with_args("1", "bash", {{"command", "gh pr create --fill"}}),
         "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
-    ran(facts, "main", with_args("2", "bash", {{"command", "gh pr merge 12"}}), "exit=0 (1 s)");
-    ran(facts, "main", with_args("3", "bash", {{"command", "gh pr merge 9"}}), "exit=0 (1 s)");
+    for (const int number : {12, 9}) {
+        ran(facts,
+            "main",
+            with_args("2", "pr_write", {{"action", "merge"}, {"pr", number}}),
+            std::format("PR #{} merged: merge sha abc (head d1e2 via squash)", number));
+    }
     CHECK(facts.ledger().find(12).value_or(agent::PrEntry{}).by == "worker:a");
     CHECK(facts.ledger().find(9).value_or(agent::PrEntry{}).by.empty()); // nobody said who did
 }

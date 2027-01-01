@@ -16,7 +16,7 @@ enum class Charset : std::uint8_t {
     utf8, // ASCII alone is as well, and so is UTF-8 with a few bytes of it broken
     latin1,
     windows1252, // Latin-1 with characters where that has none: €, curly quotes, dashes
-    unknown,     // another one: no byte of it says which
+    unknown,     // another one, or maybe another one: no byte of it says which
 };
 
 // Told of a file a piece at a time, in order. feed() allocates nothing and only reads: a mapped
@@ -27,6 +27,9 @@ public:
     [[nodiscard]] Charset result() const noexcept;
 
 private:
+    // `c1` is a byte from 0x80 to 0x9F between two others.
+    void weigh(unsigned char before, unsigned char c1, unsigned char behind) noexcept;
+
     std::size_t characters_ = 0; // of UTF-8, past ASCII
     std::size_t broken_ = 0;     // bytes past ASCII that are none
     std::size_t run_ = 0;        // bytes past ASCII in a row, up to here
@@ -36,8 +39,15 @@ private:
     std::size_t had_ = 0;        // and those it has
     unsigned char low_ = 0x80;
     unsigned char high_ = 0xBF; // what its next byte may be
-    bool c1_ = false;           // one of 0x80 to 0x9F, where Latin-1 has no character
-    bool hole_ = false;         // one of the five that Windows-1252 has none for either
+    // The bytes from 0x80 to 0x9F, where Latin-1 has no character, Windows-1252 quotes, dashes and
+    // a few more, and CP850, MacRoman and Shift-JIS their letters. Told by what stands around them.
+    unsigned char last_ = '\n';
+    unsigned char c1_ = 0;     // the last byte, when it is one of them
+    unsigned char before_ = 0; // and the one before it
+    unsigned char open_ = 0;   // a quote that waits for its end
+    bool any_ = false;
+    bool sure_ = false; // one stands where only Windows-1252 has something to say
+    bool odd_ = false;  // one stands where Windows-1252 has nothing to
 };
 
 [[nodiscard]] std::string_view to_string(Charset charset) noexcept;

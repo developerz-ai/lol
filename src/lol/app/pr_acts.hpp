@@ -13,11 +13,7 @@
 namespace lol::app {
 
 struct PrAct {
-    enum class Did : std::uint8_t {
-        opened,
-        merged,
-        asked, // `gh pr merge` in bash: GitHub may queue it, so its exit code is no merge
-    };
+    enum class Did : std::uint8_t { opened, merged }; // merged by pr_write: bash refuses it
 
     Did did = Did::opened;
     int number = 0;        // 0: neither the line nor what it printed says which

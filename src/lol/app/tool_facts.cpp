@@ -423,8 +423,7 @@ bool changes_something(const provider::ToolCall& call) {
         const auto gh = told(words, "gh");
         return starts(git, {"commit"}) || starts(git, {"push"}) || starts(git, {"merge"}) ||
                starts(git, {"checkout", "-b"}) || starts(git, {"switch", "-c"}) ||
-               starts(git, {"worktree", "add"}) || starts(gh, {"pr", "create"}) ||
-               starts(gh, {"pr", "merge"});
+               starts(git, {"worktree", "add"}) || starts(gh, {"pr", "create"});
     });
 }
 
@@ -747,7 +746,7 @@ std::optional<CheckFact> hidden_red(const provider::ToolCall& call,
 std::string pr_news(const provider::ToolCall& call, const provider::ToolResult& result) {
     std::string out;
     for (const auto& act : pr_acts(call, result)) {
-        if (act.sure && act.number > 0 && act.did != PrAct::Did::asked) {
+        if (act.sure && act.number > 0) {
             out += std::format("{}{}#{} {}",
                                out.empty() ? "" : " · ",
                                act.named ? act.repo : "",

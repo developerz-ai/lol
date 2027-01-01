@@ -1,5 +1,6 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/charset.hpp"
 #include "lol/tools/fs.hpp"
 
 #include "support/platform.hpp"
@@ -1940,6 +1941,7 @@ TEST_CASE("edit: text goes into a file that is no UTF-8 in the file's own encodi
               "e",
               "\xEF\xF0\xE8\xE2\xE5\xF2\ne\n"},
              {"\x93\xFA\x96\x7B\x8C\xEA\nchange me\n", "change me", "\u00e9", ""},
+             {"rem d\x82j\x85 vu\nchange me\n", "change me", "\u00e9", ""}, // CP850
              // UTF-8, also with a byte of it broken.
              {"caf\u00e9\nchange me\n", "change me", "\u20ac", "caf\u00e9\n\u20ac\n"},
              {"caf\u00e9 \u00fc \xFF\nchange me\n",
@@ -1971,6 +1973,62 @@ TEST_CASE("edit: text goes into a file that is no UTF-8 in the file's own encodi
             }
         }
     }
+}
+
+TEST_CASE("edit: a byte that several encodings have is Windows-1252's only where that has it",
+          "[tools][edit]") {
+    using lol::tools::Charset;
+    const auto charset_of = [](std::string_view text) {
+        lol::tools::CharsetScan scan;
+        for (const char c : text) { // in pieces as small as they can be
+            scan.feed({&c, 1});
+        }
+        return scan.result();
+    };
+    // Failure first: these are letters of CP850, CP437 and MacRoman, and the halves of Shift-JIS,
+    // and a wrong letter went in beside them.
+    for (const std::string_view other : {
+             "echo \202t\202 \212 \205",      // été è à
+             "rem caf\202",                   // café
+             "rem d\202j\205 vu",             // déjà
+             "rem voil\205 !",                // voilà
+             "rem f\201r \232bung, sch\224n", // für Übung, schön
+             "rem gr\224\341er",              // größer
+             "rem for \206 se",               // å
+             "rem \214le, ma\214tre",         // île, maître
+             "rem \2345",                     // £5
+             "% r\216sum\216",                // résumé
+             "% l\222nea de c\227digo",       // línea, código
+             "% a\226o, m\234sica",           // año, música
+             "% h\232ren, \205l",             // hören, Öl
+             "% B\212r",                      // Bär
+             "// \203e\203X\203g",            // three katakana
+             "// \223e x",
+             "a \223 b",
+             "\223never closed",
+             "never opened\224",
+             "wait\205", // … or à: no byte says which
+         }) {
+        CAPTURE(other);
+        CHECK(charset_of(other) == Charset::unknown);
+    }
+    for (const std::string_view it : {
+             "don\222t",
+             "l\222\351t\351", // l’été
+             "O\222Brien \226 and the users\222 files",
+             "1990\2262000",
+             "5 \200, \2007/m",    // €
+             "\225 one\n\225 two", // •
+             "5\211 of it",        // ‰
+             "\204Was?\223 (\202ja\221)",
+             "\213a\233, \221so\222",
+             "\223Well\205\224, c\234ur, \214uvre, Acme\231",
+         }) {
+        CAPTURE(it);
+        CHECK(charset_of(it) == Charset::windows1252);
+    }
+    CHECK(charset_of("caf\351") == Charset::latin1);
+    CHECK(charset_of("don\u2019t") == Charset::utf8);
 }
 
 TEST_CASE("edit: a refusal names the character, and a success the encoding", "[tools][edit]") {
