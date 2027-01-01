@@ -5,6 +5,7 @@
 #include "lol/update/replace.hpp"
 #include "lol/update/semver.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <system_error>
@@ -130,7 +131,9 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (!signature) {
         return std::unexpected(signature.error());
     }
-    if (!ed25519_verify(options.public_key, *sums, *signature)) {
+    if (std::ranges::none_of(options.release_keys, [&](const PublicKey& key) {
+            return ed25519_verify(key, *sums, *signature);
+        })) {
         return std::unexpected(Error{
             .code = Code::bad_signature,
             .message = std::format("SHA256SUMS of {} is not signed by the lol release key; "

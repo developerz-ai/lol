@@ -38,6 +38,8 @@ struct Fixture {
     std::filesystem::path dir = tmp.path() / "bin";
     std::filesystem::path exe = dir / "lol";
     TestSigner signer;
+    TestSigner spare;
+    std::array<PublicKey, 2> keys{signer.public_key(), spare.public_key()};
     FakeHttp http;
 
     Fixture() {
@@ -50,7 +52,7 @@ struct Fixture {
                        .exe = exe,
                        .pre = false,
                        .target = kTarget,
-                       .public_key = signer.public_key(),
+                       .release_keys = keys,
                        .api = test::kApi,
                        .smoke_timeout = std::chrono::milliseconds{5000}};
     }
@@ -286,6 +288,20 @@ TEST_CASE("update installs a newer release atomically", "[update]") {
     const auto perms = std::filesystem::status(f.exe).permissions();
     CHECK((perms & std::filesystem::perms::owner_exec) != std::filesystem::perms::none);
     REQUIRE(smoke_test(f.exe, "0.2.0", std::chrono::milliseconds{5000}).has_value());
+}
+
+TEST_CASE("update takes a release that the spare key signed", "[update]") {
+    Fixture f;
+    const auto release = newer();
+    release.publish(f.http, f.spare);
+    REQUIRE(self_update(f.options(), f.http).has_value());
+    CHECK(test::read_file(f.exe) == release.binary);
+}
+
+TEST_CASE("the lol that ships trusts two keys, each another one", "[update]") {
+    const auto trusted = Options{}.release_keys;
+    REQUIRE(trusted.size() == 2);
+    CHECK(trusted.front() != trusted.back());
 }
 
 TEST_CASE("update that is in place is a success, though its directory cannot be read", "[update]") {

@@ -406,7 +406,7 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     std::size_t len = raw.size();
     REQUIRE(EVP_PKEY_get_raw_public_key(key.get(), raw.data(), &len) == 1);
     CHECK(len == 32);
-    CHECK(raw == kReleasePublicKey);
+    CHECK(raw == kReleaseKeys.front());
 
     // And once more for ssh-keygen: base64 of two length-prefixed strings, the last one the key.
     const auto [ssh_begin, ssh_end] = ssh_key_span(script);
@@ -418,7 +418,7 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     REQUIRE(EVP_DecodeBlock(blob.data(),
                             reinterpret_cast<const unsigned char*>(words.data()),
                             static_cast<int>(words.size())) == 51);
-    CHECK(std::ranges::equal(std::span(blob).last(32), kReleasePublicKey));
+    CHECK(std::ranges::equal(std::span(blob).last(32), kReleaseKeys.front()));
 }
 
 TEST_CASE("install.sh without OpenSSL 3 checks the signature with ssh-keygen", "[update][slow]") {
