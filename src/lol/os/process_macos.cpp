@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <format>
@@ -556,6 +557,13 @@ bool lower_thread_priority(int /*nice*/) noexcept {
 // this one; the system's libraries do not. Only what is used of it takes memory.
 extern "C" int
 pthread_create(pthread_t* thread, const pthread_attr_t* how, void* (*run)(void*), void* with) {
+#if defined(LOL_TEST_THREAD_FAULT)
+    // Darwin's process limit cannot induce this failure. Only the E2E child opts in.
+    const auto* refuse = std::getenv("LOL_TEST_REFUSE_THREAD");
+    if (refuse != nullptr && std::string_view{refuse} == "1") {
+        return EAGAIN;
+    }
+#endif
     using Create = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym knows no types
     static const auto system = reinterpret_cast<Create>(::dlsym(RTLD_NEXT, "pthread_create"));

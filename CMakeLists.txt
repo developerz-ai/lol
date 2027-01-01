@@ -264,6 +264,10 @@ install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # `ctest -LE "slow|e2e"`; the slow ones start first (cmake/discover_tests.cmake).
 if(LOL_BUILD_TESTS)
   enable_testing()
+  if(APPLE)
+    set_property(SOURCE src/lol/os/process_macos.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS LOL_TEST_THREAD_FAULT)
+  endif()
   find_package(Catch2 3 CONFIG REQUIRED)
   include(cmake/discover_tests.cmake)
   file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace lol::e2e;
@@ -29,33 +30,70 @@ using namespace std::chrono_literals;
 TEST_CASE("e2e: lol ends with a reason where it may start no thread", "[e2e]") {
     // Failure first: "Resource temporarily unavailable" was all it said, and where a few threads
     // could start it hung without a word (app_runners_test.cpp).
+#if !defined(__APPLE__)
     if (::geteuid() == 0) {
         SKIP("the limit is none for root");
     }
+#endif
+    const bool json = GENERATE(false, true);
     const ScriptedModel model{"claude-e2e-1"};
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
+    std::vector<std::string> args{"-p"};
+    if (json) {
+        args.emplace_back("--json");
+    }
+    args.emplace_back("hi");
+#if defined(__APPLE__)
+    // Darwin's RLIMIT_NPROC limits processes, not threads.
+    LolWorld world{(*provider)->base_url()};
+    world.set("LOL_TEST_REFUSE_THREAD=1");
+    const auto ran = world.run(repo->root(), std::move(args), {}, 20s);
+#else
     const LolWorld world{(*provider)->base_url()};
     // Only bash knows -u; 1 is less than this user has already.
-    const bool json = GENERATE(false, true);
-    const auto ran = run_capture(
-        {"/usr/bin/env",
-         "bash",
-         "-c",
-         json ? R"(ulimit -u 1; exec "$0" -p --json hi)" : R"(ulimit -u 1; exec "$0" -p hi)",
-         lol_binary().string()},
-        repo->root(),
-        world.env(),
-        20s);
+    args.insert(args.begin(),
+                {"/usr/bin/env",
+                 "bash",
+                 "-c",
+                 R"(ulimit -u 1 || exit 125; exec "$@")",
+                 "thread-limit",
+                 lol_binary().string()});
+    const auto ran = run_capture(std::move(args), repo->root(), world.env(), 20s);
+#endif
     REQUIRE(ran.has_value());
     INFO(show(*ran));
+    INFO(model.misses_text());
     CHECK(ran->exit.code == 1);
     CHECK(ran->err.contains("cannot start a thread: this user or container is at its limit"));
     CHECK(ran->err.contains("fix: end some, or raise it"));
     CHECK(ran->out.contains(R"({"t":"done","exit":1,"report":"cannot start a thread: )") == json);
+    CHECK(model.main_served() == 0);
+    CHECK(model.misses().empty());
 }
+
+#if defined(__APPLE__)
+TEST_CASE("e2e: thread-limit control completes the main turn without a fault", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{"Hello.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+                     "Next: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran = world.run(repo->root(), {"-p", "hi"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    INFO(model.misses_text());
+    CHECK(ran->exit.code == 0);
+    CHECK(model.main_served() == 1);
+    CHECK(model.misses().empty());
+}
+#endif
 
 TEST_CASE("e2e: an output that takes no more is not called a limit of processes", "[e2e]") {
     // Both are EAGAIN. Another program left the pipe non-blocking, and nobody reads it.
