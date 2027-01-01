@@ -371,7 +371,7 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
     cmake: 'echo cmake version 3.31.6',
     bun: 'echo 99.0.0',
     bootstrapped: ':',
-    'g++-14': 'echo 14',
+    'g++-14': 'cat >/dev/null', // what it is given to compile: unread, the pipe breaks at times
     ...Object.fromEntries(['ninja', 'zip', 'unzip', 'pkg-config'].map((tool) => [tool, ':'])),
   });
   const setup = () =>
