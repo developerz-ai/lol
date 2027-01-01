@@ -39,34 +39,42 @@ export const config = defineRoute({
   }),
 });
 
-const DARK = '(prefers-color-scheme: dark)';
 /** One clear pixel. */
 const NOTHING = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 /**
- * The deck over made-up servers, as `app/deck/stage` draws it. By hand and not `<Image>`: the kit's
- * has sources by format and by width, and this one goes by theme.
+ * The deck on a wide screen, over made-up servers (`dev/deck-pictures.ts`). By hand and not
+ * `<Image>`: the kit's has no source that is nothing.
  */
-const Desk = (props: { readonly alt: string }) => (
+const Desk = (props: {
+  readonly src: string;
+  readonly alt: string;
+  /** Below what one sees first: loaded when somebody comes near it. */
+  readonly late?: boolean;
+}) => (
   <picture class={styles.desk}>
     {/* A phone does not show it, and does not load it either. */}
     <source media="(max-width: 767px)" srcset={NOTHING} />
-    <source media={DARK} srcset={asset('assets/deck-desktop-dark.webp')} />
-    <img src={asset('assets/deck-desktop-light.webp')} alt={props.alt} width="1600" height="1000" />
+    <img
+      src={props.src}
+      alt={props.alt}
+      width="1600"
+      height="1000"
+      loading={props.late === true ? 'lazy' : undefined}
+    />
   </picture>
 );
 
 const Phone = (props: { readonly alt: string }) => (
-  <picture class={styles.phone}>
-    <source media={DARK} srcset={asset('assets/deck-phone-dark.webp')} />
+  <div class={styles.phone}>
     <img
-      src={asset('assets/deck-phone-light.webp')}
+      src={asset('assets/deck-phone.webp')}
       alt={props.alt}
       width="780"
       height="1688"
       fetchpriority="high"
     />
-  </picture>
+  </div>
 );
 
 export function Page() {
@@ -89,13 +97,18 @@ export function Page() {
             <GithubButton />
           </Stack>
           <Phone alt={t('hub.home.phone')} />
-          <Desk alt={t('hub.home.picture')} />
+          <Desk src={asset('assets/deck-desktop.webp')} alt={t('hub.home.picture')} />
         </section>
         <dl class={styles.facts}>
           <dt>{t('hub.home.awayTitle')}</dt>
           <dd>{t('hub.home.awayBody')}</dd>
           <dt>{t('hub.home.seeTitle')}</dt>
           <dd>{t('hub.home.seeBody')}</dd>
+          <dt>{t('hub.home.changesTitle')}</dt>
+          <dd>{t('hub.home.changesBody')}</dd>
+          <dd class={styles.shown}>
+            <Desk src={asset('assets/deck-files.webp')} alt={t('hub.home.changes')} late />
+          </dd>
           <dt>{t('hub.home.keysTitle')}</dt>
           <dd>
             <p>{t('hub.home.keysBody')}</p>

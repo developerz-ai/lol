@@ -27,6 +27,8 @@ const SKEW = 60_000;
 const KEYS_LIVE = 60 * 60_000;
 /** An unknown `kid` asks the hub again, but not more often than this. */
 const KEYS_PAUSE = 60_000;
+/** After it gave no answer: it may be back in a moment, and until then nobody new gets in. */
+const FAILED_PAUSE = 2_000;
 const KEYS_BYTES = 64 * 1024;
 
 const bad = (why: string, fix = 'Reload the page.') =>
@@ -48,8 +50,10 @@ export const hubVerifier = (options: VerifierOptions): Verifier => {
   const { hub, audience, now } = options;
   const get = options.fetch ?? fetch;
   let keys = new Map<string, CryptoKey>();
-  let askedAt = Number.NEGATIVE_INFINITY;
+  let askAgainAt = Number.NEGATIVE_INFINITY;
   let loadedAt = Number.NEGATIVE_INFINITY;
+  /** Looks one after the other that gave no keys. */
+  let failed = 0;
   let asking: Promise<void> | null = null;
 
   const load = async (): Promise<void> => {
@@ -71,25 +75,30 @@ export const hubVerifier = (options: VerifierOptions): Verifier => {
     loadedAt = now();
   };
 
+  const ask = async (): Promise<void> => {
+    try {
+      await load();
+      failed = 0;
+      askAgainAt = now() + KEYS_PAUSE;
+    } catch (thrown) {
+      askAgainAt = now() + Math.min(KEYS_PAUSE, FAILED_PAUSE * 2 ** failed);
+      failed += 1;
+      throw thrown;
+    } finally {
+      asking = null;
+    }
+  };
+
   const keyOf = async (kid: string): Promise<CryptoKey> => {
     const known = keys.get(kid);
     if (known !== undefined && now() - loadedAt < KEYS_LIVE) return known;
-    if (asking === null && now() - askedAt >= KEYS_PAUSE) {
-      askedAt = now();
-      asking = load().finally(() => {
-        asking = null;
-      });
-    }
-    try {
-      await asking;
-    } catch {
-      // The hub is down: a key it gave before still counts, any other is unknown.
-      if (known !== undefined) return known;
-      throw bad('the hub does not answer');
-    }
+    if (asking === null && now() >= askAgainAt) asking = ask();
+    // Why it failed is nothing to whoever waits: that it did is in `failed`.
+    await asking?.catch(() => undefined);
+    // While the hub is down a key it gave before still counts, any other is unknown.
     const found = keys.get(kid);
-    if (found === undefined) throw bad('its key is unknown');
-    return found;
+    if (found !== undefined) return found;
+    throw bad(failed > 0 ? 'the hub does not answer' : 'its key is unknown');
   };
 
   return {

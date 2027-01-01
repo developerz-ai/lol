@@ -41,24 +41,12 @@ export const browserHost = (
     page: document,
     mac: isMac(navigator.platform),
     hand: matchMedia('(pointer: coarse)').matches,
-    theme: () => themeOf((name) => style.getPropertyValue(`--color-${name}`)),
+    theme: themeOf((name) => style.getPropertyValue(`--color-${name}`)),
     font: style.getPropertyValue('--font-mono').trim() || 'monospace',
     ...acts,
     later,
     now: () => performance.now(),
     frames,
-  };
-};
-
-/** Calls `fn` when the page turns light or dark, by its switch or with the system. */
-export const onTheme = (fn: () => void): (() => void) => {
-  const watcher = new MutationObserver(fn);
-  watcher.observe(document.documentElement, { attributeFilter: ['data-theme', 'class', 'style'] });
-  const system = matchMedia('(prefers-color-scheme: dark)');
-  system.addEventListener('change', fn);
-  return () => {
-    watcher.disconnect();
-    system.removeEventListener('change', fn);
   };
 };
 

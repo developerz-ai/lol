@@ -3,7 +3,8 @@
 @use 'sass:list';
 @use 'sass:map';
 @use '@ultimat3/ui/tokens' as ui;
-@forward '@ultimat3/ui/tokens';
+// Without the kit's scrollbar: `global.scss` has one for everything that scrolls.
+@forward '@ultimat3/ui/tokens' hide custom-scrollbar;
 
 /// The highlighter: only on what needs a person (DESIGN.md, Colour).
 @function mark($alpha: 1) {

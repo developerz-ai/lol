@@ -168,6 +168,12 @@ export function Desk(props: DeskProps): JSX.Element {
   const close = (pane: PaneId | undefined): void => {
     if (pane !== undefined) closer.close(pane, name(pane), () => desk.close(pane));
   };
+  const closeLabel = (): string => {
+    const pane = shell();
+    return pane === undefined
+      ? t('term.tabs.closeAction')
+      : t('term.tabs.close', { name: name(pane) });
+  };
   /** By the cross of a tab. */
   const closeTab = (value: PaneId): void =>
     close(items().find((item) => item.value === value)?.last);
@@ -238,18 +244,16 @@ export function Desk(props: DeskProps): JSX.Element {
     readonly way: Way;
     readonly icon: IconGlyph;
     readonly keys: string;
-    readonly children: JSX.Element;
+    readonly label: string;
   }): JSX.Element => (
-    <Button
+    <IconButton
       small
-      kind="quiet"
       icon={one.icon}
-      title={keyNames(one.keys, isApple(navigator.platform))}
+      label={one.label}
+      keys={one.keys}
       disabled={desk.busy()}
       onClick={() => void desk.split(one.way)}
-    >
-      {one.children}
-    </Button>
+    />
   );
 
   return (
@@ -276,21 +280,19 @@ export function Desk(props: DeskProps): JSX.Element {
           onClick={() => opener.open()}
         />
         <span class={styles.tools}>
-          <Show when={roomy()}>
-            <Split way="row" icon={iconColumns2} keys="alt+shift+r">
-              {t('term.panes.right')}
-            </Split>
-            <Split way="column" icon={iconRows2} keys="alt+shift+d">
-              {t('term.panes.down')}
-            </Split>
-          </Show>
-          <IconButton
+          <Button
             small
+            kind="quiet"
             icon={iconFolder}
-            label={t('deck.files.title')}
-            keys="alt+shift+f"
+            title={keyNames('alt+shift+f', isApple(navigator.platform))}
             onClick={() => files()}
-          />
+          >
+            {t('deck.files.title')}
+          </Button>
+          <Show when={roomy()}>
+            <Split way="row" icon={iconColumns2} keys="alt+shift+r" label={t('term.panes.right')} />
+            <Split way="column" icon={iconRows2} keys="alt+shift+d" label={t('term.panes.down')} />
+          </Show>
           <IconButton
             small
             icon={iconKeyboard}
@@ -298,16 +300,16 @@ export function Desk(props: DeskProps): JSX.Element {
             onClick={() => nav.open({ name: 'keys' })}
           />
           {/* On a narrow window each pane is a tab, with a cross of its own. */}
-          <Show when={roomy() && shell()}>
-            {(pane) => (
-              <IconButton
-                small
-                icon={iconX}
-                label={t('term.tabs.close', { name: name(pane()) })}
-                keys="alt+shift+x"
-                onClick={() => close(pane())}
-              />
-            )}
+          <Show when={roomy()}>
+            <IconButton
+              small
+              icon={iconX}
+              label={closeLabel()}
+              keys="alt+shift+x"
+              // Where nothing can be closed it stays: the others would move from tab to tab.
+              disabled={shell() === undefined}
+              onClick={() => close(shell())}
+            />
           </Show>
         </span>
       </div>

@@ -1,7 +1,16 @@
 @use '../../../shared/tokens' as t;
 
-// The kit draws it: colours by tone, focus, the press, what is busy or not to be had. Ours are the
-// deck's text and heights, room for a finger, and grey words where a button stands in a list.
+// The kit draws it: colours by tone, focus, what is busy or not to be had. Ours are the deck's text
+// and heights, room for a finger, and grey words where a button stands in a list. Under the mouse and
+// when pressed it is lighter than its ground, whichever that is: the kit has one shade for all, which
+// on what lies on top is a hole.
+@mixin lit {
+  --tone-soft: #{t.role('fg', 0.08)};
+
+  &:active:not(:disabled, [aria-disabled='true']) {
+    background: t.role('fg', 0.14);
+  }
+}
 
 .button {
   @include t.on-kit {
@@ -37,12 +46,25 @@
 .plain,
 .danger {
   @include t.on-kit {
+    @include lit;
+
     background: none;
+  }
+}
+
+// The whole edge in ink would call for the one press; it is a little nearer, no more.
+.plain {
+  @include t.on-kit {
+    &:hover:not(:disabled, [aria-disabled='true']) {
+      border-color: t.role('fg-muted', 0.7);
+    }
   }
 }
 
 .quiet {
   @include t.on-kit {
+    @include lit;
+
     color: t.role('fg-muted');
 
     &:hover:not(:disabled) {
@@ -53,7 +75,9 @@
 
 .danger {
   @include t.on-kit {
-    border-color: t.role('danger', 0.5);
+    --tone-soft: #{t.role('danger', 0.12)};
+
+    border-color: t.role('danger', 0.45);
     color: t.role('danger');
   }
 }
@@ -66,15 +90,19 @@
   display: contents;
 }
 
+// Grey and without a ground until one comes near it: beside words it is the words that are read.
 .iconButton {
   @include t.on-kit {
+    @include lit;
+
     flex: none;
     inline-size: t.space(8);
     block-size: t.space(8);
     padding: 0;
     font-size: t.rem(16px);
 
-    &[aria-pressed='true'] {
+    // What it opened is open, or what it turns on is on.
+    &:is([aria-pressed='true'], [aria-expanded='true']) {
       background: t.role('fg', 0.1);
       color: t.role('fg-strong');
     }

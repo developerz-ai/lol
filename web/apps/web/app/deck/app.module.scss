@@ -13,19 +13,9 @@
   @include t.safe-area-padding(block-start);
   @include t.safe-area-padding(inline);
 
+  // The sidebar says itself how wide it is.
   @include t.respond-to(md) {
-    grid-template: minmax(0, 1fr) / t.rem(264px) minmax(0, 1fr);
-  }
-
-  @include t.respond-to(xl) {
-    grid-template-columns: t.rem(296px) minmax(0, 1fr);
-  }
-}
-
-// The sidebar is a rail of icons: the width is a terminal's.
-.narrow {
-  @include t.respond-to(md) {
-    grid-template-columns: t.space(12) minmax(0, 1fr);
+    grid-template: minmax(0, 1fr) / auto minmax(0, 1fr);
   }
 }
 

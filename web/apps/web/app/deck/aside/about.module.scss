@@ -1,0 +1,64 @@
+@use '../../../shared/tokens' as t;
+
+.about {
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.top,
+.more {
+  min-block-size: 0;
+  padding: 0 t.space(3) t.space(3);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.top {
+  flex: 1 1 auto;
+  padding-block-start: t.space(2);
+}
+
+// Its rows reach over the edge of the text, so that what is in them stands under what is not.
+.changes {
+  margin-inline: calc(-1 * #{t.space(2)});
+}
+
+// Two that scroll by themselves: a hundred changed files do not push the list of the task away.
+.shared {
+  flex: 0 1 auto;
+  max-block-size: 50%;
+}
+
+.more {
+  @include t.rule(block-start);
+
+  flex: 1 1 0;
+  padding-block-start: t.space(2);
+}
+
+.none {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+.over {
+  --ground: #{t.role('surface-raised')};
+
+  display: block;
+  block-size: auto;
+
+  .top,
+  .more {
+    max-block-size: none;
+    padding-inline: 0;
+    overflow: visible;
+  }
+
+  .top {
+    padding-block-start: 0;
+  }
+}

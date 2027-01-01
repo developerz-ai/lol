@@ -63,13 +63,11 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           <Icon glyph={iconChevronsUpDown} class={styles.arrows} />
           <Count of={elsewhere()} />
         </button>
-        <Show when={props.sub}>
-          <div class={styles.sub}>{props.sub}</div>
-        </Show>
+        {/* Read once each: asked first whether they are there, they would be made twice, and one of
+            the two would hear keys and answer them as well. */}
+        <div class={styles.sub}>{props.sub}</div>
       </div>
-      <Show when={props.actions}>
-        <div class={styles.actions}>{props.actions}</div>
-      </Show>
+      <div class={styles.actions}>{props.actions}</div>
     </header>
   );
 }

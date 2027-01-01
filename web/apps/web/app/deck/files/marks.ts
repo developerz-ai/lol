@@ -1,6 +1,7 @@
 // What git says of a file, for the tree: a file has its own state, and a folder that of what is
 // somewhere in it, so that one sees from above where the work is.
 import type { ChangedFile, FileEntry, FileList } from '@web/protocol';
+import { above, inFolder, nameOf } from './paths';
 
 export interface Mark {
   readonly state: ChangedFile['state'];
@@ -33,41 +34,93 @@ export const marksOf = (files: readonly ChangedFile[]): Marks => {
   return marks;
 };
 
-/** Git says that something in this list is not there any more. */
-export const areOld = ({ dir, entries }: FileList, marks: Marks): boolean =>
-  entries.some(({ name }) => {
-    const mark = marks.get(`${dir === '/' ? '' : dir}/${name}`);
-    return mark?.state === 'gone' || mark?.isLost === true;
-  });
+const folders = new WeakMap<Marks, ReadonlyMap<string, readonly string[]>>();
+/** What git knows of straight in each folder: asked for each one that is open, with every answer. */
+const byFolder = (marks: Marks): ReadonlyMap<string, readonly string[]> => {
+  const known = folders.get(marks);
+  if (known !== undefined) return known;
+  const made = new Map<string, string[]>();
+  for (const path of marks.keys()) {
+    const dir = above(path);
+    const others = made.get(dir);
+    if (others === undefined) made.set(dir, [path]);
+    else others.push(path);
+  }
+  folders.set(marks, made);
+  return made;
+};
+
+type Listed = Pick<FileList, 'entries' | 'more'>;
+
+const isGone = (mark: Mark | undefined): boolean => mark?.state === 'gone' || mark?.isLost === true;
+
+/** What git and this list do not agree on: one of the two is older than the other. */
+export const apart = (dir: string, { entries, more }: Listed, marks: Marks): readonly string[] => {
+  const names = new Set(entries.map(({ name }) => name));
+  return (byFolder(marks).get(dir) ?? [])
+    .map(nameOf)
+    .filter((name) => (isGone(marks.get(inFolder(dir, name))) ? names.has(name) : !names.has(name)))
+    .filter((name) => !more || names.has(name));
+};
+
+/**
+ * The folders that may hold other names than before, by what git says now and said then: what has
+ * come, went, or was committed since. A file that was only written again moves nothing.
+ */
+export const stirred = (
+  was: readonly ChangedFile[],
+  now: readonly ChangedFile[],
+): ReadonlySet<string> => {
+  const line = ({ path, state }: ChangedFile): string => `${state}\n${path}`;
+  const before = new Set(was.map(line));
+  const after = new Set(now.map(line));
+  const others = [
+    ...was.filter((each) => !after.has(line(each))),
+    ...now.filter((each) => !before.has(line(each))),
+  ];
+  const dirs = new Set<string>();
+  for (const { path } of others) {
+    // A file can bring its folder along, and that the one above.
+    for (let dir = above(path); !dirs.has(dir); dir = above(dir)) dirs.add(dir);
+  }
+  return dirs;
+};
 
 export interface Row extends Pick<FileEntry, 'name' | 'kind'> {
   readonly isGone: boolean;
 }
 
-const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const names = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const byName = (a: Row, b: Row): number =>
+  a.kind.localeCompare(b.kind) || names.compare(a.name, b.name);
+
+const sorted = new WeakMap<Listed['entries'], readonly Row[]>();
+/** What is in a folder, in one order wherever its list comes from: once for each list. */
+const listed = (entries: Listed['entries']): readonly Row[] => {
+  const known = sorted.get(entries);
+  if (known !== undefined) return known;
+  const rows = entries
+    // What git keeps for itself is nothing to read, and nothing to change by hand.
+    .filter(({ name }) => name !== '.git')
+    .map(({ name, kind }): Row => ({ name, kind, isGone: false }))
+    .sort(byName);
+  sorted.set(entries, rows);
+  return rows;
+};
 
 /**
  * The rows of a folder: what is in it, and what git knows of it that is not in the list, as it is
  * gone or the list was too long (`more`).
  */
-export const rowsOf = (
-  dir: string,
-  { entries, more }: Pick<FileList, 'entries' | 'more'>,
-  marks: Marks,
-): readonly Row[] => {
-  // What git keeps for itself is nothing to read, and nothing to change by hand.
-  const here = entries.filter(({ name }) => name !== '.git');
-  const names = new Set(here.map(({ name }) => name));
-  const under = dir === '/' ? '/' : `${dir}/`;
-  const others = [...marks].flatMap(([path, mark]): readonly Row[] => {
-    const name = path.slice(under.length);
-    if (!path.startsWith(under) || name.includes('/') || names.has(name)) return [];
+export const rowsOf = (dir: string, { entries, more }: Listed, marks: Marks): readonly Row[] => {
+  const here = listed(entries);
+  const known = new Set(here.map(({ name }) => name));
+  const others = (byFolder(marks).get(dir) ?? []).flatMap((path): readonly Row[] => {
+    const name = nameOf(path);
+    const mark = marks.get(path);
+    if (mark === undefined || known.has(name)) return [];
     const kind = mark.inside === undefined ? 'file' : 'dir';
     return [{ name, kind, isGone: mark.state === 'gone' || (mark.isLost === true && !more) }];
   });
-  const rows = here.map(({ name, kind }): Row => ({ name, kind, isGone: false }));
-  if (others.length === 0) return rows;
-  return [...rows, ...others].sort(
-    (a, b) => a.kind.localeCompare(b.kind) || byName.compare(a.name, b.name),
-  );
+  return others.length === 0 ? here : [...here, ...others].sort(byName);
 };

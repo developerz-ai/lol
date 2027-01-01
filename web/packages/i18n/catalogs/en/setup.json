@@ -6,6 +6,14 @@
     "signOut": "Sign out",
     "signedInAs": "Signed in with GitHub as {login}"
   },
+  "app": {
+    "button": "Install",
+    "install": "Install lol as an app",
+    "is": "It gets its own window and icon, and the icon shows when something waits for you.",
+    "stepAdd": "Then tap Add to Home Screen.",
+    "stepShare": "Tap Share, in the bar of the browser.",
+    "toHome": "Put lol on the home screen"
+  },
   "box": {
     "byKey": "Or put the key there yourself, then try again.",
     "byPassword": "Sign in with password",
@@ -67,12 +75,8 @@
     "notifyDenied": "This browser refuses notifications from this site. Allow them in its settings for the site, then switch this on.",
     "notifyFailed": "That did not work. Try again in a minute.",
     "notifyHint": "A question, a finished run, or one that is stuck. Nothing else.",
-    "notifyIos": "On an iPhone or iPad this works once the page is on the home screen: tap Share, then Add to Home Screen, and open it from there.",
-    "notifyNone": "This browser has no notifications for web pages.",
-    "theme": "Colours",
-    "themeDark": "Dark",
-    "themeLight": "Light",
-    "themeSystem": "As the system"
+    "notifyIos": "On an iPhone or iPad this works once lol is on the home screen and is opened from there.",
+    "notifyNone": "This browser has no notifications for web pages."
   },
   "model": {
     "hint": "For new tasks. Each task can take another one.",

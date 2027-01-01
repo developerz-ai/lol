@@ -36,7 +36,6 @@ export const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } 
     ticks: [] as ((ms: number) => void)[],
     held: [] as (() => void)[],
     clock: 0,
-    theme: { background: 'white' },
   };
   el.addEventListener('wheel', (event) => did.wheels.push((event as unknown as Wheel).deltaY));
   /** What is drawn over the terminal: the letters that are on their way. */
@@ -61,7 +60,7 @@ export const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } 
       page: page as unknown as Document,
       mac: over.mac ?? false,
       hand: over.hand ?? false,
-      theme: () => did.theme,
+      theme: { background: 'black' },
       font: 'monospace',
       copy: (text) => did.copies.push(text),
       visit: (link) => did.visits.push(link),

@@ -1,0 +1,130 @@
+@use '../../../shared/tokens' as t;
+
+.tabs {
+  flex: 1;
+  min-inline-size: 0;
+  align-self: stretch;
+  display: flex;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.cell {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-inline-size: t.rem(220px);
+  border-inline-end: t.stroke(hairline) solid t.role('line', 0.65);
+
+  &[data-open] {
+    background: t.role('bg');
+
+    // As the tabs of a page have it, on the other side: what it belongs to lies under it.
+    &::before {
+      content: '';
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline: 0;
+      block-size: t.stroke(thick);
+      background: t.role('fg-strong');
+    }
+  }
+}
+
+.tab {
+  @include t.type(small);
+  @include t.focus-ring($offset: t.rem(-3px));
+
+  flex: 1;
+  min-inline-size: 0;
+  align-self: stretch;
+  display: inline-flex;
+  align-items: center;
+  gap: t.space(1);
+  padding-inline: t.space(2) 0;
+  border: 0;
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  &:hover,
+  &[aria-selected='true'] {
+    color: t.role('fg-strong');
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  min-inline-size: 0;
+
+  // One that makes room for the next.
+  .cell:not([data-kept]) & {
+    font-style: italic;
+  }
+}
+
+.folder {
+  @include t.type(micro);
+  @include t.truncate;
+
+  flex: 0 2 auto;
+  color: t.role('fg-muted');
+}
+
+.close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  position: relative;
+  inline-size: t.space(5);
+  block-size: t.space(5);
+  margin-inline: t.space(1);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  cursor: pointer;
+
+  svg {
+    inline-size: t.rem(14px);
+    block-size: t.rem(14px);
+  }
+
+  &:hover {
+    background: t.role('fg', 0.11);
+    color: t.role('fg-strong');
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    svg {
+      opacity: 0;
+    }
+
+    .cell:hover & svg,
+    .cell:focus-within & svg,
+    .cell[data-open] & svg {
+      opacity: 1;
+    }
+  }
+
+  // A dot stands for what is not saved until a hand comes to close it.
+  [data-unsaved] > &:not(:hover) {
+    &::after {
+      content: '';
+      position: absolute;
+      inline-size: t.space(2);
+      block-size: t.space(2);
+      border-radius: t.radius(full);
+      background: t.role('fg');
+    }
+
+    svg {
+      visibility: hidden;
+    }
+  }
+}

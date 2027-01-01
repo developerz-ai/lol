@@ -16,8 +16,11 @@ import {
   untrack,
 } from 'solid-js';
 import styles from './app.module.scss';
+import { AboutContext } from './aside/about-context';
 import { BoxPage } from './box/box-page';
+import { type SignedOut, SignedOutSheet } from './files/signed-out';
 import { Fleet } from './fleet/fleet';
+import { Apart, useBreakage } from './nav/apart';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
 import { CloserContext, createCloser } from './nav/closer';
@@ -30,14 +33,14 @@ import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
 import { Shortcuts } from './nav/shortcuts';
-import { createSide, SideContext, useSide } from './nav/side';
+import { createSide, SideContext } from './nav/side';
 import { SideSheet } from './nav/side-sheet';
 import { Sidebar } from './nav/sidebar';
 import { TabTitle } from './nav/tab-title';
 import { Button } from './parts/button';
 import { Empty } from './parts/empty';
 import { Kit } from './parts/kit';
-import { ahead, isUnloaded, part, setOver } from './parts/later';
+import { ahead, part, setOver } from './parts/later';
 import { needsYou } from './parts/state';
 import { Text, useT } from './parts/text';
 import { ToastRegion, useToast } from './parts/toast';
@@ -51,6 +54,7 @@ import { DesksContext, hearsOfDesks } from './term/splits';
 
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
 const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
+const About = part(() => import('./aside/about'), 'About');
 const StartSheet = part(() => import('./start/start-sheet'), 'StartSheet');
 const loadSetup = () => import('./setup/setup');
 const Settings = part(loadSetup, 'Settings');
@@ -68,6 +72,7 @@ export interface DeckAppProps {
   readonly deck: Deck;
   readonly nav: Nav;
   readonly strings: CatalogSubset;
+  readonly out: SignedOut;
 }
 
 export function DeckApp(props: DeckAppProps): JSX.Element {
@@ -77,11 +82,14 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
         <DeckContext value={props.deck}>
           <NavContext value={props.nav}>
             <SideContext value={createSide(() => localStorage)}>
-              <ToastRegion>
-                <Terminals>
-                  <Frame />
-                </Terminals>
-              </ToastRegion>
+              <AboutContext value={About}>
+                <ToastRegion>
+                  <Terminals>
+                    <Frame />
+                  </Terminals>
+                  <SignedOutSheet out={props.out} />
+                </ToastRegion>
+              </AboutContext>
             </SideContext>
           </NavContext>
         </DeckContext>
@@ -120,12 +128,11 @@ function Terminals(props: { readonly children: JSX.Element }): JSX.Element {
 function Frame(): JSX.Element {
   const deck = useDeck();
   const nav = useNav();
-  const side = useSide();
   const onSession = (): boolean => nav.place().at === 'session';
   const follow = useFollow();
   return (
     <div
-      class={[styles.frame, { [styles.narrow ?? '']: side.narrow() }] as string[]}
+      class={styles.frame}
       // What is pressed are the links in it.
       ref={(el) => el.addEventListener('click', follow)}
     >
@@ -170,44 +177,8 @@ function Frame(): JSX.Element {
 }
 
 function Ahead(): null {
-  ahead(Switcher, StartSheet, SessionPage, ShellsPage, AddBox);
+  ahead(Switcher, StartSheet, SessionPage, ShellsPage, About, AddBox);
   return null;
-}
-
-/**
- * What to do about a part that broke; answers whether it only did not load. The page says that
- * something is wrong, the console what. What was kept of the relays goes, or the next visit breaks
- * as well; it stays when they have nothing to do with it.
- */
-const useBreakage = (): ((error: unknown) => boolean) => {
-  const deck = useDeck();
-  return (error) => {
-    reportError(error);
-    if (isUnloaded(error)) return true;
-    deck.distrust();
-    return false;
-  };
-};
-
-/**
- * A part that breaks takes no other with it: whatever a relay sent, one can still get to the
- * settings and take that relay off.
- */
-function Apart(props: {
-  readonly instead?: JSX.Element;
-  readonly children: JSX.Element;
-}): JSX.Element {
-  const broke = useBreakage();
-  return (
-    <Errored
-      fallback={(error) => {
-        broke(error());
-        return props.instead;
-      }}
-    >
-      {props.children}
-    </Errored>
-  );
 }
 
 function Pages(): JSX.Element {
@@ -353,6 +324,9 @@ function Sheets(): JSX.Element {
               return <KeySheet onClose={close} />;
             case 'link':
               return <LinkSheet href={sheet.href} onClose={close} />;
+            // The page under it draws it: it has what is in there.
+            case 'about':
+              return null;
           }
         }}
       </Show>

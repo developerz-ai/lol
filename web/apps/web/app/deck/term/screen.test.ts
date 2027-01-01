@@ -229,8 +229,6 @@ test('the key bar, paste, colours and the end go through', () => {
   expect(drawn).toBe(1);
   screen.wipe();
   expect(terminal.written).toBe('hello\x1bc');
-  did.theme = { background: 'black' };
-  screen.restyle();
   expect(terminal.options.theme).toEqual({ background: 'black' });
   screen.focus();
   expect(terminal.focused).toBe(1);

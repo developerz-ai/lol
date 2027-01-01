@@ -52,9 +52,11 @@
   }
 }
 
+// Written in, it is a step down from whatever it stands on: the ground of the page. The ring lies on
+// its edge, not around it: one line that turns to ink.
 .input {
   @include t.type(body);
-  @include t.focus-ring($offset: 0);
+  @include t.focus-ring($offset: calc(-1 * #{t.stroke(hairline)}));
   @include t.transition(border-color);
 
   display: block;
@@ -73,7 +75,7 @@
   }
 
   &:hover:not(:disabled) {
-    border-color: t.role('fg-muted');
+    border-color: t.role('fg-muted', 0.7);
   }
 
   &:disabled {
@@ -98,6 +100,41 @@
   resize: vertical;
   field-sizing: content;
   max-block-size: 40dvh;
+}
+
+.switch {
+  @include t.column(t.space(1));
+
+  > label {
+    justify-content: space-between;
+    gap: t.space(4);
+    min-block-size: t.space(8);
+
+    > :last-child {
+      @include t.type(body);
+
+      font-weight: t.weight(medium);
+    }
+
+    @media (pointer: coarse) {
+      min-block-size: t.touch(target);
+    }
+  }
+
+  // The kit's knob is as dark as what lies on top, and off it is not seen on its track.
+  input + span {
+    background: t.role('fg', 0.16);
+
+    > span {
+      background: t.role('fg-muted');
+      box-shadow: none;
+    }
+  }
+
+  // Beside the switch, not under it.
+  .note {
+    padding-inline-end: t.space(12);
+  }
 }
 
 // The kit's list in the box of the other fields. Its arrow is ours: the kit's field looks like one
@@ -138,6 +175,8 @@
   [role='listbox'] {
     position: static;
     margin-block-start: 0;
+    box-shadow: none;
+    scrollbar-color: t.role('fg-muted', 0.45) transparent;
   }
 
   [role='option'] {
@@ -225,27 +264,10 @@
   @include t.visually-hidden;
 }
 
-.switch {
-  @include t.column(t.space(1));
+.switch input:checked + span {
+  background: t.role('accent');
 
-  > label {
-    justify-content: space-between;
-    gap: t.space(4);
-    min-block-size: t.space(8);
-
-    > :last-child {
-      @include t.type(body);
-
-      font-weight: t.weight(medium);
-    }
-
-    @media (pointer: coarse) {
-      min-block-size: t.touch(target);
-    }
-  }
-
-  // Beside the switch, not under it.
-  .note {
-    padding-inline-end: t.space(12);
+  > span {
+    background: t.role('accent-fg');
   }
 }

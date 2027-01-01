@@ -1,0 +1,115 @@
+// The name of a new file or folder, or another one for what is there, typed where it will stand.
+
+import type { JSX } from '@solidjs/web';
+import { Icon } from '@ultimat3/ui';
+import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
+import type { FileList, Problem } from '@web/protocol';
+import { createMemo, createSignal, createUniqueId, onSettled, Show, untrack } from 'solid-js';
+import { useT } from '../../parts/text';
+import { problemOf } from '../../store/error';
+import { FileIcon } from '../file-icon';
+import { nameOf } from '../paths';
+import { usePlainWords } from '../words';
+import type { Naming } from './model';
+import { faultOf, stemOf, targetOf } from './name';
+import styles from './tree.module.scss';
+
+export function NameField(props: {
+  readonly naming: Naming;
+  readonly level: number;
+  readonly list: (dir: string) => FileList | undefined;
+  /** Rejects with why it can not be called so. */
+  readonly onName: (path: string) => Promise<void>;
+  /** `isBack`: by a key, and the keys go back to the tree. */
+  readonly onLeave: (isBack: boolean) => void;
+}): JSX.Element {
+  const t = useT();
+  const words = usePlainWords();
+  const id = createUniqueId();
+  const { dir, path: was, kind } = untrack(() => props.naming);
+  const before = was === undefined ? '' : nameOf(was);
+  const [typed, setTyped] = createSignal(before);
+  const [why, setWhy] = createSignal<Problem>();
+  const [isBusy, setIsBusy] = createSignal(false);
+  let field!: HTMLInputElement;
+  const fault = createMemo(() => faultOf({ dir, typed: typed(), was, list: props.list }));
+  const said = (): string | undefined => {
+    const bad = fault();
+    if (bad !== undefined) return t(`tree.name.${bad}`);
+    const problem = why();
+    return problem === undefined ? undefined : words(problem);
+  };
+  onSettled(() => {
+    field.focus();
+    field.setSelectionRange(0, stemOf(before, kind));
+  });
+  const isSame = (): boolean => typed().trim() === before;
+  const done = async (): Promise<void> => {
+    const path = targetOf(dir, typed());
+    if (isBusy() || fault() !== undefined || typed().trim() === '') return;
+    if (isSame() || path === undefined) {
+      props.onLeave(true);
+      return;
+    }
+    setIsBusy(true);
+    try {
+      await props.onName(path);
+    } catch (error) {
+      setWhy(problemOf(error));
+      setIsBusy(false);
+      field.focus();
+    }
+  };
+  return (
+    <div class={styles.naming} style={{ '--level': `${props.level}` }}>
+      <Show when={kind === 'dir'} fallback={<FileIcon name={nameOf(typed()) || 'new'} />}>
+        <span class={styles.fold} aria-hidden="true">
+          <Icon glyph={iconChevronRight} />
+        </span>
+      </Show>
+      <input
+        ref={(element) => {
+          field = element;
+        }}
+        class={styles.field}
+        type="text"
+        aria-label={t(
+          was !== undefined ? 'tree.rename' : kind === 'dir' ? 'tree.newFolder' : 'tree.newFile',
+        )}
+        aria-invalid={said() === undefined ? undefined : 'true'}
+        aria-describedby={said() === undefined ? undefined : id}
+        autocomplete="off"
+        autocapitalize="none"
+        autocorrect="off"
+        spellcheck="false"
+        enterkeyhint="done"
+        readonly={isBusy()}
+        value={typed()}
+        onInput={(event) => {
+          setTyped(event.currentTarget.value);
+          setWhy(undefined);
+        }}
+        // What was typed is not thrown away because the hand went elsewhere.
+        onBlur={() => {
+          if (!isBusy() && (typed().trim() === '' || isSame())) props.onLeave(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.isComposing) return;
+          if (event.key === 'Enter') void done();
+          else if (event.key === 'Escape') props.onLeave(true);
+          else return;
+          // Escape is for the field, and not for the window around it.
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+      />
+      <Show when={said()}>
+        {(text) => (
+          <p id={id} class={styles.fault} role="alert">
+            {text()}
+          </p>
+        )}
+      </Show>
+    </div>
+  );
+}

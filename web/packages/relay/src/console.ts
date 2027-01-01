@@ -13,6 +13,8 @@ import type { Listed } from './store/store';
 
 export interface ConsoleParts {
   readonly ssh: Ssh;
+  /** Nothing is set up while an update may be taken back, and what was written since with it. */
+  readonly isOnTrial: () => boolean;
   /** Who has joined, and who is waited for. */
   listed(): readonly Listed[];
   member(uid: string): Member | undefined;
@@ -237,6 +239,7 @@ export const openConsole = (path: string, parts: ConsoleParts): Console => {
     maxRequestBodySize: DOCUMENT_BYTES,
     idleTimeout: IDLE_SECONDS,
     async fetch(request) {
+      if (parts.isOnTrial()) return new Response(null, { status: 503 });
       const said = setUp(
         parts,
         new URL(request.url).searchParams.get('who') ?? '',

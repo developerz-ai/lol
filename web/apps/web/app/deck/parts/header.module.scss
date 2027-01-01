@@ -12,7 +12,8 @@
   gap: t.space(3);
   min-block-size: t.space(12);
   padding-block: t.space(2);
-  padding-inline: t.space(6);
+  // What is pressed at the end has room around it of its own.
+  padding-inline: t.space(6) t.space(3);
   background: t.role('bg');
 
   @include t.respond-down(md) {
@@ -109,4 +110,10 @@
   display: flex;
   align-items: center;
   gap: t.space(2);
+}
+
+// A page may have neither.
+.sub:empty,
+.actions:empty {
+  display: none;
 }

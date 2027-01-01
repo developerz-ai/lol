@@ -6,6 +6,7 @@ import type {
   Dir,
   Facts,
   Meter,
+  Pr,
   Problem,
   Reclaim,
   Step,
@@ -108,7 +109,7 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     this.folders = names.map((name, index) => ({
       path: `${HOME}/workspace/${name}`,
       name,
-      branch: index === 0 ? 'main' : 'feat/orders',
+      branch: index === 0 ? 'feat/refund-reasons' : 'feat/orders',
       usedAt: Date.now() - index * 5 * 3_600_000,
     }));
   }
@@ -366,7 +367,17 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     return [...this.folders].sort((a, b) => b.usedAt - a.usedAt);
   }
 
-  readonly files = scriptedFiles(() => this.ready(), HOME);
+  readonly files = scriptedFiles(
+    () => this.ready(),
+    HOME,
+    this.pace === 0 ? undefined : (millis, act) => this.later(millis, act),
+  );
+
+  async pr(dir: string, branch: string): Promise<Pr | null> {
+    this.ready();
+    await this.takes(600);
+    return this.files.pr(dir, branch);
+  }
 
   async clone(repo: string): Promise<Dir> {
     this.ready();

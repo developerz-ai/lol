@@ -89,13 +89,13 @@ describeStage('fleet', (it) => {
     it.stage().setBox('home/box-4', { state: 'refused', why: OFFLINE });
     await it.settle();
     expect(href('Give access')).toBe('#/box/home/box-4');
-    expect(it.text('aside')).toContain('box-4no access');
+    expect(it.text('aside')).toMatch(/box-4 \S+ no access/);
     it.stage().setBox('home/box-4', { state: 'connecting' });
     await it.settle();
     expect(main()).toContain('box-4connecting');
     it.stage().setBox('home/box-4', { state: 'offline' });
     await it.settle();
-    expect(it.text('aside')).toContain('box-4offline');
+    expect(it.text('aside')).toMatch(/box-4 \S+ offline/);
   });
 
   test('a new server says which step it is at', async () => {
@@ -109,7 +109,7 @@ describeStage('fleet', (it) => {
     });
     await it.settle();
     expect(main()).toContain('Setting up: lol, 4 of 7');
-    expect(it.text('aside')).toContain('box-4is set up');
+    expect(it.text('aside')).toMatch(/box-4 \S+ is set up/);
   });
 
   test('space is freed from here, and it says how much that was', async () => {
@@ -123,7 +123,7 @@ describeStage('fleet', (it) => {
     it.stage().answer('box.clean', () => ({ freed: 6 * 1024 ** 3 }));
     await it.settle();
     expect(main()).toContain('Disk almost full: 29GB left');
-    expect(it.text('aside')).toContain('box-2disk full');
+    expect(it.text('aside')).toMatch(/box-2 \S+ disk full/);
     await it.press('Free 6GB');
     expect(it.asked('box.clean')).toEqual([
       { box: 'home/box-2', ids: ['docker-build', 'packages'] },

@@ -25,6 +25,8 @@ export interface Driver {
   readonly stage: () => Stage & {
     readonly nav: Nav;
     readonly history: Pick<NavHost['history'], 'state'>;
+    readonly signOut: () => void;
+    readonly left: () => number;
   };
   readonly page: () => MountedIsland;
   /** What is written in the first element that fits, or on the whole page. */

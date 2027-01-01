@@ -18,6 +18,7 @@ const APPLE: Readonly<Record<string, string>> = {
   alt: '⌥',
   shift: '⇧',
   enter: '↵',
+  delete: '⌫',
 };
 const OTHER: Readonly<Record<string, string>> = {
   ...ARROWS,
@@ -25,6 +26,7 @@ const OTHER: Readonly<Record<string, string>> = {
   alt: 'Alt',
   shift: 'Shift',
   enter: 'Enter',
+  delete: 'Del',
 };
 
 export const keyNames = (combo: string, apple: boolean): string =>

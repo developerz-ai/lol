@@ -13,16 +13,14 @@ export const config = defineRoute({
   // It is the page: it starts as soon as it is there.
   hydrate: 'visible',
   offline: 'precache',
-  // measured: 1056733 B (x build --target static) — why: the whole deck, and it counts what is
-  // loaded later too: 503 kB of it is the terminal, 78 kB the kit, the owner’s wish. Lists one
-  // types into were 16 kB of that, letters that show before their echo 3 kB, the files of a folder
-  // 9 kB and their icons and colours in 40 languages 24 kB, for the same reason. Then 27 kB more:
-  // paths in a terminal that open their file, a file found by a part of its name, a window that
-  // comes back as it was left, and the way to what draws a picture or a PDF (that itself is a page
-  // of its own). What somebody waits for is the first picture, and `deck.test.ts` holds that: 95 kB
-  // gzip, nothing of these in it. Room: 2.1 kB. What comes after that takes something away first,
-  // as the setup in one script did (`setup/setup.ts`), or this number is decided anew.
-  budget: { js: '1034kb' },
+  // measured: 1192259 B (x build --target static) — why: the whole deck, and it counts what is
+  // loaded later too: 503 kB of it is the terminal, 78 kB the kit, the owner’s wish. The files
+  // window is 142 kB, loaded when it is opened: a tree one works in, tabs, search, what changed in
+  // one column or two, and an editor in the colours of 40 languages with marks for what is new
+  // (decision 033, which decided this number anew). What somebody waits for is the first
+  // picture, and `deck.test.ts` holds that: 100 kB gzip at most, nothing of the window in it. Room:
+  // 6.8 kB. What comes after that takes something away first, or this number is decided anew.
+  budget: { js: '1171kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),

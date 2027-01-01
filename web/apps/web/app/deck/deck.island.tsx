@@ -5,10 +5,13 @@ import { mountOver } from '@ultimat3/render/client';
 import { deckStrings } from '@web/i18n/deck';
 import { flush } from 'solid-js';
 import { keepPlace, takePlace } from '../../shared/place-keeper';
+import { hearLaunches, hearWorker, type Launches, takeOffer } from '../pwa/in-page';
 import { DeckApp } from './app';
+import { createSignedOut } from './files/signed-out';
 import { createNav } from './nav/nav';
 import { startKit } from './parts/kit';
 import { translatorOf } from './parts/translator';
+import { hearInstall } from './setup/install';
 import { browserHost } from './store/browser';
 import { isOthers } from './store/cache';
 import { createDeck } from './store/deck';
@@ -37,25 +40,35 @@ export function mount(el: HTMLElement, _props: DeckProps): () => void {
   const place = takePlace();
   const host = browserHost();
   if (place !== null && !isOthers(host)) history.replaceState(null, '', place);
+  const out = createSignedOut(() => {
+    keepPlace();
+    // In place of this entry: a join link and its password do not stay behind the back button.
+    location.replace('/sign-in');
+  });
   const deck = createDeck({
     hub: browserHub(),
     host,
     words: storeWords(translatorOf(deckStrings)),
-    signedOut: () => {
-      keepPlace();
-      // In place of this entry: a join link and its password do not stay behind the back button.
-      location.replace('/sign-in');
-    },
+    signedOut: out.tell,
   });
   const nav = createNav(window);
+  takeOffer(nav, location.hash);
+  hearLaunches((window as { readonly launchQueue?: Launches }).launchQueue, nav);
+  const deafen = [
+    hearInstall(),
+    hearWorker(navigator.serviceWorker, nav, () => {
+      void navigator.setAppBadge?.(deck.needs().length).catch(() => undefined);
+    }),
+  ];
   // What was kept is there for the first drawing, not for the second.
   flush();
   coverScreen();
   const undraw = mountOver(el, (root) =>
-    render(() => <DeckApp deck={deck} nav={nav} strings={deckStrings} />, root),
+    render(() => <DeckApp deck={deck} nav={nav} strings={deckStrings} out={out} />, root),
   );
   return () => {
     undraw();
+    for (const each of deafen) each();
     nav.stop();
     deck.stop();
   };

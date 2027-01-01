@@ -1,23 +1,25 @@
-// The file that was picked: its text, or what draws it. A picture has no text, a drawing has both.
+// The file that was picked: its text, how that has changed, or what draws it. A picture has no text,
+// a drawing has all three.
 
 import type { JSX } from '@solidjs/web';
-import { iconChevronLeft } from '@ultimat3/ui/icons/chevron-left';
 import type { Problem } from '@web/protocol';
 import { createMemo, createSignal, flush, onCleanup, onSettled, Show, untrack } from 'solid-js';
-import { Button, IconButton } from '../../parts/button';
+import { Button } from '../../parts/button';
 import { useT } from '../../parts/text';
 import { Trouble } from '../../parts/trouble';
 import { useDeck } from '../../store/context';
 import { problemOf } from '../../store/error';
 import { draftOf, unsavedOn } from '../drafts';
-import { FileIcon } from '../file-icon';
+import styles from '../edit/file.module.scss';
+import { FileHead } from '../edit/file-head';
 import { FileView, type FileViewProps } from '../file-view';
-import styles from '../files.module.scss';
 import { loadLook } from './load';
 import { lookOf } from './looks';
-import { isRead, keepRead, Ways } from './ways';
+import { isRead, keepRead, type Way, Ways } from './ways';
 
 export interface FilePaneProps extends FileViewProps {
+  /** It begins with its changes. */
+  readonly isChange?: boolean | undefined;
   /** A link in a file leads to another one of the server. */
   readonly onGo?: ((path: string, line?: number) => void) | undefined;
 }
@@ -31,23 +33,37 @@ export function FilePane(props: FilePaneProps): JSX.Element {
   );
   /** Of one that is drawn by its name: whether it was text is asked once. */
   const [isAsked, setIsAsked] = createSignal(look?.isText !== false);
-  /** Good until somebody goes to a line of the same file. */
-  const [chosen, setChosen] = createSignal<{ readonly to: unknown; readonly isText: boolean }>();
-  const choose = (isText: boolean): void => {
+  /** What there is to be rendered is still to be written. */
+  const [isEmpty, setIsEmpty] = createSignal(false);
+  /** Good until somebody goes to a line of the same file, or to its changes. */
+  const [chosen, setChosen] = createSignal<{
+    readonly to: unknown;
+    readonly isChange: boolean | undefined;
+    readonly way: Way;
+  }>();
+  const choose = (way: Way): void => {
     const place = document.activeElement?.closest('[data-file]')?.parentNode;
-    setChosen({ to: props.to, isText });
-    if (look !== undefined) keepRead(look.name, isText);
+    setChosen({ to: props.to, isChange: props.isChange, way });
+    if (look !== undefined && way !== 'changes') keepRead(look.name, way === 'text');
     flush();
-    // The switch went with what it was in, and the keys with it.
+    // The switch may have gone with what it was in, and the keys with it.
     place?.querySelector<HTMLElement>('[data-file]')?.focus({ preventScroll: true });
   };
-  const isText = createMemo(() => {
-    if (look === undefined || is() !== 'both') return is() === 'text';
+  const isGone = (): boolean => props.change?.state === 'gone' && draftOf(box, path) === undefined;
+  const way = createMemo((): Way => {
+    // Of one that is gone nothing is left to be drawn.
+    if (isGone()) return 'changes';
+    if (is() === 'drawn') return 'drawn';
     const mine = chosen();
-    if (mine !== undefined && mine.to === props.to) return mine.isText;
-    return props.to?.line !== undefined || draftOf(box, path) !== undefined || isRead(look.name);
+    if (mine !== undefined && mine.to === props.to && mine.isChange === props.isChange) {
+      return mine.way;
+    }
+    if (props.isChange === true) return 'changes';
+    if (look === undefined || is() === 'text' || props.to?.line !== undefined) return 'text';
+    if (isEmpty() || isRead(look.name)) return 'text';
+    return draftOf(box, path) !== undefined ? 'text' : 'drawn';
   });
-  const onSource = () => (is() === 'both' ? choose : undefined);
+  const isDrawn = createMemo(() => way() === 'drawn');
   const onText = (): void => {
     setIsAsked(true);
     setIs('text');
@@ -55,9 +71,14 @@ export function FilePane(props: FilePaneProps): JSX.Element {
   // One by one: a spread beside other props brings its own runtime into the deck's first load.
   return (
     <Show
-      when={isText()}
+      when={!isDrawn()}
       fallback={
-        <Drawn pane={props} onSource={onSource()} onText={isAsked() ? undefined : onText} />
+        <Drawn
+          pane={props}
+          onWay={is() === 'both' ? choose : undefined}
+          onText={isAsked() ? undefined : onText}
+          onEmpty={() => setIsEmpty(true)}
+        />
       }
     >
       <FileView
@@ -66,9 +87,16 @@ export function FilePane(props: FilePaneProps): JSX.Element {
         to={props.to}
         top={props.top}
         onTop={props.onTop}
+        change={props.change}
+        root={props.root}
+        commit={props.commit}
         onBack={props.onBack}
         onSaved={props.onSaved}
-        onLook={is() === 'both' ? () => choose(false) : undefined}
+        onEdited={props.onEdited}
+        onNextFile={props.onNextFile}
+        way={way() === 'changes' ? 'changes' : 'text'}
+        onWay={choose}
+        isDrawn={is() === 'both'}
         onNoText={() => setIs('drawn')}
       />
     </Show>
@@ -78,14 +106,16 @@ export function FilePane(props: FilePaneProps): JSX.Element {
 /** The head of a file as its text has it, and under it what the viewers draw. */
 function Drawn(props: {
   readonly pane: FilePaneProps;
-  readonly onSource: ((isText: boolean) => void) | undefined;
+  /** Unset for what is no text. */
+  readonly onWay: ((way: Way) => void) | undefined;
   /** The viewers found that it is text and nothing else. */
   readonly onText: (() => void) | undefined;
+  /** There is nothing in it. */
+  readonly onEmpty: () => void;
 }): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const { box, path } = untrack(() => ({ box: props.pane.box, path: props.pane.path }));
-  const name = path.slice(path.lastIndexOf('/') + 1);
   const [why, setWhy] = createSignal<Problem>();
   let root!: HTMLElement;
   let tools!: HTMLElement;
@@ -100,10 +130,15 @@ function Drawn(props: {
       stop = mount(body, {
         path,
         tools,
-        read: (of, part) =>
-          deck
-            .call(box, 'files.bytes', { box, path: of, ...part })
-            .catch((error: unknown) => ({ why: problemOf(error) })),
+        read: async (of, part) => {
+          try {
+            const got = await deck.call(box, 'files.bytes', { box, path: of, ...part });
+            if (of === path && got.size === 0) props.onEmpty();
+            return got;
+          } catch (error) {
+            return { why: problemOf(error) };
+          }
+        },
         go: (to, line) => props.pane.onGo?.(to, line),
         onText: props.onText,
         // The keys wait here meanwhile, unless somebody has taken them elsewhere.
@@ -115,13 +150,19 @@ function Drawn(props: {
     }
   };
   onSettled(() => {
-    if (untrack(() => props.pane.to) !== undefined) root.focus({ preventScroll: true });
+    const to = untrack(() => props.pane.to);
+    if (to !== undefined && to.isQuiet !== true) root.focus({ preventScroll: true });
     void start();
   });
   onCleanup(() => {
     closed = true;
     stop?.();
   });
+  /** An older relay does not say where the repository is, and has nothing to compare with. */
+  const ways = (): readonly Way[] =>
+    props.pane.change === undefined || props.pane.root === undefined
+      ? ['drawn', 'text']
+      : ['drawn', 'text', 'changes'];
   return (
     <section
       ref={(element) => {
@@ -132,29 +173,17 @@ function Drawn(props: {
       tabindex="-1"
       data-file
     >
-      <header class={styles.head}>
-        <span class={styles.back}>
-          <IconButton
-            small
-            icon={iconChevronLeft}
-            label={t('deck.files.title')}
-            onClick={() => props.pane.onBack()}
-          />
-        </span>
-        <FileIcon name={name} />
-        <span class={styles.path} title={path}>
-          {name}
-        </span>
+      <FileHead
+        path={path}
+        root={props.pane.root}
+        state={unsavedOn(box).includes(path) ? t('deck.files.unsaved') : ''}
+        onBack={() => props.pane.onBack()}
+      >
         <div style={{ display: 'contents' }} ref={(element) => (tools = element)} />
-        <Show when={unsavedOn(box).includes(path)}>
-          <span class={styles.state} role="status">
-            {t('deck.files.unsaved')}
-          </span>
+        <Show when={props.onWay}>
+          {(choose) => <Ways way="drawn" ways={ways()} onWay={(way) => choose()(way)} />}
         </Show>
-        <Show when={props.onSource}>
-          {(choose) => <Ways isText={false} onText={(isText) => choose()(isText)} />}
-        </Show>
-      </header>
+      </FileHead>
       <Show when={why()}>
         {(problem) => (
           <Trouble

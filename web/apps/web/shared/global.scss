@@ -7,21 +7,39 @@
 @use '@ultimat3/ui/tokens' as t;
 
 // The highlighter. It marks what waits for a person and nothing else, so it is not a role a
-// component could pick up by accident. The same yellow in both themes, always with ink on it.
+// component could pick up by accident. Always with ink on it.
 :root {
   --color-mark: 255 225 74;
   --color-mark-fg: 24 24 29;
 }
 
+// There is one look (`theme.ts`). The browser's own parts follow it, its controls and scrollbars,
+// whatever it has stored from the time when there were two, and whatever the system prefers.
+:root,
+html[data-theme] {
+  color-scheme: dark;
+}
+
 :root {
   caret-color: t.role('fg-strong');
   accent-color: t.role('fg-strong');
-  scrollbar-color: t.role('line') transparent;
   // A phone in landscape, or somebody's own larger text: never a text the browser blew up.
   text-size-adjust: 100%;
 }
 
+// A grey thumb and no track, and hardly that until the mouse is in what scrolls. It weighs nothing:
+// whoever wants none says so in one class.
+:where(*) {
+  scrollbar-width: thin;
+  scrollbar-color: t.role('fg-muted', 0.22) transparent;
+}
+
+:where(:hover) {
+  scrollbar-color: t.role('fg-muted', 0.45) transparent;
+}
+
+// The blue every reader knows it by. What is selected keeps its own colours: code is still code.
 ::selection {
-  background: t.role('fg', 0.22);
-  color: t.role('fg-strong');
+  background: t.role('chart-1', 0.25);
+  color: currentcolor;
 }

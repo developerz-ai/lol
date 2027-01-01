@@ -229,6 +229,23 @@ export interface ChangedFiles {
   readonly files: readonly ChangedFile[];
   /** There are more than this shows. */
   readonly more: boolean;
+  /** Where the repository stands. Unset outside of one, and by an older relay. */
+  readonly repo?: Repo;
+}
+
+/** The repository a folder is in. */
+export interface Repo {
+  /** Absolute. */
+  readonly root: string;
+  /** `null` when a commit is checked out and no branch. */
+  readonly branch: string | null;
+  /** The last commit, shortened; `null` before the first one. */
+  readonly commit: string | null;
+  /** What it is compared with: `origin/main`. `null`: this branch is nowhere but here. */
+  readonly upstream: string | null;
+  /** Commits that are only here, and only there; 0 without `upstream`. */
+  readonly ahead: number;
+  readonly behind: number;
 }
 
 /** What git sees changed since the last commit, or not in it yet. */
@@ -238,6 +255,36 @@ export interface ChangedFile {
   /** From the root of the repo. */
   readonly name: string;
   readonly state: 'new' | 'changed' | 'gone';
+  /** Two branches do not agree on it, and nobody has settled that yet. */
+  readonly isConflict?: true;
+  /** The name it had in the last commit, from the root of the repo, when it has another one now. */
+  readonly was?: string;
+  /** Lines since the last commit. Unset where nobody counted: no text, too much of it. */
+  readonly added?: number;
+  readonly removed?: number;
+  /** A third text of it is staged: neither the one in the folder nor the last commit's. */
+  readonly isStagedApart?: boolean;
+  /** When it was last written, so that a page sees that it was written again. Unset when it is gone. */
+  readonly at?: Millis;
+}
+
+/** A line of a file that has what somebody looks for. */
+export interface FoundLine {
+  /** The file, from the folder that was asked for: `src/a.ts`. */
+  readonly name: string;
+  /** From 1. */
+  readonly line: number;
+  /** Cut around the first find where it is long. */
+  readonly text: string;
+  /** Where in `text`: from, to, as a string counts. Empty when the server's own tool does not say. */
+  readonly at: readonly (readonly [from: number, to: number])[];
+}
+
+export interface FoundLines {
+  /** By file, in the order of their names; in a file by line. */
+  readonly lines: readonly FoundLine[];
+  /** There are more than are told. */
+  readonly more: boolean;
 }
 
 export type SessionKind = 'lol' | 'shell';
@@ -268,6 +315,8 @@ export interface Pr {
   readonly title?: string;
   readonly url?: string;
   readonly state: string;
+  /** All of its checks together, where somebody asked. */
+  readonly checks?: 'passed' | 'failed' | 'running';
 }
 
 export interface Question {

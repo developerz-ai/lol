@@ -1,0 +1,111 @@
+@use '../../../shared/tokens' as t;
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  @include t.type(small);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  inline-size: 100%;
+  min-block-size: t.rem(26px);
+  padding-inline: t.space(1) t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg');
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('fg', 0.05);
+  }
+
+  &[aria-current] {
+    background: t.role('fg', 0.1);
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+// The name first. Its folder has what is left of the line; where that is too little to read, it goes
+// to a second line, which is not seen: the tooltip has all of it.
+.where {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: t.space(2);
+  min-inline-size: 0;
+  block-size: t.rem(20px);
+  overflow: hidden;
+}
+
+.name {
+  max-inline-size: 100%;
+}
+
+.folder {
+  @include t.truncate;
+
+  flex: 1 1 t.rem(40px);
+  color: t.role('fg-muted');
+  font-size: t.rem(12px);
+}
+
+.changed .name {
+  color: t.role('chart-1');
+}
+
+.new .name {
+  color: t.role('chart-3');
+}
+
+.gone .name {
+  color: t.role('fg-muted');
+  text-decoration: line-through;
+}
+
+.row[data-conflict] .name,
+.conflict {
+  color: t.role('danger');
+}
+
+.conflict {
+  @include t.type(micro);
+
+  flex: none;
+}
+
+// The colour says it to the eye.
+.word {
+  @include t.visually-hidden;
+}
+
+.lines {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.added {
+  color: t.role('chart-3');
+}
+
+.none {
+  @include t.type(small);
+
+  margin: 0;
+  padding-inline: t.space(2);
+  color: t.role('fg-muted');
+}

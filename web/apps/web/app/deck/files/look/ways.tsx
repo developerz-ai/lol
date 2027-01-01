@@ -1,35 +1,51 @@
-// A file as it is meant or as it is written, for every kind that is text underneath. The same control
-// in both heads, at their end, so that it stays under the hand that has pressed it.
+// A file as it is meant, as it is written, and as it differs from the last commit: those of the three
+// that there are. The same control in each head, at its end, so that it stays under the hand that has
+// pressed it.
 
 import type { JSX } from '@solidjs/web';
-import { For } from 'solid-js';
+import { For, Show } from 'solid-js';
 import { useT } from '../../parts/text';
 // The composer's control of two: a sheet of its own would be part of the deck's first load.
 import styles from '../../session/composer.module.scss';
 import type { LookName } from './looks';
 
+export type Way = 'drawn' | 'text' | 'changes';
+
+const WORDS = {
+  drawn: 'deck.files.rendered',
+  text: 'edit.text',
+  changes: 'edit.changes',
+} as const;
+
 export function Ways(props: {
-  readonly isText: boolean;
-  readonly onText: (isText: boolean) => void;
+  readonly way: Way;
+  /** With one alone there is nothing to choose. */
+  readonly ways: readonly Way[];
+  readonly onWay: (way: Way) => void;
 }): JSX.Element {
   const t = useT();
   return (
-    <fieldset class={styles.as} aria-label={t('deck.files.as')}>
-      <For each={[false, true]}>
-        {(isText) => (
-          <button
-            type="button"
-            class={styles.way}
-            aria-pressed={props.isText === isText ? 'true' : 'false'}
-            onClick={() => {
-              if (props.isText !== isText) props.onText(isText);
-            }}
-          >
-            {t(isText ? 'deck.files.source' : 'deck.files.rendered')}
-          </button>
-        )}
-      </For>
-    </fieldset>
+    <Show when={props.ways.length > 1}>
+      <fieldset class={styles.as} aria-label={t('deck.files.as')}>
+        <For each={props.ways}>
+          {(way) => (
+            <button
+              type="button"
+              class={styles.way}
+              aria-pressed={props.way === way ? 'true' : 'false'}
+              onClick={() => {
+                if (props.way !== way) props.onWay(way);
+              }}
+            >
+              {/* Beside what is drawn of it the text is where that comes from. */}
+              {way === 'text' && props.ways.includes('drawn')
+                ? t('deck.files.source')
+                : t(WORDS[way])}
+            </button>
+          )}
+        </For>
+      </fieldset>
+    </Show>
   );
 }
 

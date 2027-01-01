@@ -41,7 +41,7 @@ export const stageStates = defineIslandStates({
     ...at('settings', 'the settings, or the list of them', { at: '#/settings' }),
     ...at('settings-providers', 'providers and model', { at: '#/settings/providers' }),
     ...at('settings-key', 'the key of the relay', { at: '#/settings/key' }),
-    ...at('settings-device', 'colours and notifications', { at: '#/settings/look' }),
+    ...at('settings-device', 'notifications, and lol as an app', { at: '#/settings/look' }),
     ...at('settings-account', 'who one is here', { at: '#/settings/account' }),
     ...at('add-box', 'one more server', { at: '#/', sheet: 'add-box' }),
     ...at('terminal', 'the terminal of a task', { at: '#/session/home/1/term' }),

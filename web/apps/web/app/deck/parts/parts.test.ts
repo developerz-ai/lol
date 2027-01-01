@@ -20,6 +20,7 @@ test('keys are named as on the keyboard in front of one', () => {
   expect(isApple('MacIntel')).toBe(true);
   expect(keyNames('mod+k', false)).toBe('Ctrl K');
   expect(keyNames('mod+k', true)).toBe('⌘K');
+  expect([keyNames('delete', false), keyNames('delete', true)]).toEqual(['Del', '⌫']);
 });
 
 test('a meter is loud only when it is time', () => {

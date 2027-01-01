@@ -1,6 +1,7 @@
 // Answers the framework gives one way and this app needs another, each at the last moment
-// before it leaves. Ultimate has no setting for them (`As of 33.2`): a route cannot name its
-// worker strategy, a manifest cannot name its start page or an icon of its own.
+// before it leaves. Ultimate has no setting for them (`As of 33.4`): a route cannot name its
+// worker strategy or a tag of its own for the head, a manifest cannot name its start page, an icon
+// of its own or what a second launch does. What it can name is in `app.config.ts`.
 import { clearSessionCookie, readSessionCookie } from '@ultimat3/auth';
 import { isAnonymous } from '@ultimat3/core';
 import type { Middleware, RequestContext, UltimateRequest } from '@ultimat3/http';
@@ -10,6 +11,7 @@ import { nobodyCookie } from '../auth/cookie';
 import { DECK_PATH, SIGN_IN_PATH } from '../auth/settings';
 import { withPlays } from '../deck/files/look/play/worker';
 import { WorkerRuleError } from './errors';
+import { withPeople } from './worker';
 
 const DECK_RULE = '{"p":"^/deck/?$","s":"networkFirst","c":"precache"}';
 
@@ -43,13 +45,33 @@ const appIcons = () =>
     purpose,
   }));
 
-/** An installed app opens the deck, not the page that explains it. */
+/**
+ * An installed app opens the deck, not the page that explains it. Opened once more it stays the one
+ * window and hears where that leads (`in-page.ts`): led there by the browser it would load the page
+ * anew, and what somebody was at would be gone. A link to the deck opens in it as well.
+ */
 export const asInstalled = (manifest: string): string =>
-  JSON.stringify({ ...JSON.parse(manifest), start_url: DECK_PATH, icons: appIcons() });
+  JSON.stringify({
+    ...JSON.parse(manifest),
+    start_url: DECK_PATH,
+    icons: appIcons(),
+    launch_handler: { client_mode: 'focus-existing' },
+    handle_links: 'preferred',
+  });
+
+/**
+ * On an iPhone the page of an installed app goes up under the clock, which is then white on the
+ * page's own ground; otherwise the phone paints a bar in a colour of its own there. The deck keeps
+ * clear of it (`app.module.scss`).
+ */
+const UNDER_CLOCK =
+  '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">';
+export const underClock = (page: string): string => page.replace('<head>', `<head>${UNDER_CLOCK}`);
 
 const EDITS: Readonly<Record<string, (text: string) => string>> = {
-  // And what a film on a server is played through.
-  '/sw.js': (worker) => withPlays(deckFirst(worker)),
+  // And what a film on a server is played through, and what a tapped message does.
+  '/sw.js': (worker) => withPlays(withPeople(deckFirst(worker), DECK_PATH)),
+  [DECK_PATH]: underClock,
   '/manifest.webmanifest': asInstalled,
 };
 

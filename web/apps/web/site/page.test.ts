@@ -39,16 +39,24 @@ unitTest(
   'the picture has its size before it is there, and a phone loads only its own',
   async () => {
     const view = await renderRoute(page, { url });
-    const [phone = '', desk = ''] = view.html.match(/<picture\b.*?<\/picture>/gs) ?? [];
-    for (const [picture, name] of [
-      [phone, 'phone'],
-      [desk, 'desktop'],
-    ] as const) {
-      expect(picture).toMatch(/<img[^>]*width="\d+" height="\d+"/);
-      expect(picture).toContain(`/assets/deck-${name}-light`);
-      expect(picture).toMatch(new RegExp(`prefers-color-scheme: dark[^>]*deck-${name}-dark`));
+    const pictures = view.html.match(/<img\b[^>]*>/g) ?? [];
+    expect(pictures.map((each) => /\/assets\/deck-(\w+)/.exec(each)?.[1])).toEqual([
+      'phone',
+      'desktop',
+      'files',
+    ]);
+    for (const each of pictures) expect(each).toMatch(/width="\d+" height="\d+"/);
+    // What is seen first is asked for first, what is far below when somebody comes near it.
+    expect(pictures.map((each) => /(?:fetchpriority|loading)="(\w+)"/.exec(each)?.[1])).toEqual([
+      'high',
+      undefined,
+      'lazy',
+    ]);
+    // Each wide one has nothing in its place there.
+    const wide = view.html.match(/<picture\b.*?<\/picture>/gs) ?? [];
+    expect(wide).toHaveLength(2);
+    for (const each of wide) {
+      expect(each).toMatch(/^<picture[^>]*><source media="\(max-width: 767px\)" srcset="data:/);
     }
-    // The first source that fits wins, so the empty one has to stand before the others.
-    expect(desk).toMatch(/^<picture[^>]*><source media="\(max-width: 767px\)" srcset="data:/);
   },
 );

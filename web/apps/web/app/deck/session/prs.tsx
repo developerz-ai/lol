@@ -11,10 +11,16 @@ import { Folded } from './folded';
 import { foldPrs, prState } from './pr';
 import styles from './prs.module.scss';
 
-const Rows = (props: { readonly prs: readonly Pr[] }): JSX.Element => {
+interface PrsProps {
+  readonly prs: readonly Pr[];
+  /** In a narrow column of other lists. */
+  readonly small?: boolean | undefined;
+}
+
+const Rows = (props: PrsProps): JSX.Element => {
   const t = useT();
   return (
-    <ul class={styles.prs}>
+    <ul class={[styles.prs, { [styles.small ?? '']: props.small === true }] as string[]}>
       <For each={props.prs} keyed={(pr) => `${pr.repo ?? ''}#${pr.number}`}>
         {(pr) => {
           const inside = (): JSX.Element => (
@@ -55,7 +61,7 @@ const Rows = (props: { readonly prs: readonly Pr[] }): JSX.Element => {
   );
 };
 
-export function PrList(props: { readonly prs: readonly Pr[] }): JSX.Element {
+export function PrList(props: PrsProps): JSX.Element {
   const t = useT();
   const view = createMemo(() => foldPrs(props.prs));
   const words = (): string => {
@@ -66,13 +72,13 @@ export function PrList(props: { readonly prs: readonly Pr[] }): JSX.Element {
       : t('session.pr.manyOver', { count: folded.length });
   };
   return (
-    <div>
+    <div class={styles.all}>
       <Show when={view().shown.length > 0}>
-        <Rows prs={view().shown} />
+        <Rows prs={view().shown} small={props.small} />
       </Show>
       <Show when={view().folded.length > 0}>
         <Folded glyph={iconCheck} words={words()}>
-          <Rows prs={view().folded} />
+          <Rows prs={view().folded} small={props.small} />
         </Folded>
       </Show>
     </div>

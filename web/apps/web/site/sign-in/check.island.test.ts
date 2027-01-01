@@ -15,10 +15,9 @@ interface Place {
   /** What the hub answers, or that it does not. */
   readonly hub?: () => Response;
   readonly width?: number;
-  readonly scheme?: 'light' | 'dark';
 }
 
-async function page({ hub, width = 303, scheme = 'light' }: Place = {}) {
+async function page({ hub, width = 303 }: Place = {}) {
   const went: string[] = [];
   const posted: { url: string; init: RequestInit }[] = [];
   const told: unknown[] = [];
@@ -33,7 +32,6 @@ async function page({ hub, width = 303, scheme = 'light' }: Place = {}) {
     globals: {
       addEventListener: win.addEventListener.bind(win),
       removeEventListener: win.removeEventListener.bind(win),
-      getComputedStyle: () => ({ colorScheme: scheme }),
       location: { origin: 'https://hub.example.com', assign: (to: string) => void went.push(to) },
       setTimeout: (run: () => void, ms: number) => {
         timers.set(timers.size + 1, { run, ms });
@@ -104,11 +102,11 @@ test(
 );
 
 test(
-  'the frame is asked for this page’s look, in the room there is, and may not lead it away',
+  'the frame takes the room there is, and may not lead the page away',
   async () => {
-    for (const [place, size, theme, width, height] of [
-      [{ width: 303 }, 'normal', 'light', '303', '78'],
-      [{ width: 280, scheme: 'dark' }, 'compact', 'dark', '160', '140'],
+    for (const [place, size, width, height] of [
+      [{ width: 303 }, 'normal', '303', '78'],
+      [{ width: 280 }, 'compact', '160', '140'],
     ] as const) {
       const { frame, press } = await page(place);
       press();
@@ -118,7 +116,6 @@ test(
       expect(Object.fromEntries(new URLSearchParams(asked))).toEqual({
         siteKey: '10000000-ffff-ffff-ffff-000000000001',
         origin: 'https://hub.example.com',
-        theme,
         size,
         language: 'en',
       });

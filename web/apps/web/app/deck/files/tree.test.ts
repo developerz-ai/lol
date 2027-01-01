@@ -9,6 +9,11 @@ const sessionStorage = {
   setItem: (key: string, value: string) => void tab.set(key, value),
 };
 
+const globals = {
+  sessionStorage,
+  getComputedStyle: () => ({ lineHeight: '20px', getPropertyValue: () => '' }),
+};
+
 const files = (it: Driver): void => {
   /** The folders that were asked about. */
   const dirsOf = (call: 'files.list' | 'files.changed'): readonly string[] =>
@@ -71,12 +76,40 @@ const files = (it: Driver): void => {
       ['', ''],
     ]);
     expect(it.text('dialog')).not.toMatch(/changed/i);
-    // Gone, so it is only seen.
-    expect(seen('old.ts')).toEqual(['gone', 'gone']);
-    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
+    expect(seen('old.ts')).toEqual(['gone', 'deleted']);
+    expect(it.button('old.ts')?.getAttribute('data-gone')).toBe('true');
+    // How many are in a folder that is closed; once it is open one sees them.
+    const count = () => it.page().find('dialog [data-inside]')?.getAttribute('data-inside');
+    expect(count()).toBe('1');
     await it.press('src');
     await it.until(() => it.button('a.ts') !== undefined);
-    expect(seen('a.ts')).toEqual(['changed', 'changed']);
+    expect([seen('a.ts'), count()]).toEqual([['changed', 'changed'], undefined]);
+  });
+
+  test('how many lines came and went stands at the end of a file, and what two branches want is told', async () => {
+    await open();
+    const { dir } = it.stage().deck.session('home/9') ?? {};
+    it.stage().answer('files.changed', () => ({
+      files: [
+        { path: `${dir}/README.md`, name: 'README.md', state: 'changed', added: 12, removed: 3 },
+        { path: `${dir}/x.ts`, name: 'x.ts', state: 'changed', isConflict: true },
+      ],
+      more: true,
+    }));
+    it.stage().nav.close();
+    await it.settle();
+    await it.press('Files');
+    const lines = () => {
+      const counts = it.page().find('dialog [data-added]');
+      return [counts?.getAttribute('data-added'), counts?.getAttribute('data-removed')];
+    };
+    await it.until(() => lines()[0] === '+12');
+    expect(lines()[1]).toBe('−3');
+    // They are drawn, and no part of the name.
+    expect(it.button('README.md')?.textContent).toEndWith('README.md');
+    expect(it.button('x.ts')?.getAttribute('data-state')).toBe('conflict');
+    expect(it.button('x.ts')?.getAttribute('title')).toBe('in conflict: two branches changed it');
+    expect(it.text('dialog')).toContain('More files changed than are coloured here.');
   });
 
   test('each repository in the tree is asked for its own changes, and an open folder stays open', async () => {
@@ -94,8 +127,8 @@ const files = (it: Driver): void => {
     const late = Promise.withResolvers<void>();
     it.stage().answer('files.changed', async ({ dir: asked }) => {
       await late.promise;
-      const name = asked === other ? 'b.ts' : 'none.ts';
-      return { files: [{ path: `${asked}/${name}`, name, state: 'new' }], more: false };
+      const files = [{ path: `${other}/b.ts`, name: 'b.ts', state: 'new' } as const];
+      return { files: asked === other ? files : [], more: false };
     });
     it.stage().nav.close();
     await it.settle();
@@ -108,11 +141,12 @@ const files = (it: Driver): void => {
       { box, dir },
       { box, dir: other },
     ]);
-    const lists = it.asked('files.list').length;
+    const reads = () => dirsOf('files.list').filter((each) => each === other).length;
+    const once = reads();
     late.resolve();
     await it.until(() => it.button('b.ts')?.getAttribute('data-state') === 'new');
     expect(it.button('other')?.getAttribute('data-state')).toBe('new');
-    expect(it.asked('files.list')).toHaveLength(lists);
+    expect(reads()).toBe(once);
   });
 
   test('gone since its folder was read, it is no more a way to a file; a save asks its own repository alone', async () => {
@@ -139,7 +173,8 @@ const files = (it: Driver): void => {
     await it.press('two');
     await it.press('one');
     await it.until(() => it.button('old.ts') !== undefined);
-    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(false);
+    const isGoneThere = () => it.button('old.ts')?.getAttribute('data-gone') === 'true';
+    expect(isGoneThere()).toBe(false);
     await it.press('a.ts');
     await it.until(() => it.button('Edit') !== undefined);
     await it.press('Edit');
@@ -147,7 +182,7 @@ const files = (it: Driver): void => {
     const before = it.asked('files.changed').length;
     isGone = true;
     await it.press('Save');
-    await it.until(() => it.button('old.ts')?.hasAttribute('disabled') === true);
+    await it.until(isGoneThere);
     expect(it.asked('files.changed').slice(before)).toEqual([
       { box, dir },
       { box, dir: `${dir}/one` },
@@ -165,9 +200,10 @@ const files = (it: Driver): void => {
       const now = names; // as it is when it is asked for
       if (asked !== dir) await first.promise;
       const kind = asked === dir ? 'dir' : 'file';
+      const here = asked.endsWith('/lost') ? ['b.ts'] : now;
       return {
         dir: asked,
-        entries: (asked === dir ? ['src'] : now).map((name) => ({ name, kind, size: 1 }) as const),
+        entries: (asked === dir ? ['src'] : here).map((name) => ({ name, kind, size: 1 }) as const),
         more: false,
       };
     });
@@ -182,7 +218,7 @@ const files = (it: Driver): void => {
     names = ['a.ts'];
     first.resolve();
     await it.until(() => reads() - before === 2);
-    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
+    expect(it.button('old.ts')?.getAttribute('data-gone')).toBe('true');
     // One that git forgot but that is there is no reason to read for ever.
     names = ['a.ts', 'old.ts'];
     await it.press('a.ts');
@@ -195,7 +231,7 @@ const files = (it: Driver): void => {
     expect(reads() - before).toBeLessThan(4);
     // A folder that comes back is read.
     await it.press('lost');
-    await it.until(() => it.button('b.ts')?.hasAttribute('disabled') === true);
+    await it.until(() => it.button('b.ts')?.getAttribute('data-gone') === 'true');
     const lost = () => dirsOf('files.list').filter((each) => each === `${dir}/lost`);
     expect(lost()).toEqual([]);
     state = 'new';
@@ -236,4 +272,4 @@ const files = (it: Driver): void => {
   });
 };
 
-describeStage('shells', files, { globals: { sessionStorage } });
+describeStage('shells', files, { globals });

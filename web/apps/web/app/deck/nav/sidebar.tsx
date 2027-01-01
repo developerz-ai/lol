@@ -14,6 +14,8 @@ import { Button, IconButton } from '../parts/button';
 import { Count } from '../parts/count';
 import { Keys } from '../parts/keys';
 import { Logo } from '../parts/logo';
+import { createMedia, LARGE } from '../parts/media';
+import { Splitter } from '../parts/splitter';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -22,7 +24,7 @@ import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf, type Place } from './place';
 import { SessionLink } from './session-link';
-import { useSide } from './side';
+import { LEFT, useSide } from './side';
 import styles from './sidebar.module.scss';
 import { startHere } from './start-here';
 import { walk } from './walk';
@@ -30,12 +32,32 @@ import { walk } from './walk';
 /** More of them push the servers away; the page of all servers has the rest. */
 const MOST = 5;
 
+/** As it was made, in rem: a large window has more room to spare. */
+const MADE = { small: 16.5, large: 18.5 } as const;
+
 export function Sidebar(): JSX.Element {
+  const t = useT();
   const side = useSide();
+  const large = createMedia(LARGE);
+  const width = (): number => side.width() ?? (large() ? MADE.large : MADE.small);
   return (
-    <aside class={styles.sidebar}>
+    <aside
+      class={[styles.sidebar, { [styles.narrow ?? '']: side.narrow() }] as string[]}
+      style={{ '--side': `${width()}rem` }}
+    >
       <Show when={side.narrow()} fallback={<Whole />}>
         <Rail />
+      </Show>
+      <Show when={!side.narrow()}>
+        <Splitter
+          of="start"
+          label={t('deck.side.width')}
+          value={width()}
+          least={LEFT.least}
+          most={LEFT.most}
+          onChange={side.resize}
+          onReset={() => side.resize(undefined, true)}
+        />
       </Show>
     </aside>
   );

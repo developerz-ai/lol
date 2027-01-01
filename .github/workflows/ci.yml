@@ -524,6 +524,18 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-web-${{ hashFiles('web/bun.lock') }}
           restore-keys: bun-web-
+      # The relay searches with a server's ripgrep, which this image has not: without it its tests
+      # would only see the way around it.
+      - if: matrix.name == 'web-unit'
+        id: tools
+        run: echo "key=$(ci/apt-tools.sh --key ripgrep)" >> "$GITHUB_OUTPUT"
+      - name: Cache tools
+        if: matrix.name == 'web-unit'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-apt, key: "${{ steps.tools.outputs.key }}" }
+      - name: Install tools
+        if: matrix.name == 'web-unit'
+        run: LOL_APT_DEBS=~/.cache/lol-apt ci/apt-tools.sh ripgrep
       - run: bin/check --only web
       # A red part's too: without its document the verdict would call the part missing.
       - name: Keep the part's document

@@ -1,0 +1,132 @@
+@use '../../../shared/tokens' as t;
+
+.repo {
+  @include t.type(small);
+
+  display: grid;
+  min-inline-size: 0;
+  margin-block-end: t.space(2);
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  min-inline-size: 0;
+}
+
+.branch,
+.none {
+  @include t.machine;
+
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  min-inline-size: 0;
+  min-block-size: t.rem(26px);
+}
+
+.none {
+  color: t.role('fg-muted');
+  font-family: inherit;
+}
+
+.commit {
+  @include t.machine;
+}
+
+.branch {
+  @include t.focus-ring($offset: 0);
+
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-strong');
+  text-align: start;
+  cursor: pointer;
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.icon {
+  @include t.on-kit {
+    color: t.role('fg-muted');
+    font-size: t.rem(14px);
+  }
+}
+
+.steps {
+  @include t.figures;
+
+  flex: none;
+  margin-inline-start: auto;
+  color: t.role('fg-muted');
+}
+
+.pull {
+  @include t.focus-ring($offset: 0);
+
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  min-inline-size: 0;
+  min-block-size: t.rem(26px);
+  border-radius: t.radius(sm);
+  color: t.role('fg');
+  text-decoration: none;
+
+  @media (hover: hover) {
+    &[href]:hover .title {
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.number {
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.title {
+  @include t.truncate;
+
+  flex: 1 1 0;
+  min-inline-size: 0;
+}
+
+.state {
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.merged,
+.passed {
+  color: t.role('success');
+}
+
+.failed {
+  color: t.role('danger');
+}
+
+.checks {
+  flex: none;
+  display: inline-flex;
+
+  svg {
+    font-size: t.rem(14px);
+  }
+
+  &.running {
+    color: t.role('fg-muted');
+  }
+}

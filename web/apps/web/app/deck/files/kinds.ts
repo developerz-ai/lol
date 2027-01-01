@@ -110,8 +110,14 @@ const EXTENSIONS: readonly (readonly [string, Kind])[] = [
   ['xml xsl plist csproj', kind(iconCodeXml, 'grey', 'markup')],
   ['css', kind(iconPalette, 'blue', 'style')],
   ['scss sass less', kind(iconPalette, 'purple', 'style')],
-  ['json jsonc json5 jsonl map', kind(iconBraces, 'orange', 'json')],
-  ['yml yaml toml ini conf cfg properties env editorconfig npmrc service', SETTINGS],
+  [
+    'json jsonc json5 jsonl map webmanifest prettierrc eslintrc babelrc swcrc',
+    kind(iconBraces, 'orange', 'json'),
+  ],
+  [
+    'yml yaml toml ini conf cfg properties env editorconfig npmrc service clang-format clang-tidy',
+    SETTINGS,
+  ],
   ['md mdx markdown mdown mkd', kind(iconFileText, 'blue', 'markdown')],
   [ENDINGS.notebook, kind(iconBookOpenText, 'orange', 'json')],
   ['txt log rst adoc', WORDS],

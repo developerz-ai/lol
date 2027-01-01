@@ -1,0 +1,20 @@
+{
+  "all": "Show all {count}",
+  "changed": "changed",
+  "checks": {
+    "failed": "A check failed",
+    "passed": "Checks passed",
+    "running": "Checks are running"
+  },
+  "conflict": "conflict",
+  "copy": "Press to copy",
+  "gone": "deleted",
+  "label": "Changes",
+  "more": "More has changed than is listed here.",
+  "new": "new",
+  "noBranch": "Detached at",
+  "none": "Nothing changed since the last commit",
+  "outside": "No repository here, or nothing changed in it",
+  "renamed": "renamed from {was}",
+  "steps": "{ahead} to push, {behind} to pull ({upstream})"
+}

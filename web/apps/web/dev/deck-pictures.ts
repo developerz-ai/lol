@@ -1,4 +1,5 @@
-// The four pictures of the deck on the home page: this tree's page over a relay with made-up servers.
+// The three pictures of the deck on the home page, which are those of the install sheet as well: this
+// tree's page over a relay with made-up servers.
 // Usage: bun apps/web/dev/deck-pictures.ts     needs Chrome or Chromium; look at them, then run pictures.ts
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,10 +13,10 @@ const RELAY = 4331;
 const HUB = `http://localhost:${PORT}`;
 
 /** What the home page's `<img>` says, in points and how many pixels each has. */
-const SCREENS = [
-  { name: 'desktop', width: 1280, height: 800, deviceScaleFactor: 1.25, mobile: false },
-  { name: 'phone', width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
-];
+const DESK = { width: 1280, height: 800, deviceScaleFactor: 1.25, mobile: false };
+const PHONE = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
+/** So long a task has been at it: some of its work is done, and something is left. */
+const AT_WORK_MS = 20_000;
 
 const NeverSeenError = defineError({
   code: 'X_LOL_DECK_PICTURE',
@@ -56,35 +57,52 @@ try {
   await using view = new Bun.WebView({ width: 1280, height: 800, backend: 'chrome' });
   const page = <T>(script: string): Promise<T> => view.evaluate<T>(script);
 
+  // `x dev` loads a page anew when a file of this tree is saved, in the middle of a press as well.
+  await view.navigate(`${HUB}/sign-in`);
+  await view.cdp('Network.enable');
+  await view.cdp('Network.setBlockedURLs', { urls: ['*/_x/refresh*'] });
   await view.navigate(`${HUB}/auth/sso/github`);
   await until('the deck', () => page(`location.pathname === '/deck'`));
   await view.cdp('Emulation.setScrollbarsHidden', { hidden: true });
+  const take = async (name: string, screen: typeof DESK): Promise<void> => {
+    await view.cdp('Emulation.setDeviceMetricsOverride', screen);
+    // Off the rows: the one under it is lit.
+    await view.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+    // What is drawn anew for this width, and what fades, is through.
+    await Bun.sleep(1_000);
+    const file = join(ASSETS, `deck-${name}.webp`);
+    const png = await view.screenshot({ encoding: 'buffer', format: 'png' });
+    const bytes = await new Bun.Image(png).webp({ lossless: true }).write(file);
+    process.stdout.write(`${(bytes / 1024).toFixed(1).padStart(6)} kB  ${file}\n`);
+  };
+
   // The fake relay takes this password, and every other.
   await page(`location.hash = '#/join/${encodeURIComponent(`http://127.0.0.1:${RELAY}`)}~lol'`);
   await until('the question', () => page(`document.body.innerText.includes(':${RELAY}')`));
   await view.click('h2 ~ div button');
-  // A terminal under the first task of the first server.
-  await view.click('a[href$="/demo1.1"]');
-  await until('the task', () => page(`document.querySelector('textarea') !== null`));
+  // A terminal under one task, and then that task: what is on its right is what it changed. By its
+  // address, as its row can be below what is in sight.
+  const task = `location.hash = document.querySelector('a[href$="/demo1.1"]').hash`;
+  await until('the task', () => page(`(${task}) !== ''`));
+  await until('its page', () => page(`document.querySelector('textarea') !== null`));
   await view.press('t', { modifiers: ['Alt', 'Shift'] });
   await until('the terminal', () => page(`document.querySelector('.xterm') !== null`));
-  await page(`location.hash = '#/'`);
-  // Off the rows: the one under it is lit.
-  await view.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+  await page(task);
+  // One with lines that came and lines that went.
+  const changed = 'button[data-row][title^="src/orders/policy.ts"]';
+  await until('what changed', () => page(`document.querySelector('${changed}') !== null`));
+  await Bun.sleep(AT_WORK_MS);
+  await take('desktop', DESK);
 
-  for (const { name, ...screen } of SCREENS) {
-    await view.cdp('Emulation.setDeviceMetricsOverride', screen);
-    for (const look of ['light', 'dark']) {
-      // As the settings do it. What the system prefers is read once, when the page loads.
-      await page(`document.documentElement.dataset.theme = '${look}'`);
-      // What fades from one look to the other is through.
-      await Bun.sleep(1_000);
-      const file = join(ASSETS, `deck-${name}-${look}.webp`);
-      const png = await view.screenshot({ encoding: 'buffer', format: 'png' });
-      const bytes = await new Bun.Image(png).webp({ lossless: true }).write(file);
-      process.stdout.write(`${(bytes / 1024).toFixed(1).padStart(6)} kB  ${file}\n`);
-    }
-  }
+  await view.click(changed);
+  await until('the change', () =>
+    page(`document.querySelector('dialog[open] [data-is]') !== null`),
+  );
+  await take('files', DESK);
+  await view.press('Escape');
+
+  await page(`location.hash = '#/'`);
+  await take('phone', PHONE);
 } finally {
   for (const server of servers) server.kill();
   await Promise.all(servers.map((server) => server.exited));

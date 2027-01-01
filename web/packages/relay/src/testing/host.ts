@@ -1,5 +1,14 @@
 // A `BoxHost` that notes what it is asked and says what a test makes it say.
-import type { Box, FilePart, LinkEvent, Session, SessionState, Vitals } from '@web/protocol';
+import type {
+  Box,
+  FilePart,
+  FoundLines,
+  LinkEvent,
+  Pr,
+  Session,
+  SessionState,
+  Vitals,
+} from '@web/protocol';
 import type { Files } from '../box/files';
 import type {
   BoxEnv,
@@ -207,7 +216,27 @@ export class FakeHost implements BoxHost {
       this.note('files.write', path);
       return { stamp: '1'.repeat(64) };
     },
+    before: async (path) => {
+      this.note('files.before', path);
+      return { text: null };
+    },
+    make: async (path, kind) => this.note('files.make', path, kind),
+    move: async (from, to) => this.note('files.move', from, to),
+    delete: async (path, kind, seen) =>
+      this.note('files.delete', path, kind, ...(seen === undefined ? [] : [seen])),
+    restore: async (path, seen, isStagedToo) =>
+      this.note('files.restore', path, seen, ...(isStagedToo === undefined ? [] : [isStagedToo])),
+    search: async (dir, wanted) => {
+      this.note('files.search', dir, wanted);
+      return this.search();
+    },
   };
+  /** What `files.search` answers; a test puts its own here. */
+  search = (): FoundLines | Promise<FoundLines> => ({ lines: [], more: false });
+  async pr(dir: string, branch: string): Promise<Pr | null> {
+    this.note('pr', dir, branch);
+    return null;
+  }
   async clone(repo: string) {
     this.note('clone', repo);
     return { path: `/w/${repo}`, name: repo, branch: 'main', usedAt: 0 };

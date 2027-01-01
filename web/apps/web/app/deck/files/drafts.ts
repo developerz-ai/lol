@@ -15,6 +15,8 @@ export interface Draft {
 const drafts = new Map<string, Draft>();
 /** Changes when a file gets a draft or loses it, not with each letter. */
 const [files, setFiles] = createSignal<readonly string[]>([]);
+/** The browser asks before the page is left: then they would be gone. */
+const ask = (event: Event): void => event.preventDefault();
 const keyOf = (box: DeckId, path: string): string => `${box}\n${path}`;
 
 export const draftOf = (box: DeckId, path: string): Draft | undefined =>
@@ -26,7 +28,11 @@ export const keepDraft = (box: DeckId, path: string, draft: Draft | undefined): 
   const isNews = drafts.has(key) !== (draft !== undefined);
   if (draft === undefined) drafts.delete(key);
   else drafts.set(key, draft);
-  if (isNews) setFiles([...drafts.keys()]);
+  if (!isNews) return;
+  setFiles([...drafts.keys()]);
+  // Not always: a page that hears it is not kept for the way back to it.
+  if (drafts.size > 0) addEventListener('beforeunload', ask);
+  else removeEventListener('beforeunload', ask);
 };
 
 export const hasDrafts = (): boolean => drafts.size > 0;

@@ -7,6 +7,7 @@ import type {
   Defaults,
   Dir,
   LinkEvent,
+  Pr,
   Push,
   Reclaim,
   Session,
@@ -186,6 +187,11 @@ export interface BoxHost {
   dirs(): Promise<readonly Dir[]>;
   clone(repo: string): Promise<Dir>;
   readonly files: Files;
+  /**
+   * The pull request of the branch checked out there; `null` when there is none, or `gh` cannot say.
+   * Refused with `changed` when that is not `branch`.
+   */
+  pr(dir: string, branch: string): Promise<Pr | null>;
   reclaim(): Promise<readonly Reclaim[]>;
   clean(ids: readonly string[]): Promise<{ readonly freed: number }>;
   github(): Promise<{ readonly url: string; readonly code: string }>;

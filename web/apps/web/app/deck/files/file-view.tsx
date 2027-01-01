@@ -1,30 +1,38 @@
-// One file of text, to read, and to change a little when somebody asks for it. A save goes through
-// only when the file is still what was read: an agent may be at work in the same folder.
+// One file of text, to read, and to change when somebody asks for it: its text, or how it differs
+// from the last commit. It follows whoever else writes it, which is an agent, all the time.
 
 import type { JSX } from '@solidjs/web';
-import { iconChevronLeft } from '@ultimat3/ui/icons/chevron-left';
-import { MAX_FILE_BYTES, type Problem } from '@web/protocol';
-import { createEffect, createSignal, flush, onCleanup, onSettled, Show, untrack } from 'solid-js';
-import { Button, IconButton } from '../parts/button';
+import { type ChangedFile, MAX_FILE_BYTES } from '@web/protocol';
+import { createEffect, createMemo, createSignal, flush, onCleanup, Show, untrack } from 'solid-js';
+import { hearKeys } from '../nav/shortcuts';
+import { Button } from '../parts/button';
+import { isApple } from '../parts/key-names';
 import { useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
-import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
-import { Code } from './code';
-import { type Draft, draftOf, keepDraft, saved as savedBefore, saving } from './drafts';
-import { FileIcon } from './file-icon';
-import styles from './files.module.scss';
+import { Code, type TextHand } from './code';
+import { DiffView } from './diff/diff-view';
+import { passKey } from './diff/step-key';
+import { draftOf } from './drafts';
+import { createBefore } from './edit/before';
+import { createChanged } from './edit/changed';
+import styles from './edit/file.module.scss';
+import { FileHead } from './edit/file-head';
+import { createHeld } from './edit/held';
+import { Notes } from './edit/notes';
+import { createRollBack, LateNote, type RollBack, RollBackQuestion } from './edit/roll-back';
+import { lineHeight } from './edit/sight';
 import { languageIn } from './kinds';
-import { type Ends, readText, withEnds } from './line-ends';
-import { Ways } from './look/ways';
-import { type Known, texts } from './places';
+import { type Way, Ways } from './look/ways';
 
 /** Somebody asked for this file by its name, and not by a row of the tree: its keys are wanted. */
 export interface Goto {
   readonly path: string;
   /** This one is marked, and in sight. */
   readonly line?: number | undefined;
+  /** But the keys stay where they are: somebody walks a list of such lines. */
+  readonly isQuiet?: true | undefined;
 }
 
 export interface FileViewProps {
@@ -36,289 +44,456 @@ export interface FileViewProps {
   readonly top?: number | undefined;
   /** Scrolled: so many are now. */
   readonly onTop?: ((top: number) => void) | undefined;
+  /** What git says of it. Another one each time it was written, and none once it is as it was. */
+  readonly change?: ChangedFile | undefined;
+  /** Of the repository it is in. */
+  readonly root?: string | undefined;
+  /** The last one of that: a file can be written and committed with nothing said of it. */
+  readonly commit?: string | undefined;
   /** On a phone the tree is gone while a file is there. */
   readonly onBack: () => void;
   /** With the file it has written: another one, where this is a link. */
   readonly onSaved: (written: string) => void;
-  /** There is another way to look at it than as text. */
-  readonly onLook?: (() => void) | undefined;
-  /** It is no text, or too much of it: somebody else says what it is. */
-  readonly onNoText?: (() => void) | undefined;
+  /** Somebody has typed in it. */
+  readonly onEdited?: ((path: string) => void) | undefined;
+  /** In the view of the changes the next one was asked for after the last, or the one before. */
+  readonly onNextFile?: ((way: 1 | -1) => void) | undefined;
 }
 
-const NO_TEXT: ReadonlySet<string> = new Set(['not_text', 'too_big']);
+interface TextProps extends FileViewProps {
+  readonly way: 'text' | 'changes';
+  readonly onWay: (way: Way) => void;
+  /** It can be drawn, too. */
+  readonly isDrawn: boolean;
+  /** It is no text, or too much of it: somebody else says what it is. */
+  readonly onNoText: () => void;
+}
 
-const lineHeight = (element: HTMLElement): number =>
-  Number.parseFloat(getComputedStyle(element).lineHeight) || 1;
+const isField = (target: EventTarget | null): boolean =>
+  /^(?:INPUT|TEXTAREA)$/.test((target as Partial<Element> | null)?.nodeName ?? '');
 
-export function FileView(props: FileViewProps): JSX.Element {
+export function FileView(props: TextProps): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const { box, path } = untrack(() => ({ box: props.box, path: props.path }));
   const name = path.slice(path.lastIndexOf('/') + 1);
-  /**
-   * None before it is read, and when it cannot be: then there is only what somebody typed. What it
-   * was the last time stands there until the server has said what it is.
-   */
-  const [known, setKnown] = createSignal<Known | undefined>(texts.of(box, path));
-  let isOld = untrack(known) !== undefined;
-  /** What was typed and is not saved. */
-  const [draft, setDraft] = createSignal(untrack(() => draftOf(box, path)));
-  const [why, setWhy] = createSignal<Problem>();
-  const [busy, setBusy] = createSignal(false);
-  const [isSaved, setIsSaved] = createSignal(false);
+  let hand: TextHand | undefined;
+  let changes: HTMLElement | undefined;
+  let root: HTMLElement | undefined;
+
+  const held = createHeld(deck, {
+    ...{ box, path },
+    still: (run) => {
+      const change = (): void => {
+        run();
+        flush();
+      };
+      if (hand === undefined) change();
+      else hand.still(change);
+    },
+    onSaved: (written) => props.onSaved(written),
+    onNoText: () => {
+      props.onNoText();
+      return true;
+    },
+    tooLarge: () => ({
+      code: 'too_big',
+      message: t('edit.tooLarge', { most: MAX_FILE_BYTES / 1024 }),
+      fix: t('edit.tooLargeFix'),
+    }),
+  });
+  const { draft, text, ends } = held;
   /** Almost always a file is only looked at. What was typed before is gone on with. */
   const [writes, setWrites] = createSignal(untrack(() => draftOf(box, path)) !== undefined);
-  /** What shows the text, one or the other: the line that is on top stays there. */
-  let shown: HTMLElement | undefined;
-  let root: HTMLElement | undefined;
-  const show = (element: HTMLElement): void => {
-    shown = element;
-  };
-  /** Closed: what this one asked for is of no concern to the next one, which has its own. */
+  const before = createBefore(deck, {
+    ...{ box, path },
+    change: () => props.change,
+    root: () => props.root,
+    commit: () => props.commit,
+    isEdited: writes,
+  });
+
+  /** Just brought back: git says so a little later. */
+  const [isBack, setIsBack] = createSignal(false);
+  const isGone = createMemo(
+    () =>
+      props.change?.state === 'gone' &&
+      draft() === undefined &&
+      !isBack() &&
+      before.why()?.code !== 'invalid',
+  );
+  /** Another one each time git says something else of it: it was written, or committed. */
+  const told = createMemo(() => JSON.stringify([props.commit, props.change]));
   let closed = false;
-  /** Saves that went through: what was read before one is the text it replaced. */
-  let saves = 0;
   onCleanup(() => {
     closed = true;
   });
+  /** With nothing in it somebody is about to write it: as a rule they have just made it. */
+  const open = async (): Promise<void> => {
+    await held.read();
+    if (closed || view() !== 'text' || draft() !== undefined || held.known()?.text !== '') return;
+    setWrites(true);
+    flush();
+    if (!isField(document.activeElement)) hand?.focus();
+  };
+  let hasRead = false;
+  createEffect(
+    () => ({ told: told(), isGone: isGone() }),
+    ({ isGone: none }) => {
+      if (none) return;
+      void (hasRead ? held.follow() : open());
+      hasRead = true;
+    },
+  );
+  createEffect(told, () => void setIsBack(false), { defer: true });
 
-  const learn = (next: Known): void => {
-    isOld = false;
-    texts.keep(box, path, next);
-    setKnown(next);
-  };
-  const text = (): string => draft()?.text ?? known()?.text ?? '';
-  const ends = (): Ends | null => draft()?.ends ?? known()?.ends ?? null;
-  const keep = (next: Draft | undefined): void => {
-    setDraft(next);
-    keepDraft(box, path, next);
-  };
-  /** `instead`: of this draft, which goes once the text of the server is here. */
-  const read = async (instead?: Draft): Promise<void> => {
-    setBusy(true); // one save at a time, also of a window that is closed by now
-    await savedBefore(box, path);
-    if (closed) return;
-    setBusy(false);
-    setDraft(draftOf(box, path));
-    setWhy(undefined);
-    const before = saves;
-    try {
-      const got = await deck.call(box, 'files.read', { box, path });
-      if (closed || saves !== before) return;
-      const now = { ...readText(got.text), stamp: got.stamp };
-      const was = untrack(known);
-      // The same as before is not drawn anew.
-      if (now.stamp === was?.stamp && now.text === was.text) isOld = false;
-      else learn(now);
-      if (instead !== undefined && draftOf(box, path) === instead) keep(undefined);
-    } catch (error) {
-      if (closed) return;
-      const problem = problemOf(error);
-      const { onNoText } = props;
-      if (onNoText !== undefined && NO_TEXT.has(problem.code) && untrack(draft) === undefined) {
-        onNoText();
-        return;
-      }
-      // What it was before is nothing to read when nobody knows whether it is so.
-      if (isOld) setKnown(undefined);
-      setWhy(problem);
-    }
-  };
-  onSettled(() => void read());
+  const now = createMemo((): string | undefined => {
+    if (isGone()) return '';
+    return held.isThere() ? text() : undefined;
+  });
+  const { was, hunks, count, isAny } = createChanged({
+    ...{ before, text: now },
+    change: () => props.change,
+    root: () => props.root,
+  });
+  const ways = createMemo((): readonly Way[] =>
+    isGone()
+      ? []
+      : [
+          ...(props.isDrawn ? (['drawn'] as const) : []),
+          'text',
+          ...(isAny() ? (['changes'] as const) : []),
+        ],
+  );
+  /**
+   * What somebody has typed beside what the server has: they are to choose. Or `theirs`: what the
+   * server has beside the last commit, although somebody has typed another text.
+   */
+  const [shows, setShows] = createSignal<'mine' | 'theirs'>();
+  const view = createMemo((): 'text' | 'changes' | 'mine' | 'theirs' => {
+    if (shows() === 'mine' && held.isBehind()) return 'mine';
+    if (shows() === 'theirs' && draft() !== undefined && held.known() !== undefined)
+      return 'theirs';
+    return isGone() || (props.way === 'changes' && isAny()) ? 'changes' : 'text';
+  });
 
+  createEffect(
+    () => ({ view: view(), isOver: shows() !== undefined && shows() !== view() }),
+    ({ view: now, isOver }) => {
+      // Good for once: the next letter that is typed brings nobody back there.
+      if (isOver) setShows(undefined);
+      if (now === 'text') rollBack.forget();
+    },
+  );
+
+  const isTheirs = (): boolean => view() === 'theirs';
+  const canRevert = (): boolean =>
+    (view() === 'changes' || isTheirs()) &&
+    // Not of what is not to be seen.
+    sides() !== undefined &&
+    // Gone for git, and there after all: a commit is to take it away, somebody has written it again.
+    (props.change?.state === 'changed' || (props.change?.state === 'gone' && !isGone())) &&
+    props.change.was === undefined &&
+    held.known() !== undefined;
+  const language = createMemo(() => languageIn(name, (isGone() ? was() : now()) ?? ''));
+  /** What stands beside what. */
+  const sides = createMemo(() => {
+    const theirs = held.known()?.text;
+    const then = view() === 'mine' ? theirs : (before.text() ?? undefined);
+    const isNew = view() !== 'mine' && before.text() === null;
+    if (then === undefined && !isNew) return undefined;
+    const label = view() === 'mine' ? t('edit.mine', { name }) : t('diff.label', { name });
+    return { was: then ?? '', now: (view() === 'theirs' ? theirs : now()) ?? '', label, isNew };
+  });
+
+  /** A press on a line among the changes goes there in the text; good until another is asked for. */
+  const [own, setOwn] = createSignal<{ readonly to: Goto; readonly over: Goto | undefined }>();
+  const to = createMemo((): Goto | undefined => {
+    const mine = own();
+    return mine !== undefined && mine.over === props.to ? mine.to : props.to;
+  });
+  const goLine = (line: number): void => {
+    setOwn({ to: { path, line }, over: props.to });
+    setShows(undefined);
+    props.onWay('text');
+  };
+
+  const focus = (): void => {
+    if (untrack(view) === 'text') hand?.focus();
+    else changes?.focus({ preventScroll: true });
+  };
   /** The one that was answered last. */
   let went: Goto | undefined;
+  /** How far down it is to be, in pixels: the text may come only later, or once more. */
+  let aim: ((element: HTMLElement) => number) | undefined;
   /** Where that has scrolled to; somewhere else, and somebody reads on from there. */
   let scrolled = 0;
-  const goTo = (element: HTMLElement, line: number | undefined): void => {
-    const top = untrack(() => props.top) ?? 0;
-    if (line === undefined && top === 0) return;
-    const height = lineHeight(element);
-    // Not at the very top: the lines before it say where one is.
-    element.scrollTop =
-      line === undefined ? top * height : (line - 1) * height - element.clientHeight / 3;
-    scrolled = element.scrollTop;
-  };
+  /** What was scrolled so, and how far it was the last time: the text goes and comes back. */
+  let scroller: HTMLElement | undefined;
+  let left: number | undefined;
   createEffect(
-    () => ({ isText: known() !== undefined || draft() !== undefined, to: props.to, now: known() }),
-    ({ isText, to }) => {
-      const isAsked = to !== undefined && to !== went;
-      went = to;
-      const text = isText ? shown : undefined;
-      if (text !== undefined && (isAsked || text.scrollTop === scrolled)) goTo(text, to?.line);
+    () => ({
+      ...{ isThere: held.isThere(), to: to(), now: held.known(), view: view() },
+      top: untrack(() => props.top) ?? 0,
+    }),
+    ({ isThere, to: asked, view: shown, top }) => {
+      const isAsked = asked !== undefined && asked !== went;
+      went = asked;
+      const element = isThere && shown === 'text' ? hand?.view : undefined;
+      const isNew = element !== undefined && element !== scroller;
+      const line = isAsked ? asked.line : undefined;
+      // Not at the very top: the lines before it say where one is.
+      if (line !== undefined) {
+        aim = (own) => (line - 1) * lineHeight(own) - own.clientHeight / 3;
+      } else if (isNew && left !== undefined) {
+        const was = left;
+        aim = () => was;
+      } else aim ??= (own) => top * lineHeight(own);
+      if (element !== undefined) {
+        if (line !== undefined || isNew || element.scrollTop === scrolled) {
+          element.scrollTop = Math.max(0, aim(element));
+          scrolled = element.scrollTop;
+        }
+        scroller = element;
+      }
       // The keys scroll it. While it is read they wait here, unless somebody takes them elsewhere.
-      if (isAsked || document.activeElement === root)
-        (text ?? root)?.focus({ preventScroll: true });
+      if (!(isAsked && asked.isQuiet !== true) && document.activeElement !== root) return;
+      if (isThere || shown !== 'text') focus();
+      else root?.focus({ preventScroll: true });
     },
   );
   const scroll = (event: { readonly currentTarget: HTMLElement }): void => {
     const { currentTarget: element } = event;
-    props.onTop?.(Math.round(element.scrollTop / lineHeight(element)));
+    left = element.scrollTop;
+    props.onTop?.(Math.round(left / lineHeight(element)));
   };
 
   const type = (next: string): void => {
-    // A save is refused when the file is not what this was typed in, so that goes along.
-    const from = draft() ?? known();
-    if (from === undefined || from.ends === null) return;
-    setIsSaved(false);
-    // While one is on its way nobody knows what the server will have.
-    const isBack = next === known()?.text && !busy();
-    keep(isBack ? undefined : { text: next, stamp: from.stamp, ends: from.ends });
+    // With the first letter: it is told once, not with each.
+    if (draft() === undefined) props.onEdited?.(path);
+    held.type(next);
   };
-  const write = async (mine: Draft): Promise<void> => {
-    try {
-      const { stamp, path: written = path } = await deck.call(box, 'files.write', {
-        box,
-        path,
-        text: withEnds(mine.text, mine.ends),
-        stamp: mine.stamp,
-      });
-      saves += 1;
-      // Whoever typed on meanwhile has a draft of the file as it is now.
-      const now = draftOf(box, path);
-      keep(now === undefined || now.text === mine.text ? undefined : { ...now, stamp });
-      learn({ text: mine.text, stamp, ends: mine.ends });
-      setIsSaved(true);
-      props.onSaved(written);
-    } catch (error) {
-      setWhy(problemOf(error));
-    } finally {
-      setBusy(false);
+  const begin = (): void => {
+    if (view() !== 'text') {
+      setShows(undefined);
+      props.onWay('text');
     }
-  };
-  const save = (): void => {
-    const mine = draft();
-    if (mine === undefined || busy()) return;
-    setBusy(true);
-    setWhy(undefined);
-    void saving(box, path, write(mine));
+    setWrites(true);
+    flush();
+    hand?.focus();
   };
   const turn = (): void => {
-    const [top, left] = [shown?.scrollTop ?? 0, shown?.scrollLeft ?? 0];
-    setWrites((was) => !was);
+    if (!writes()) {
+      begin();
+      return;
+    }
+    setWrites(false);
     flush();
-    if (shown === undefined) return;
-    shown.focus({ preventScroll: true });
-    shown.scrollTop = top;
-    shown.scrollLeft = left;
+    hand?.focus();
   };
   const throwAway = (): void => {
-    keep(undefined);
+    held.drop();
     props.onSaved(path);
     props.onBack();
+  };
+  const compare = async (isOn: boolean): Promise<void> => {
+    if (!isOn) {
+      setShows(undefined);
+      flush();
+      // What was pressed is gone, and the keys with it.
+      focus();
+      return;
+    }
+    // After a save that was refused: what the server has by now, and no more word of that.
+    if (held.why() !== undefined) await held.read();
+    flush();
+    setShows(held.isBehind() ? 'mine' : undefined);
+    flush();
+    focus();
+  };
+  const rollBack: RollBack = createRollBack(deck, {
+    ...{ box, path, held },
+    isStaged: () => props.change?.isStagedApart === true,
+    isTheirs,
+    showTheirs: (isOn) => setShows(isOn ? 'theirs' : undefined),
+    onThere: () => {
+      // Git says so a little later.
+      if (isGone()) setIsBack(true);
+    },
+    onSaid: () => props.onSaved(path),
+  });
+  const bringBack = (): void => {
+    root?.focus({ preventScroll: true });
+    void rollBack.bringBack();
+  };
+
+  const press = (event: KeyboardEvent): boolean => {
+    const { key, altKey, ctrlKey, metaKey, shiftKey } = event;
+    const mod = ctrlKey || metaKey;
+    // The browser would save the page.
+    if (key.toLowerCase() === 's' && mod && !(altKey || shiftKey)) {
+      held.save();
+      return true;
+    }
+    if (mod || altKey) return false;
+    if (key === 'e' && !isField(event.target) && ends() !== null && !isGone()) {
+      begin();
+      return true;
+    }
+    if (view() !== 'text') {
+      passKey(event, changes);
+      return false;
+    }
+    if (key !== 'F3' && key !== 'F7') return false;
+    if (key === 'F3') hand?.findNext(shiftKey ? -1 : 1);
+    else hand?.toChange(shiftKey ? -1 : 1);
+    return true;
+  };
+  // Wherever in the window the keys are. In the field of the search it is the browser's own.
+  hearKeys((event) => {
+    const mod = isApple(navigator.platform) ? event.metaKey : event.ctrlKey;
+    const isFind = mod && !(event.altKey || event.shiftKey) && event.key.toLowerCase() === 'f';
+    if (!isFind || view() !== 'text' || !held.isThere() || hand === undefined) return false;
+    if ((event.target as Partial<Element> | null)?.closest?.('search') != null) return false;
+    hand.find();
+    return true;
+  });
+  const said = (): string => {
+    if (isGone()) return t('edit.gone');
+    if (draft() !== undefined) return t('deck.files.unsaved');
+    return held.isSaved() ? t('deck.files.saved') : '';
   };
   return (
     <section
       ref={(element) => {
         root = element;
+        // Not `onKeyDown`, here and in all that is in it: Solid hears those at the document, after
+        // everything that is heard on the way there, and what is inside has to be asked first.
+        element.addEventListener('keydown', (event) => {
+          if (!event.defaultPrevented && press(event)) event.preventDefault();
+        });
       }}
       class={styles.file}
       aria-label={path}
       tabindex="-1"
       data-file
       onFocus={() => {
-        if (known() !== undefined || draft() !== undefined) shown?.focus({ preventScroll: true });
+        if (held.isThere() || view() !== 'text') focus();
       }}
     >
-      <header class={styles.head}>
-        <span class={styles.back}>
-          <IconButton
-            small
-            icon={iconChevronLeft}
-            label={t('deck.files.title')}
-            onClick={() => props.onBack()}
-          />
-        </span>
-        <FileIcon name={name} />
-        <span class={styles.path} title={path}>
-          {name}
-        </span>
-        <span class={styles.state} role="status">
-          {draft() !== undefined ? t('deck.files.unsaved') : isSaved() ? t('deck.files.saved') : ''}
-        </span>
-        <Show when={ends() !== null}>
+      <FileHead
+        path={path}
+        root={props.root}
+        count={count()}
+        state={said()}
+        onBack={() => props.onBack()}
+      >
+        <Show when={isGone()}>
+          <Button small busy={rollBack.busy()} onClick={bringBack}>
+            {t('edit.restore')}
+          </Button>
+        </Show>
+        <Show when={canRevert()}>
+          <Button small kind="quiet" onClick={rollBack.ask}>
+            {t('edit.revertAll')}
+          </Button>
+        </Show>
+        <Show when={ends() !== null && view() === 'text'}>
           <Button small kind="quiet" onClick={turn}>
             {t(writes() ? 'deck.files.look' : 'deck.files.edit')}
           </Button>
         </Show>
-        <Show when={ends() !== null && (writes() || draft() !== undefined)}>
+        <Show when={draft()}>
           <Button
             small
             kind="primary"
-            disabled={draft() === undefined}
-            busy={busy()}
-            onClick={save}
+            busy={held.busy()}
+            onClick={() => {
+              held.save();
+              // Once it is saved there is no such button.
+              focus();
+            }}
           >
             {t('deck.files.save')}
           </Button>
         </Show>
-        <Show when={props.onLook}>{(look) => <Ways isText onText={() => look()()} />}</Show>
-      </header>
-      <Show when={why()}>
+        <Ways
+          way={view() === 'text' ? 'text' : 'changes'}
+          ways={ways()}
+          onWay={(way) => {
+            setShows(undefined);
+            props.onWay(way);
+          }}
+        />
+      </FileHead>
+      <Show when={!(isGone() && held.why()?.code === 'not_found')}>
+        <Notes
+          held={held}
+          isCompared={view() === 'mine'}
+          onCompare={(isOn) => void compare(isOn)}
+          onThrowAway={throwAway}
+        />
+      </Show>
+      <Show when={rollBack.isLate() && view() !== 'text'}>
+        <LateNote onBack={isTheirs() ? begin : undefined} />
+      </Show>
+      <Show when={view() !== 'text' && view() !== 'mine' && before.why()}>
         {(problem) => (
           <Trouble
             problem={problem()}
             action={
-              <Show when={draft()}>
-                {(mine) => (
-                  <Show
-                    when={known()}
-                    fallback={
-                      <Button small onClick={throwAway}>
-                        {t('deck.files.throwAway')}
-                      </Button>
-                    }
-                  >
-                    <Show when={problem().code === 'changed'}>
-                      <Button small onClick={() => void read(mine())}>
-                        {t('deck.files.anew')}
-                      </Button>
-                    </Show>
-                  </Show>
-                )}
+              <Show when={!before.isNever()}>
+                <Button small onClick={before.ask}>
+                  {t('deck.retry')}
+                </Button>
               </Show>
             }
           />
         )}
       </Show>
-      <Show when={known() !== undefined || draft() !== undefined}>
-        <Show when={ends() === null}>
-          <p class={styles.none}>{t('deck.files.mixed')}</p>
-        </Show>
-        <Show
-          when={writes() && ends() !== null}
-          fallback={
-            <Code
-              ref={show}
-              text={text()}
-              language={languageIn(name, text())}
-              label={path}
-              line={props.to?.line}
-              onScroll={scroll}
-            />
-          }
-        >
-          <textarea
-            ref={show}
-            class={styles.text}
-            aria-label={path}
-            value={text()}
-            maxlength={MAX_FILE_BYTES}
-            wrap="off"
-            spellcheck="false"
-            autocapitalize="none"
-            autocomplete="off"
-            onInput={(event) => type(event.currentTarget.value)}
-            onScroll={scroll}
-            onKeyDown={(event) => {
-              if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey)) return;
-              event.preventDefault();
-              save();
+      <Show
+        when={view() === 'text'}
+        fallback={
+          <Show when={sides()}>
+            {(both) => (
+              <DiffView
+                ref={(element) => {
+                  changes = element;
+                }}
+                was={both().was}
+                now={both().now}
+                language={language()}
+                label={both().label}
+                isNew={both().isNew}
+                // Neither is for the text of the server: they are of the one somebody has typed.
+                onRevert={isGone() || isTheirs() || ends() === null ? undefined : type}
+                onLine={isGone() || isTheirs() ? undefined : goLine}
+                onEnd={(way) => props.onNextFile?.(way)}
+              />
+            )}
+          </Show>
+        }
+      >
+        <Show when={held.isThere()}>
+          <Code
+            ref={(own) => {
+              hand = own;
             }}
+            text={text()}
+            name={name}
+            language={language()}
+            label={path}
+            line={to()?.line}
+            onScroll={scroll}
+            isEdited={writes() && ends() !== null}
+            onType={type}
+            onEdit={ends() === null ? undefined : begin}
+            was={was()}
+            hunks={hunks()}
           />
         </Show>
       </Show>
+      <RollBackQuestion name={name} of={rollBack} />
     </section>
   );
 }

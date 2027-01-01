@@ -333,12 +333,14 @@ test('files: a small repo in each folder, and a save that meets another one', as
   const dir = '/home/me/workspace/acme/api';
   const { entries } = await page.ask('files.list', { box, dir });
   expect(entries.map(({ name }) => name).join(' ')).toBe(
-    '.github assets bin db src tests Dockerfile README.md package.json',
+    '.github assets bin db docs src tests Dockerfile README.md package.json',
   );
   const { files } = await page.ask('files.changed', { box, dir: `${dir}/src` });
-  const [first] = files;
-  const path = first?.path ?? '';
-  expect(path).toBe(`${dir}/src/change.ts`);
+  const path = `${dir}/src/change.ts`;
+  expect(files.find(({ name }) => name === 'src/refund.ts')?.state).toBe('changed');
+  expect(files.find((file) => file.path === path)?.state).toBe('new');
+  const asked = { box, dir, branch: 'feat/refund-reasons' };
+  expect(await page.ask('repo.pr', asked)).toMatchObject({ number: 45, state: 'open' });
   const { stamp } = await page.ask('files.read', { box, path });
   await page.ask('files.write', { box, path, text: 'mine', stamp });
   expect((await page.ask('files.read', { box, path })).text).toBe('mine');
