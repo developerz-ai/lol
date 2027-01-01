@@ -34,13 +34,25 @@ export const situationOf = ({ state }: Pick<Session, 'state'>): Situation => {
 };
 
 /** `/goal …`, `!git status`: said as it is. `/src/a.ts is wrong` is words. */
-const SAYS_ITSELF = /^(\/[a-z][\w.-]*(\s|$)|!)/;
+const saysItself = (text: string): boolean => /^(\/[a-z][\w.-]*(\s|$)|!)/.test(text.trim());
 
 /** The line for lol's prompt; empty when there is nothing to send. */
 export const lineOf = (text: string, as: As, situation: Situation): string => {
   const words = text.trim();
   if (words === '' || as === 'message' || situation === 'running') return words;
-  return SAYS_ITSELF.test(words) ? words : `/goal ${words}`;
+  return saysItself(words) ? words : `/goal ${words}`;
+};
+
+/**
+ * What stands in the field of these, oldest first, and what has no place in it. Words are one text.
+ * A command takes all that is behind it as its own: with one among them the last stands alone.
+ */
+export const together = (
+  all: readonly string[],
+): { readonly text: string; readonly apart: readonly string[] } => {
+  const lines = all.filter(Boolean);
+  if (lines.length < 2 || !lines.some(saysItself)) return { text: lines.join('\n'), apart: [] };
+  return { text: lines.at(-1) ?? '', apart: lines.slice(0, -1) };
 };
 
 /** When nothing runs, what one types is mostly work; to stopped work, it is a word about it. */

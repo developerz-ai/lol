@@ -1,6 +1,6 @@
 // A line to lol between the press that sends it and the relay's answer. Whether it arrived nobody
 // knows yet, so the kept draft has it until then: in a page that was loaded anew it stands in the
-// field again, and nothing sends it by itself, as it may be there already.
+// field again or over it, and nothing sends it by itself, as it may be there already.
 import type { DeckId } from '../store/types';
 
 /** With the line when it was refused: it belongs in the field again. */

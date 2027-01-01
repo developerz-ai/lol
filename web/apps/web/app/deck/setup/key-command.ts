@@ -25,9 +25,14 @@ export const publicKeyLine = (sent: unknown): string | undefined => {
 const write = (key: string): string =>
   `cd && mkdir -p .ssh && chmod 700 .ssh && echo '${key}' >> .ssh/authorized_keys && chmod 600 .ssh/authorized_keys`;
 
-/** Run on a server it prints that server's own host key, to compare with what the relay was shown. */
-export const hostKeyCommand = (type: HostKeyType = 'ED25519'): string =>
-  `ssh-keygen -lf /etc/ssh/ssh_host_${type.toLowerCase()}_key.pub`;
+/**
+ * Run on a server it prints that server's own host key, to compare with what the relay was shown:
+ * all it has, when the relay did not say which.
+ */
+export const hostKeyCommand = (type: HostKeyType | undefined): string =>
+  type === undefined
+    ? 'cat /etc/ssh/ssh_host_*_key.pub | ssh-keygen -lf -'
+    : `ssh-keygen -lf /etc/ssh/ssh_host_${type.toLowerCase()}_key.pub`;
 
 /**
  * On the server itself when none is named, else from one's own machine over ssh, a line each.

@@ -24,6 +24,36 @@ describeStage(
   { kept: { 'lol.draft.home/1': '{"text":"and the tests","sent":["also the docs",7]}' } },
 );
 
+describeStage(
+  'task-works',
+  (it) => {
+    test('a command that was on its way is not put before the words typed since: it would take them as its own', async () => {
+      await it.until(() => it.page().find(FIELD) !== null);
+      await it.settle();
+      expect(fieldSays(it)).toBe('check the tests');
+      expect(it.text()).toContain('lol may not have got this: /effort high');
+      expect(it.asked('session.say')).toEqual([]);
+      // Loaded anew once more, it still stands there.
+      await it.type(FIELD, 'check the tests too');
+      expect(it.kept.get('lol.draft.home/1')).toBe(
+        '{"text":"check the tests too","sent":["/model a","/effort high"]}',
+      );
+      await it.press('Remove /model a');
+      expect(it.kept.get('lol.draft.home/1')).not.toContain('/model a');
+      await it.key(FIELD, 'Enter');
+      await it.press('Send again');
+      expect(it.asked('session.say')).toEqual([
+        { session: 'home/1', text: 'check the tests too' },
+        { session: 'home/1', text: '/effort high' },
+      ]);
+      expect(it.text()).not.toContain('lol may not have got this');
+      await it.settle();
+      expect(it.kept.has('lol.draft.home/1')).toBe(false);
+    });
+  },
+  { kept: { 'lol.draft.home/1': '{"text":"check the tests","sent":["/model a","/effort high"]}' } },
+);
+
 describeStage('task-works', (it) => {
   test('a line to a lol that works goes as it is, and stands there until lol wrote it down', async () => {
     await it.until(() => it.page().find(FIELD) !== null);
@@ -89,6 +119,54 @@ describeStage('task-works', (it) => {
     refuse();
     await it.until(() => fieldSays(it) === 'lost again?\nand this');
     expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"lost again?\\nand this"}');
+    it.stage().answer('session.say', () => null);
+    await it.type(FIELD, '');
+  });
+
+  test('a command and words stay two lines when one of them is refused, and nothing typed is lost', async () => {
+    let refuse = (): void => undefined;
+    const waits = () =>
+      new Promise<null>((_, fail) => {
+        refuse = () => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' }));
+      });
+    for (const [sent, since] of [
+      ['/goal the whole cart', 'check the tests'],
+      ['check the docs', '/effort high'],
+    ] as const) {
+      it.stage().answer('session.say', waits);
+      await it.type(FIELD, sent);
+      await it.press('Send');
+      await it.type(FIELD, since);
+      refuse();
+      await it.until(() => it.text().includes('lol may not have got this'));
+      expect(fieldSays(it)).toBe(since);
+      expect(it.kept.get('lol.draft.home/1')).toBe(JSON.stringify({ text: since, sent: [sent] }));
+      it.stage().answer('session.say', () => null);
+      await it.press('Send again');
+      expect(it.asked('session.say').at(-1)).toEqual({ session: 'home/1', text: sent });
+      // What is typed meanwhile is the reader's.
+      expect(fieldSays(it)).toBe(since);
+      expect(it.kept.get('lol.draft.home/1')).toBe(JSON.stringify({ text: since }));
+    }
+    await it.type(FIELD, '');
+  });
+
+  test('two that are refused in one turn are both in the field', async () => {
+    const refuse: (() => void)[] = [];
+    it.stage().answer(
+      'session.say',
+      () =>
+        new Promise((_, fail) => {
+          refuse.push(() => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' })));
+        }),
+    );
+    for (const line of ['one', 'two']) {
+      await it.type(FIELD, line);
+      await it.press('Send');
+    }
+    for (const each of refuse) each();
+    await it.until(() => fieldSays(it) !== '');
+    expect(fieldSays(it).split('\n').toSorted()).toEqual(['one', 'two']);
     it.stage().answer('session.say', () => null);
     await it.type(FIELD, '');
   });

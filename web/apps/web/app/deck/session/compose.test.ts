@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { lineOf, readDraft, situationOf, usualAs, withPath, writeDraft } from './compose';
+import { lineOf, readDraft, situationOf, together, usualAs, withPath, writeDraft } from './compose';
 
 describe('lineOf', () => {
   test('nothing typed is nothing sent', () => {
@@ -42,6 +42,23 @@ test('a path stands apart from the words around it', () => {
   expect(withPath('', 'a.png')).toBe('@a.png ');
   expect(withPath('see', 'a.png')).toBe('see @a.png ');
   expect(withPath('see\n', 'a.png')).toBe('see\n@a.png ');
+});
+
+test('words are one text in the field, a command stands alone', () => {
+  const apart: readonly string[] = [];
+  expect(together(['', ''])).toEqual({ text: '', apart });
+  expect(together(['the docs', '', 'and /src/a.ts'])).toEqual({
+    text: 'the docs\nand /src/a.ts',
+    apart,
+  });
+  expect(together(['/effort high', ''])).toEqual({ text: '/effort high', apart });
+  for (const [one, two] of [
+    ['/effort high', 'check the tests'],
+    ['check the tests', '/clear'],
+    ['!git status', 'check the tests'],
+  ] as const) {
+    expect(together([one, two])).toEqual({ text: two, apart: [one] });
+  }
 });
 
 describe('drafts', () => {

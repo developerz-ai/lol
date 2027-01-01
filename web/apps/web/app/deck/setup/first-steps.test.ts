@@ -316,6 +316,9 @@ describeStage(
       await it.settle();
       expect(main()).toContain('Did you reinstall it?');
       expect(main()).toContain('SHA256:abc');
+      // An older relay does not say of which key that is: its owner looks it up among all of them.
+      expect(main()).toContain('cat /etc/ssh/ssh_host_*_key.pub | ssh-keygen -lf -');
+      expect(main()).not.toContain('ed25519');
       expect(it.button('Sign in with password')).toBeUndefined();
       it.stage().answer('box.reconnect', () => null);
       const before = it.asked('box.reconnect').length;
