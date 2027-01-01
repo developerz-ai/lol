@@ -620,9 +620,10 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
-    // Two URLs can land on one final URL with different bodies, and a URL answers `raw` with
-    // another: each keeps its own file.
-    const auto id = hex_id(std::format("{}{}\n{}", req.raw ? "raw " : "", f.url, f.final_url));
+    // Two URLs can land on one final URL with different bodies, a URL answers `raw` with another,
+    // and what may be half a page is not the page: each keeps its own file.
+    const auto id = hex_id(std::format(
+        "{}{}{}\n{}", req.raw ? "raw " : "", f.maybe_cut ? "cut " : "", f.url, f.final_url));
     std::optional<Shown> shown;
     std::string via;  // how the page was read, when not by a plain request
     std::string note; // what the reader should know about the text below
@@ -653,6 +654,12 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         auto decoded = decode_body(body, type);
         body = std::move(decoded.text);
         note = std::move(decoded.note);
+    }
+    if (f.maybe_cut && !shown) {
+        note +=
+            std::format("{}its server closed without the word that this was all: the end may be "
+                        "missing",
+                        note.empty() ? "" : "; ");
     }
     auto where = f.final_url; // of what is shown: Chrome may land elsewhere
     auto status = f.status;

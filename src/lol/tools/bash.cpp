@@ -352,7 +352,8 @@ std::expected<std::optional<Words>, std::string> own_queue(std::string_view comm
             }
             unsigned asked = 0;
             const auto* const end = value.data() + value.size();
-            if (std::from_chars(value.data(), end, asked).ptr != end) {
+            const auto read = std::from_chars(value.data(), end, asked);
+            if (read.ptr != end || read.ec != std::errc{}) { // the second: more than fits
                 return std::unexpected(value);
             }
             memory = std::max(memory, asked);

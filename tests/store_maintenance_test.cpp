@@ -555,30 +555,34 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     // A name may hold what ends one elsewhere: where nobody can tell, the file stays.
     says("see tmp/lol/build:debug.log, tmp/lol/a|b&c.txt: (tmp/lol/out(1).txt).");
     says(R"(cat 'tmp/lol/my notes.txt' \"tmp/lol/two words.md\" tmp/lol/the\\ last\\ one.md\nls)");
-    for (const auto* name : {"my notes.txt",
-                             "two words.md",
-                             "the last one.md",
-                             "plan.md",
-                             "out/a.log",
-                             "left.txt",
-                             "build:debug.log",
-                             "a|b&c.txt",
-                             "out(1).txt",
-                             "unnamed.txt"}) {
+    // However many of them it holds: in quotes, or with the shell's backslash, its end is known.
+    const auto blanks = std::string(40, ' ');
+    says(std::format(R"(cat 'tmp/lol/a{}.txt' \"tmp/lol/b{}.txt\")", blanks, blanks));
+    std::string escaped;
+    for (int i = 0; i < 40; ++i) {
+        escaped += R"(\\ )";
+    }
+    says(std::format("cat tmp/lol/c{}.txt", escaped));
+    std::vector<std::string> kept{"my notes.txt",
+                                  "two words.md",
+                                  "the last one.md",
+                                  "a" + blanks + ".txt",
+                                  "b" + blanks + ".txt",
+                                  "c" + blanks + ".txt",
+                                  "plan.md",
+                                  "out/a.log",
+                                  "left.txt",
+                                  "build:debug.log",
+                                  "a|b&c.txt",
+                                  "out(1).txt"};
+    write_file(repo / "tmp" / "lol" / "unnamed.txt", "x");
+    for (const auto& name : kept) {
         write_file(repo / "tmp" / "lol" / name, "x");
     }
     write_file(other / "tmp" / "lol" / "plan.md", "x"); // of another checkout: nobody names it
     const auto window = SessionLock::acquire(f.paths.locks(), live).value();
     CHECK(f.maintenance.scratch().value() == "removed 2 scratch files");
-    for (const auto* name : {"my notes.txt",
-                             "two words.md",
-                             "the last one.md",
-                             "plan.md",
-                             "out/a.log",
-                             "left.txt",
-                             "build:debug.log",
-                             "a|b&c.txt",
-                             "out(1).txt"}) {
+    for (const auto& name : kept) {
         INFO(name);
         CHECK(fs::exists(repo / "tmp" / "lol" / name));
     }

@@ -1344,9 +1344,14 @@ TEST_CASE("a reservation that only the shell knows is asked for as a number", "[
     // It was dropped, and the build ran beside others that left no room for it.
     lol::test::ToolHarness h;
     h.services.bash.external_heavy = true;
-    const auto r = h.call(bash_tool(), cmd("mb=16000; heavy --mb \"$mb\" touch ran"));
+    // Nor one of more digits than any memory has: it counted as none.
+    const std::string mb = GENERATE("$mb", "4294967296", "16g");
+    const auto r =
+        h.call(bash_tool(), cmd(std::format("mb=16000; heavy --mb \"{}\" touch ran", mb)));
+    INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.starts_with("not run: in `heavy --mb $mb` write the number itself."));
+    CHECK(r.content.starts_with(
+        std::format("not run: in `heavy --mb {}` write the number itself.", mb)));
     CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
 }
 
@@ -1356,8 +1361,11 @@ TEST_CASE("a command that is done before anybody looked ran for its own time alo
     lol::test::ToolHarness h;
     lol::test::TalkPipe gate(h.dir);
     const lol::test::TempDir bin;
-    put_script(
-        bin, "heavy", std::format("shift 2\nread -r _ < '{}'\n\"$@\"\ntouch over", gate.path()));
+    put_script(bin,
+               "heavy",
+               std::format("shift 2\nread -r _ < '{}'\n\"$@\"\nprintf %s \"$__LOL_BEGIN\" >began\n"
+                           "touch over",
+                           gate.path()));
     put_script(h.dir, "build.sh", "echo built");
     const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
     const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
@@ -1369,12 +1377,18 @@ TEST_CASE("a command that is done before anybody looked ran for its own time alo
     REQUIRE(gate.say("\n"));
     // Nobody looks meanwhile: lol's own loop stands still.
     REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "over"); }));
+    // As if it had begun 40 s before its end: so the times are known, whoever looks first now.
+    std::filesystem::last_write_time(slurp(h.dir, "began"),
+                                     std::filesystem::file_time_type::clock::now() -
+                                         std::chrono::seconds(40));
     REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
     const auto r = call->result.get();
     INFO(r.content);
     CHECK(r.content.contains("\nbuilt"));
-    CHECK(r.waited > std::chrono::minutes(2));
-    CHECK_FALSE(r.content.contains("(180"));
+    // 180 s in all, less than one of them this machine's own since that line.
+    CHECK(r.content.starts_with("exit=0 (40"));
+    CHECK(r.waited > std::chrono::seconds(139));
+    CHECK(r.waited <= std::chrono::seconds(140));
 }
 
 TEST_CASE("what an external heavy never started has not run for the time it waited",

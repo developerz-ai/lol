@@ -1252,6 +1252,27 @@ TEST_CASE("a download that may have been cut short is an error and no file, a pa
     CHECK(f.fetch(urls({"https://a.example/f"})).content.contains("whole"));
 }
 
+TEST_CASE("half a page does not take the place of the whole one on disk", "[tools][web][fetch]") {
+    Fixture f;
+    const auto saved = [](const std::string& said) {
+        const auto at = said.find("\nsaved: ") + 8;
+        return said.substr(at, said.find_first_of(" \n", at) - at);
+    };
+    const auto args = urls({"https://a.example/f"});
+    auto half = test::response(200, "first", {{"Content-Type", "text/plain"}});
+    half.maybe_cut = true;
+    f.http.on("https://a.example/f", half);
+    const auto cut = f.fetch(args).content;
+    INFO(cut);
+    CHECK(cut.contains("the end may be missing"));
+    f.http.on("https://a.example/f",
+              test::response(200, "first and last", {{"Content-Type", "text/plain"}}));
+    const auto whole = f.fetch(args).content;
+    INFO(whole);
+    CHECK_FALSE(whole.contains("the end may be missing"));
+    CHECK(saved(whole) != saved(cut));
+}
+
 TEST_CASE("a page that never ends is given up, and said to be a stream", "[tools][web][fetch]") {
     // A keep-alive now and then kept the transport's own silence limit from ending it: for ever.
     const auto said = [](std::string body) {
