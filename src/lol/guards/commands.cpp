@@ -384,54 +384,83 @@ std::vector<std::string> graphql_sent(std::span<const std::string> args, std::st
     return out;
 }
 
-// What a `gh` line merges.
+// What a `gh` line merges. A number is given only where it is known whose it is.
 struct Merged {
-    std::string_view pr{}; // "7", or "" when only the shell or the branch says which
-    std::string repo{};    // as its address has it, `o/r`; "": it names none
+    std::string_view pr{}; // "7"; "": only the shell, or the branch, says which
+    std::string repo{};    // as its address has it, `o/r`; "": gh takes its own
 };
 
-// A PR by its address: `https://github.com/o/r/pull/7/files`, or the endpoint that merges it,
-// `repos/o/r/pulls/7/merge`, with or without its host. nullopt: it is no such address. Told by
-// where its words stand, as a repository can be called `pull`.
-std::optional<Merged> at_address(std::string_view address) {
-    const auto scheme = address.find("://");
-    const bool has_host = scheme != address.npos;
-    address.remove_prefix(has_host ? scheme + 3 : 0);
-    std::vector<std::string_view> parts;
-    for (const auto part :
-         address.substr(0, address.find_first_of("?#")) | std::views::split('/')) {
+bool is_number(std::string_view text) {
+    return !text.empty() && text.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+// The words of an address between its slashes, its host first when it has one.
+struct Address {
+    bool has_host = false;
+    std::vector<std::string_view> parts{};
+};
+
+Address address_of(std::string_view text) {
+    Address out;
+    const auto scheme = text.find("://");
+    out.has_host = scheme != text.npos;
+    text.remove_prefix(out.has_host ? scheme + 3 : 0);
+    for (const auto part : text.substr(0, text.find_first_of("?#")) | std::views::split('/')) {
         if (!part.empty()) {
-            parts.emplace_back(part);
+            out.parts.emplace_back(part);
         }
     }
-    const auto named = [&](std::size_t owner, std::string_view usual) {
-        const auto repo = std::format("{}/{}", parts[owner], parts[owner + 1]);
-        if (repo.find_first_of("{$") != repo.npos) {
-            return std::string(); // gh or the shell fills it in
-        }
-        return has_host && parts[0] != usual ? std::format("{}/{}", parts[0], repo) : repo;
-    };
-    if (has_host && parts.size() > 4 && parts[3] == "pull") {
-        return Merged{.pr = parts[4], .repo = named(1, "github.com")};
+    return out;
+}
+
+// `o/r`, with its host where that is not the `usual` one.
+std::string repo_at(const Address& address,
+                    std::string_view owner,
+                    std::string_view name,
+                    std::string_view usual) {
+    const auto repo = std::format("{}/{}", owner, name);
+    return address.has_host && address.parts[0] != usual
+               ? std::format("{}/{}", address.parts[0], repo)
+               : repo;
+}
+
+// What `gh pr merge <which>` merges: a number, `https://github.com/o/r/pull/7/files`, or a branch.
+Merged merged_by_name(std::string_view which) {
+    const auto there = address_of(which);
+    if (const auto& at = there.parts;
+        there.has_host && at.size() > 4 && at[3] == "pull" && is_number(at[4])) {
+        return {.pr = at[4], .repo = repo_at(there, at[1], at[2], "github.com")};
     }
-    const auto n = parts.size();
-    if (n < 3 || parts[n - 1] != "merge" || parts[n - 3] != "pulls") {
+    which.remove_prefix(which.starts_with('#') ? 1 : 0);
+    return {.pr = is_number(which) ? which : std::string_view()};
+}
+
+// What a PUT to `endpoint` merges, `repos/o/r/pulls/7/merge`, also with its host. nullopt: nothing.
+// Read from its end: a repository can be called `pulls`, and the shell may fill in what is before.
+std::optional<Merged> merged_by_endpoint(std::string_view endpoint) {
+    const auto there = address_of(endpoint);
+    const auto& at = there.parts;
+    const auto n = at.size();
+    if (n < 3 || at[n - 1] != "merge" || at[n - 3] != "pulls") {
         return std::nullopt;
     }
-    return Merged{.pr = parts[n - 2],
-                  .repo = n > 5 && parts[n - 6] == "repos" ? named(n - 5, "api.github.com")
-                                                           : std::string()};
+    const auto owner = n < 6 ? std::string_view() : at[n - 5];
+    const auto name = n < 6 ? std::string_view() : at[n - 4];
+    const bool is_own = (owner == "{owner}" && name == "{repo}") ||
+                        (owner == ":owner" && name == ":repo"); // gh fills them in
+    const auto is_open = [](std::string_view word) {
+        return word.contains('$') || word.contains('{') || word.starts_with(':');
+    };
+    if (n < 6 || at[n - 6] != "repos" || (!is_own && (is_open(owner) || is_open(name)))) {
+        return Merged{}; // in a repository that only the shell knows, or GitHub by its number
+    }
+    return Merged{.pr = is_number(at[n - 2]) ? at[n - 2] : std::string_view(),
+                  .repo = is_own ? std::string() : repo_at(there, owner, name, "api.github.com")};
 }
 
 // What a `gh` line merges, by its words behind `gh`. nullopt: nothing. `input`: the here-document
 // it reads.
 std::optional<Merged> merged_by(std::span<const std::string> args, std::string_view input) {
-    const auto with_number = [](Merged merged) {
-        if (merged.pr.find_first_not_of("0123456789") != std::string_view::npos) {
-            merged.pr = {};
-        }
-        return merged;
-    };
     // Of `gh pr merge` and of `gh api`.
     static constexpr auto kWithValue = std::to_array<std::string_view>({"-R",
                                                                         "--repo",
@@ -474,12 +503,7 @@ std::optional<Merged> merged_by(std::span<const std::string> args, std::string_v
         if (std::ranges::find_first_of(options, kNone) != options.end()) {
             return std::nullopt;
         }
-        auto which = named.size() > 2 ? named[2] : std::string_view();
-        if (auto there = at_address(which)) {
-            return with_number(*std::move(there));
-        }
-        which.remove_prefix(which.starts_with('#') ? 1 : 0);
-        return with_number({.pr = which});
+        return merged_by_name(named.size() > 2 ? named[2] : std::string_view());
     }
     if (named.empty() || named[0] != "api") {
         return std::nullopt;
@@ -520,8 +544,8 @@ std::optional<Merged> merged_by(std::span<const std::string> args, std::string_v
         return std::nullopt;
     }
     for (const auto word : named) {
-        if (auto there = at_address(word)) {
-            return with_number(*std::move(there));
+        if (auto merged = merged_by_endpoint(word)) {
+            return merged;
         }
     }
     return std::nullopt;
@@ -573,6 +597,9 @@ std::string other_checkout(std::string_view repo,
         }
         if (arg.starts_with("--repo=")) {
             return of(arg.substr(arg.find('=') + 1));
+        }
+        if (arg.starts_with("-R") && arg.size() > 2) {
+            return of(arg.substr(arg[2] == '=' ? 3 : 2));
         }
     }
     std::error_code ec;

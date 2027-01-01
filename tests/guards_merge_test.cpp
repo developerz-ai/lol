@@ -133,6 +133,9 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
              // Names that the addresses have words of their own for.
              {"gh pr merge https://github.com/acme/pull/pull/7", "<a checkout of acme/pull>"},
              {"gh api -X PUT repos/acme/pulls/pulls/7/merge", "<a checkout of acme/pulls>"},
+             {"gh api -X PUT https://api.github.com/repos/acme/pull/pulls/7/merge",
+              "<a checkout of acme/pull>"},
+             {"gh pr merge 7 -Ro/r", "<a checkout of o/r>"},
              // Only where the call goes, whatever a field in front of it holds.
              {"gh api -X PUT -f commit_message=repos/o/x/pulls/8/merge repos/o/r/pulls/7/merge",
               "<a checkout of o/r>"},
@@ -150,12 +153,25 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
         CHECK(why.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
         CHECK(why.contains("only the user merges past"));
     }
+    // A number means nothing without its repository: where that is not known, neither is given.
+    for (const std::string_view line : {"gh pr merge pulls/7/merge", // a branch of that name
+                                        "gh pr merge repos/o/r/pulls/7/merge",
+                                        "gh pr merge 7/fix",
+                                        "gh api -X PUT \"repos/$R/pulls/7/merge\"",
+                                        "gh api -X PUT \"repos/$O/r/pulls/7/merge\"",
+                                        "gh api -X PUT repos/{owner}/x/pulls/7/merge",
+                                        "gh api -X PUT repos/o/{repo}/pulls/7/merge",
+                                        "gh api -X PUT repositories/12/pulls/7/merge"}) {
+        CAPTURE(line);
+        CHECK(said(line).contains("pr_write {action: \"merge\", pr: <number>},"));
+    }
     for (const std::string_view line :
          {"gh pr merge 7",
           "cd src && gh pr merge 7",
           // What is written into the commit says nothing of where it goes.
           "gh api -XPUT repos/{owner}/{repo}/pulls/7/merge -f m=https://github.com/o/r/pull/3",
           "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
+          "gh api -XPUT repos/:owner/:repo/pulls/7/merge",
           "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
           "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'"}) {
         CAPTURE(line);
