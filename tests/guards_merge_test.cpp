@@ -128,6 +128,16 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
              {"gh api -X PUT repos/o/r/pulls/7/merge", "<a checkout of o/r>"},
              {"gh api -X PUT https://api.github.com/repos/o/r/pulls/7/merge",
               "<a checkout of o/r>"},
+             {"gh api -X PUT https://git.corp.test/api/v3/repos/o/r/pulls/7/merge",
+              "<a checkout of git.corp.test/o/r>"},
+             // Names that the addresses have words of their own for.
+             {"gh pr merge https://github.com/acme/pull/pull/7", "<a checkout of acme/pull>"},
+             {"gh api -X PUT repos/acme/pulls/pulls/7/merge", "<a checkout of acme/pulls>"},
+             // Only where the call goes, whatever a field in front of it holds.
+             {"gh api -X PUT -f commit_message=repos/o/x/pulls/8/merge repos/o/r/pulls/7/merge",
+              "<a checkout of o/r>"},
+             {"gh api -X PUT --input x/pulls/8/merge repos/o/r/pulls/7/merge",
+              "<a checkout of o/r>"},
              {"gh api -X PUT /repos/o/r/pulls/7/merge -f merge_method=squash",
               "<a checkout of o/r>"},
              {"gh pr list -q '.[].number' | xargs -n1 gh -R o/r pr merge", "<a checkout of o/r>"},
@@ -136,6 +146,7 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
         const auto why = said(line);
         INFO(why);
         CHECK(why.contains(std::format(", dir: \"{}\"}}", where)));
+        CHECK(why.contains(line.contains("xargs") ? "pr: <number>," : "pr: 7,"));
         CHECK(why.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
         CHECK(why.contains("only the user merges past"));
     }
@@ -144,6 +155,7 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
           "cd src && gh pr merge 7",
           // What is written into the commit says nothing of where it goes.
           "gh api -XPUT repos/{owner}/{repo}/pulls/7/merge -f m=https://github.com/o/r/pull/3",
+          "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
           "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
           "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'"}) {
         CAPTURE(line);

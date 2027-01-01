@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <format>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -383,52 +384,81 @@ std::vector<std::string> graphql_sent(std::span<const std::string> args, std::st
     return out;
 }
 
-// The repository in a PR's address, `https://github.com/o/r/pull/7` or `repos/o/r/pulls/7/merge`;
-// with its host where that is another one. Empty: none, or gh fills it in.
-std::string_view repo_in(std::string_view arg) {
-    static constexpr std::array<std::string_view, 2> kHubs{"github.com/", "api.github.com/repos/"};
-    constexpr std::string_view kRepos = "repos/";
-    if (const auto scheme = arg.find("://"); scheme != arg.npos) {
-        arg.remove_prefix(scheme + 3);
-        arg = arg.substr(0, std::min(arg.find("/pull/"), arg.find("/pulls/")));
-        for (const auto hub : kHubs) {
-            arg.remove_prefix(arg.starts_with(hub) ? hub.size() : 0);
-        }
-    } else {
-        arg.remove_prefix(arg.starts_with('/') ? 1 : 0);
-        const auto end = arg.find("/pulls/");
-        arg = arg.starts_with(kRepos) && end != arg.npos
-                  ? arg.substr(kRepos.size(), end - kRepos.size())
-                  : std::string_view();
-    }
-    return arg.contains('{') || arg.contains('$') ? std::string_view() : arg;
-}
-
 // What a `gh` line merges.
 struct Merged {
-    std::string_view pr{};   // "7", or "" when only the shell or the branch says which
-    std::string_view repo{}; // as its address has it, `o/r`; "": it names none
+    std::string_view pr{}; // "7", or "" when only the shell or the branch says which
+    std::string repo{};    // as its address has it, `o/r`; "": it names none
 };
+
+// A PR by its address: `https://github.com/o/r/pull/7/files`, or the endpoint that merges it,
+// `repos/o/r/pulls/7/merge`, with or without its host. nullopt: it is no such address. Told by
+// where its words stand, as a repository can be called `pull`.
+std::optional<Merged> at_address(std::string_view address) {
+    const auto scheme = address.find("://");
+    const bool has_host = scheme != address.npos;
+    address.remove_prefix(has_host ? scheme + 3 : 0);
+    std::vector<std::string_view> parts;
+    for (const auto part :
+         address.substr(0, address.find_first_of("?#")) | std::views::split('/')) {
+        if (!part.empty()) {
+            parts.emplace_back(part);
+        }
+    }
+    const auto named = [&](std::size_t owner, std::string_view usual) {
+        const auto repo = std::format("{}/{}", parts[owner], parts[owner + 1]);
+        if (repo.find_first_of("{$") != repo.npos) {
+            return std::string(); // gh or the shell fills it in
+        }
+        return has_host && parts[0] != usual ? std::format("{}/{}", parts[0], repo) : repo;
+    };
+    if (has_host && parts.size() > 4 && parts[3] == "pull") {
+        return Merged{.pr = parts[4], .repo = named(1, "github.com")};
+    }
+    const auto n = parts.size();
+    if (n < 3 || parts[n - 1] != "merge" || parts[n - 3] != "pulls") {
+        return std::nullopt;
+    }
+    return Merged{.pr = parts[n - 2],
+                  .repo = n > 5 && parts[n - 6] == "repos" ? named(n - 5, "api.github.com")
+                                                           : std::string()};
+}
 
 // What a `gh` line merges, by its words behind `gh`. nullopt: nothing. `input`: the here-document
 // it reads.
 std::optional<Merged> merged_by(std::span<const std::string> args, std::string_view input) {
-    const auto digits = [](std::string_view text) {
-        text.remove_prefix(text.starts_with('#') ? 1 : 0);
-        text = text.substr(0, text.find('/'));
-        return text.find_first_not_of("0123456789") == std::string_view::npos ? text
-                                                                              : std::string_view();
+    const auto with_number = [](Merged merged) {
+        if (merged.pr.find_first_not_of("0123456789") != std::string_view::npos) {
+            merged.pr = {};
+        }
+        return merged;
     };
-    static constexpr std::array<std::string_view, 10> kWithValue{"-R",
-                                                                 "--repo",
-                                                                 "-b",
-                                                                 "--body",
-                                                                 "-F",
-                                                                 "--body-file",
-                                                                 "-t",
-                                                                 "--subject",
-                                                                 "-A",
-                                                                 "--match-head-commit"};
+    // Of `gh pr merge` and of `gh api`.
+    static constexpr auto kWithValue = std::to_array<std::string_view>({"-R",
+                                                                        "--repo",
+                                                                        "-b",
+                                                                        "--body",
+                                                                        "-F",
+                                                                        "--body-file",
+                                                                        "-t",
+                                                                        "--subject",
+                                                                        "-A",
+                                                                        "--author-email",
+                                                                        "--match-head-commit",
+                                                                        "-X",
+                                                                        "--method",
+                                                                        "-f",
+                                                                        "--raw-field",
+                                                                        "--field",
+                                                                        "-H",
+                                                                        "--header",
+                                                                        "--input",
+                                                                        "-q",
+                                                                        "--jq",
+                                                                        "--template",
+                                                                        "--hostname",
+                                                                        "-p",
+                                                                        "--preview",
+                                                                        "--cache"});
     std::vector<std::string_view> named; // the words that are no option, nor the value of one
     std::vector<std::string_view> options;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -444,10 +474,12 @@ std::optional<Merged> merged_by(std::span<const std::string> args, std::string_v
         if (std::ranges::find_first_of(options, kNone) != options.end()) {
             return std::nullopt;
         }
-        const auto which = named.size() > 2 ? named[2] : std::string_view();
-        const auto url = which.find("/pull/");
-        return Merged{.pr = digits(url == std::string_view::npos ? which : which.substr(url + 6)),
-                      .repo = repo_in(which)};
+        auto which = named.size() > 2 ? named[2] : std::string_view();
+        if (auto there = at_address(which)) {
+            return with_number(*std::move(there));
+        }
+        which.remove_prefix(which.starts_with('#') ? 1 : 0);
+        return with_number({.pr = which});
     }
     if (named.empty() || named[0] != "api") {
         return std::nullopt;
@@ -484,12 +516,12 @@ std::optional<Merged> merged_by(std::span<const std::string> args, std::string_v
     std::ranges::transform(method, method.begin(), [](unsigned char c) {
         return static_cast<char>(std::toupper(c)); // gh does, too
     });
-    for (const std::string_view arg : args) {
-        const auto path = arg.substr(0, arg.find('?'));
-        const auto at = path.find("pulls/");
-        if (method == "PUT" && at != std::string_view::npos && path.ends_with("/merge")) {
-            // A GET asks whether it is merged.
-            return Merged{.pr = digits(path.substr(at + 6)), .repo = repo_in(path)};
+    if (method != "PUT") { // a GET asks whether it is merged
+        return std::nullopt;
+    }
+    for (const auto word : named) {
+        if (auto there = at_address(word)) {
+            return with_number(*std::move(there));
         }
     }
     return std::nullopt;
