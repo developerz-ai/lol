@@ -773,10 +773,22 @@ TEST_CASE("oracle: output is the same however it is sliced", "[tools][output]") 
     seeds(1, 200, output_in_any_slices);
 }
 
+// Four parts: in two each took a Mac 100 to 116 s of the 120 a test has, and one night all of them.
 TEST_CASE("oracle: output, the same over many streams", "[tools][output][slow][nightly]") {
-    seeds(10'000, 2'500, output_in_any_slices);
+    seeds(10'000, 1'250, output_in_any_slices);
 }
 
-TEST_CASE("oracle: output, the same over many more streams", "[tools][output][slow][nightly]") {
-    seeds(12'500, 2'500, output_in_any_slices);
+TEST_CASE("oracle: output, the same over many streams, 2nd part",
+          "[tools][output][slow][nightly]") {
+    seeds(11'250, 1'250, output_in_any_slices);
+}
+
+TEST_CASE("oracle: output, the same over many streams, 3rd part",
+          "[tools][output][slow][nightly]") {
+    seeds(12'500, 1'250, output_in_any_slices);
+}
+
+TEST_CASE("oracle: output, the same over many streams, 4th part",
+          "[tools][output][slow][nightly]") {
+    seeds(13'750, 1'250, output_in_any_slices);
 }
