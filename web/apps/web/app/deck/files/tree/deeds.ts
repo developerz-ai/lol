@@ -68,7 +68,20 @@ export const createDeeds = (of: DeedsOf) => {
       await deck.call(box, 'files.make', { box, path, kind });
       await after([path]);
     },
-    /** A file of this device, over one that is there only where somebody has said so. */
+    /**
+     * Which file has this name now, for `put`; `undefined` where none has. What is on its way from here
+     * is waited for, or it would be another one a moment later.
+     */
+    seenAt: async (path: string): Promise<string | undefined> => {
+      await quiet(path);
+      try {
+        return (await deck.call(box, 'files.bytes', { box, path, at: 0, length: 0 })).stamp;
+      } catch (error) {
+        if (problemOf(error).code === 'not_found') return undefined;
+        throw error;
+      }
+    },
+    /** A file of this device, over one that is there only where somebody has said so of that one. */
     put: async (path: string, file: File, options: Parameters<Deck['put']>[3]): Promise<void> => {
       await quiet(path);
       await deck.put(box, path, file, options);

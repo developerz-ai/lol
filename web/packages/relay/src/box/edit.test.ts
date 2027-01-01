@@ -1,8 +1,10 @@
 // Files and folders made, moved and deleted on a real server: never over something that is there, and
 // nothing goes that is more than a person means.
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { readdir } from 'node:fs/promises';
 import { problemIn } from '../problem';
 import { editOf } from './edit';
+import type { Files } from './files';
 import script from './scripts/edit.sh' with { type: 'text' };
 import { code, REPO, startFiles, startScript } from './testing/files';
 import { closeLeft } from './testing/sshd';
@@ -58,48 +60,109 @@ const sent = (text: string, size = text.length) => {
   return [body, size] as const;
 };
 
+/** A file as it is now, as a page asks for it before somebody says that it may go. */
+const seen = async (files: Files, path: string) =>
+  (await files.bytes(path, { at: 0, length: 0 })).stamp;
+const SOME = '1-1-1.000000000-1.000000000';
+
 test('a file from elsewhere is whole or not there, and takes the place of another only when told to', async () => {
   await using at = await start(`mkdir x && cd x && echo old >file && chmod 750 file && mkdir dir
     echo far >far && ln -s far link && ln -s nowhere dead && mkfifo pipe && git init -q repo
+    ln -s repo/.git/config config && echo one >one && ln one two
     mkdir locked && chmod 555 locked && echo mine >shut && chmod 444 shut`);
-  const put = (name: string, isOver = false, text = 'new text') =>
-    code(at.files.put(`${at.home}/x/${name}`, ...sent(text), isOver));
+  const pathOf = (name: string) => `${at.home}/x/${name}`;
+  const put = (name: string, over?: string, text = 'new text') =>
+    code(at.files.put(pathOf(name), ...sent(text), over));
+  const over = async (name: string, text?: string) =>
+    put(name, await seen(at.files, pathOf(name)), text);
   const before = await at.all();
   for (const taken of ['file', 'dir', 'link', 'dead', 'pipe', 'file/in'])
     expect([taken, await put(taken)]).toEqual([taken, 'exists']);
   // A folder, a pipe and what leads nowhere are no files that another could be.
   for (const taken of ['dir', 'dead', 'pipe', 'file/in'])
-    expect([taken, await put(taken, true)]).toEqual([taken, 'exists']);
-  for (const isOver of [false, true]) {
-    expect(await put('repo/.git/hooks/post-commit', isOver)).toBe('not_allowed');
-    for (const none of ['a/..', 'a/', '', 'up/../other'])
-      expect(await put(none, isOver)).toBe('invalid');
+    expect([taken, await put(taken, SOME)]).toEqual([taken, 'exists']);
+  for (const none of ['a/..', 'a/', '', 'up/../other']) {
+    expect(await put(none)).toBe('invalid');
+    expect(await put(none, SOME)).toBe('invalid');
   }
-  expect(await put('repo/.git/config', true)).toBe('not_allowed');
+  for (const none of ['', '1', 'over', `${SOME} `]) expect(await put('file', none)).toBe('invalid');
+  // What git keeps for itself, also by a link that leads there.
+  expect(await put('repo/.git/hooks/post-commit')).toBe('not_allowed');
+  for (const own of ['repo/.git/config', 'config']) expect(await over(own)).toBe('not_allowed');
+  // To write into it is the only way for both its names, and that can end in the middle.
+  expect(await over('two')).toBe('not_allowed');
   if (!isRoot) {
     expect(await put('locked/in')).toBe('not_allowed');
-    expect(await put('shut', true)).toBe('not_allowed');
+    expect(await over('shut')).toBe('not_allowed');
   }
   // Cut off on its way, with what was there still there.
-  expect(await code(at.files.put(`${at.home}/x/cut`, ...sent('half', 9), false))).toBe(
-    'box_failed',
+  expect(await code(at.files.put(pathOf('cut'), ...sent('half', 9)))).toBe('box_failed');
+  const cut = at.files.put(
+    pathOf('file'),
+    ...sent('half', 9),
+    await seen(at.files, pathOf('file')),
   );
-  expect(await code(at.files.put(`${at.home}/x/file`, ...sent('half', 9), true))).toBe(
-    'box_failed',
-  );
+  expect(await code(cut)).toBe('box_failed');
   expect(await at.all()).toBe(before);
 
-  const { path } = await at.files.put(`${at.home}/x/a b/$(id)/it's.ts`, ...sent('new text'), false);
-  expect(path).toBe(`${at.home}/x/a b/$(id)/it's.ts`);
-  expect(await put('file', true)).toBe('it worked');
-  expect(await put('link', true, 'through')).toBe('it worked');
+  const { path } = await at.files.put(pathOf(`a b/$(id)/it's.ts`), ...sent('new text'));
+  expect(path).toBe(pathOf(`a b/$(id)/it's.ts`));
+  expect(await over('file')).toBe('it worked');
+  expect(await over('link', 'through')).toBe('it worked');
   const says = await at.sshd.shell(`cd x && new=$(find . -name "it's.ts") && cat "$new" && echo &&
     touch plain && [[ $(stat -c %a "$new") == $(stat -c %a plain) ]] && rm plain &&
     stat -c %a file && cat file && echo && cat far && echo && readlink link && ls -A`);
   expect(says.split('\n')).toEqual([
     ...['new text', '750', 'new text', 'through', 'far'],
-    ...['a b', 'dead', 'dir', 'far', 'file', 'link', 'locked', 'pipe', 'repo', 'shut', ''],
+    ...['a b', 'config', 'dead', 'dir', 'far', 'file', 'link', 'locked', 'one', 'pipe', 'repo'],
+    ...['shut', 'two', ''],
   ]);
+});
+
+test('what was written since somebody said that it may go stays', async () => {
+  await using at = await start(
+    'mkdir x && cd x && echo old >file && echo far >far && ln -s far link',
+  );
+  for (const name of ['file', 'link']) {
+    const path = `${at.home}/x/${name}`;
+    const was = await seen(at.files, path);
+    await at.sshd.shell(`echo work >x/${name}`);
+    const asked = at.files.put(path, ...sent('new text'), was);
+    await expect(asked).rejects.toThrow('It is not what you saw any more');
+    expect(await code(at.files.put(path, ...sent('new text'), was))).toBe('changed');
+    expect(await at.sshd.shell(`cat x/${name}; ls -A x | wc -l`)).toBe('work\n3\n');
+  }
+  // Gone since: nothing is lost by it.
+  const was = await seen(at.files, `${at.home}/x/file`);
+  await at.sshd.shell('rm x/file');
+  expect(await code(at.files.put(`${at.home}/x/file`, ...sent('new text'), was))).toBe('it worked');
+});
+
+/** The script alone, over `file`, with another program in front of a real one. */
+const over = async (program: string, does: string) => {
+  const at = await startScript(
+    script,
+    `printf '#!/bin/sh\\n${does}\\n' >bin/${program} && chmod 755 bin/${program} && echo mine >file && chmod 640 file`,
+  );
+  const was = (await Bun.$`stat -c %d-%i-%.9Y-%.9Z ${at.dir}/file`.text()).trim();
+  const { code: ended, out } = await at.run(['put', `${at.dir}/file`, '3', was], 'new');
+  const now = await Bun.file(`${at.dir}/file`).text();
+  const all = (await readdir(at.dir)).toSorted();
+  await at[Symbol.asyncDispose]();
+  return { ended, out, now, all };
+};
+
+test('what is written while the other one is on its way stays as well, and nothing is left of that', async () => {
+  // As the bytes come in, after the look at the file that is made first.
+  expect(await over('head', 'echo more >>file; exec /usr/bin/head "$@"')).toEqual({
+    ...{ ended: 17, out: 'seen', now: 'mine\nmore\n', all: ['bin', 'file'] },
+  });
+});
+
+test('one whose owner would be another is not replaced, though cp says that all went well', async () => {
+  expect(await over('cp', 'exit 0')).toEqual({
+    ...{ ended: 13, out: 'owner', now: 'mine\n', all: ['bin', 'file'] },
+  });
 });
 
 test('a file that is on its way for minutes takes no turn of what is read meanwhile', async () => {
@@ -111,7 +174,7 @@ test('a file that is on its way for minutes takes no turn of what is read meanwh
     },
   });
   const edit = editOf(told('a turn') as never, told('the line') as never);
-  await edit.put('/w/a', ...sent('ab'), false);
+  await edit.put('/w/a', ...sent('ab'));
   await edit.make('/w/b', 'file');
   expect(asked).toEqual(['the line', 'a turn']);
 });
@@ -126,9 +189,7 @@ test('of many who want one name at the same time one gets it', async () => {
     const ends = await Promise.all(all);
     expect(ends.toSorted()).toEqual([...Array(5).fill('exists'), 'it worked']);
   }
-  const puts = Array.from({ length: 6 }, () =>
-    code(at.files.put(`${dir}/put`, ...sent('it'), false)),
-  );
+  const puts = Array.from({ length: 6 }, () => code(at.files.put(`${dir}/put`, ...sent('it'))));
   expect((await Promise.all(puts)).toSorted()).toEqual([...Array(5).fill('exists'), 'it worked']);
   const moves = [1, 2, 3, 4].map((n) => code(at.files.move(`${dir}/from-${n}`, `${dir}/to`)));
   expect((await Promise.all(moves)).toSorted()).toEqual([...Array(3).fill('exists'), 'it worked']);

@@ -440,8 +440,10 @@ export type Push =
  * In parts, because a proxy limits how long one request may take and a phone sends slowly.
  *
  * With `box=<id>&path=<where>` in place of `session` and `name` it is a file of that server, with the
- * folders on the way; refused with `exists` when something has that name, unless it is a file and
- * `over=1` says that the person was asked. A relay of before 1.18 answers `not_found`.
+ * folders on the way; refused with `exists` when something has that name. `over=1&seen=<stamp>` says
+ * that the person was asked about the file there, of which `files.bytes` gave that stamp: it takes the
+ * place of that one alone, and is refused with `changed` when it is another by then. A relay of before
+ * 1.18 misses the `name` and answers `invalid`, as an older one does for every call it does not know.
  */
 export interface Uploaded {
   readonly id: string;

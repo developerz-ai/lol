@@ -14,6 +14,7 @@ import {
   Show,
 } from 'solid-js';
 import { IconButton } from '../parts/button';
+import { Flag } from '../parts/flag';
 import { Keys } from '../parts/keys';
 import { comboOf, comboOfSession } from '../parts/keys-of';
 import { SessionStateView } from '../parts/session-state';
@@ -94,6 +95,7 @@ export function Switcher(props: {
       return online().map((box) => ({
         ...terminalOn(box, boxName(box), ''),
         kind: 'box',
+        country: deck.box(box)?.country,
         more: worksOn(box),
       }));
     }
@@ -125,6 +127,7 @@ export function Switcher(props: {
           id: box,
           kind: 'box',
           name: boxName(box),
+          country: deck.box(box)?.country,
           more: deck.box(box)?.host ?? '',
           on: t('deck.switch.server'),
           run: () => nav.go({ at: 'box', box }),
@@ -243,7 +246,10 @@ export function Switcher(props: {
               onPointerMove={() => setAt(row())}
               onClick={() => target().run()}
             >
-              <span class={styles.name}>{target().name}</span>
+              <span class={styles.name}>
+                <Flag of={target().country} />
+                {target().name}
+              </span>
               <span class={styles.more}>{target().more}</span>
               <span class={styles.on}>{target().on}</span>
               <Show when={target().keys}>{(combo) => <Keys combo={combo()} />}</Show>

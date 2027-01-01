@@ -46,6 +46,13 @@ export const serve = (
     written.set(name, { text, at });
     return at;
   };
+  const versionOf = (name: string): string => `1-${atOf(name)}`;
+  // Nobody here looks at what is no text: it is asked for the stamp.
+  answer('files.bytes', ({ path }) => {
+    const text = files.get(nameOf(path));
+    if (text === undefined) throw refuse({ code: 'not_found', message: 'It is not there.' });
+    return { bytes: '', size: text.length, stamp: versionOf(nameOf(path)) };
+  });
   answer('files.list', ({ dir }): FileList => {
     const under = dir === root ? '' : `${nameOf(dir)}/`;
     const all = [...files.keys(), ...[...dirs].map((each) => `${each}/`)];
@@ -123,15 +130,23 @@ export const serve = (
   });
   it.stage().onPut(async (path, file, options) => {
     const name = nameOf(path);
-    const isFolder = [...files.keys()].some((each) => each.startsWith(`${name}/`));
-    if (isFolder || (files.has(name) && options?.isOver !== true)) {
-      throw refuse({ code: 'exists', message: 'Something of that name is there already.' });
-    }
+    const isFolder =
+      dirs.has(name) || [...files.keys()].some((each) => each.startsWith(`${name}/`));
+    const look = (): void => {
+      if (isFolder || (files.has(name) && options?.seen === undefined)) {
+        throw refuse({ code: 'exists', message: 'Something of that name is there already.' });
+      }
+      if (files.has(name) && options?.seen !== versionOf(name)) {
+        throw refuse({ code: 'changed', message: 'It is not what you saw any more.' });
+      }
+    };
+    look();
     guard('put');
     const text = await file.text();
     options?.onProgress?.(Math.floor(file.size / 2));
     await isHeld;
     if (options?.signal?.aborted) throw refuse({ code: 'cancelled', message: 'It was given up.' });
+    look();
     files.set(name, text);
   });
   answer('files.search', ({ text }) => {

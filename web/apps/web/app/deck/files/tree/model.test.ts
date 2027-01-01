@@ -49,10 +49,13 @@ afterEach(() => stop());
 /** `/w` with these files, by their paths. */
 const windowOn = async (...paths: readonly string[]) => {
   count += 1;
-  const box = `r/${count}`;
+  // What was read of a server stays in memory, for the next test file of this process as well.
+  const box = `model/${count}`;
   const files = new Set(paths);
   const dirs = new Set<string>();
   const asked: string[] = [];
+  /** Files on their way, each in the hand of the test. */
+  const sending: { sent(bytes: number): void; arrives(): void }[] = [];
   let refusal: string | undefined;
   let code = 'exists';
   const calls: Record<string, (input: Record<string, string>) => unknown> = {
@@ -93,6 +96,13 @@ const windowOn = async (...paths: readonly string[]) => {
       }
       return calls[name]?.(input) ?? null;
     },
+    put: async (...[, path, , options]: Parameters<Deck['put']>) => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      sending.push({ sent: (bytes) => options?.onProgress?.(bytes), arrives: resolve });
+      await promise;
+      files.add(path);
+      return path;
+    },
   } as unknown as Pick<Deck, 'call' | 'put'>;
   const touched: string[] = [];
   let forgotten = 0;
@@ -125,6 +135,7 @@ const windowOn = async (...paths: readonly string[]) => {
     ...made,
     box,
     asked,
+    sending,
     touched,
     files,
     dirs,
@@ -145,6 +156,25 @@ const windowOn = async (...paths: readonly string[]) => {
     },
   };
 };
+
+test('how far a file is on its way is told to its own row, and no other is drawn for it', async () => {
+  const it = await windowOn('/w/a/x', '/w/z');
+  const files = ['one', 'two'].map((name) => new File(['12345678'], name));
+  const all = files.map((file) => it.model.bring('/w/a', file, undefined));
+  await settled();
+  const before = it.model.shown();
+  const [first] = before.rows.flatMap((row) => (row.kind === 'arrival' ? [row.of] : []));
+  expect([it.rows(), first?.sent()]).toEqual([['a', 'arrival', 'arrival', ' x', 'z'], 0]);
+  it.sending[0]?.sent(4);
+  await settled();
+  expect(first?.sent()).toBe(4);
+  expect(it.model.shown()).toBe(before);
+  it.sending[0]?.arrives();
+  await settled();
+  expect(it.rows()).toEqual(['a', 'arrival', ' one', ' x', 'z']);
+  it.sending[1]?.arrives();
+  expect(await Promise.all(all)).toEqual([true, true]);
+});
 
 test('a folder opens down to where there is a choice, and closes with what opened with it', async () => {
   const it = await windowOn('/w/a/b/c/x', '/w/a/b/c/d/y', '/w/z');

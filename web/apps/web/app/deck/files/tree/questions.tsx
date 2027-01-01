@@ -21,8 +21,13 @@ export type Question =
       /** They have said yes once, to one that was another by then. */
       readonly isAgain?: boolean | undefined;
     }
-  /** Files of this device whose names are taken in the folder at `path`. */
-  | { readonly ask: 'replace'; readonly path: string; readonly files: readonly File[] }
+  /** Files of this device whose names are taken in the folder at `path`, each with what has its name. */
+  | {
+      readonly ask: 'replace';
+      readonly path: string;
+      readonly files: ReadonlyMap<File, string>;
+      readonly isAgain: boolean;
+    }
   | { readonly ask: 'move'; readonly path: string; readonly to: string };
 
 export function Questions(props: {
@@ -44,7 +49,7 @@ export function Questions(props: {
   const name = shownName(question.path);
   const typed = untrack(() => deeds.drafts(question.path)).length;
   const draft = typed === 0 ? '' : ` ${t('tree.ask.draft', { count: typed })}`;
-  const again = question.ask === 'delete' && question.isAgain ? `${t('tree.ask.again')} ` : '';
+  const again = question.ask !== 'move' && question.isAgain ? `${t('tree.ask.again')} ` : '';
   if (question.ask === 'move') {
     return (
       <Confirm
@@ -58,7 +63,7 @@ export function Questions(props: {
     );
   }
   if (question.ask === 'replace') {
-    const files = question.files.map((file) => shownName(`/${file.name}`));
+    const files = [...question.files.keys()].map((file) => shownName(`/${file.name}`));
     const [first = ''] = files;
     return (
       <Confirm
@@ -70,7 +75,7 @@ export function Questions(props: {
         onConfirm={() => props.onYes()}
         onClose={props.onClose}
       >
-        {`${files.length === 1 ? '' : `${files.join(', ')}. `}${t('tree.ask.replaced')}`}
+        {`${files.length === 1 ? '' : `${files.join(', ')}. `}${again}${t('tree.ask.replaced')}`}
       </Confirm>
     );
   }

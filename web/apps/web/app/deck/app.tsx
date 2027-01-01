@@ -7,6 +7,7 @@ import type { CatalogSubset } from '@ultimat3/i18n/subset';
 import {
   createEffect,
   createMemo,
+  createSignal,
   Errored,
   Loading,
   Match,
@@ -51,6 +52,7 @@ import { quiet } from './store/relay';
 import type { Deck, DeckId } from './store/types';
 import { later } from './term/browser-host';
 import { EarlyKeys } from './term/early-keys';
+import { onKeyboard, type Seen } from './term/keyboard';
 import { createPool, PoolContext } from './term/pool';
 import { DesksContext, hearsOfDesks } from './term/splits';
 
@@ -145,9 +147,17 @@ function Frame(): JSX.Element {
   const nav = useNav();
   const onSession = (): boolean => nav.place().at === 'session';
   const follow = useFollow();
+  const [seen, setSeen] = createSignal<Seen | null>(null);
+  onSettled(() =>
+    onKeyboard(visualViewport, window, () => document.documentElement.clientHeight, setSeen),
+  );
   return (
     <div
-      class={styles.frame}
+      class={[styles.frame, seen() ? styles.typing : !onSession() && styles.barred] as string[]}
+      style={{
+        '--seen': seen() === null ? undefined : `${seen()?.height}px`,
+        '--seen-from': seen() === null ? undefined : `${seen()?.offsetTop}px`,
+      }}
       // What is pressed are the links in it.
       ref={(el) => el.addEventListener('click', follow)}
     >
@@ -160,8 +170,8 @@ function Frame(): JSX.Element {
         </Apart>
         <Pages />
       </main>
-      {/* A task's page has its own line to write in down there. */}
-      <Show when={!onSession()}>
+      {/* A task's page has its own line to write in down there, and who types goes nowhere else. */}
+      <Show when={!onSession() && seen() === null}>
         <Apart instead={<PlainNav bar />}>
           <BottomBar />
         </Apart>

@@ -44,6 +44,8 @@ A piece of your ssh config works too. The relay signs in with an SSH key it made
 
 Tools and Memory need root, or `sudo` without a password. Without it, the page says what is missing and the command for it, and the rest goes on. Every step can run again.
 
+Before its name stands the flag of its country. For that the server asks Cloudflare once where it is (`https://www.cloudflare.com/cdn-cgi/trace`), and again after a week at the earliest. Without an answer there is no flag, and nothing else changes.
+
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
 
 ## Give it work
@@ -104,7 +106,7 @@ Press a file to see its changes. The button at the right end of the page's head,
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
 | find a word | `Ctrl+F` in this file, `Ctrl+Shift+F` in all of them |
 | make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |
-| bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first |
+| bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first, and again if it has changed since |
 | go from files to changes to search | `Ctrl+Shift+E`, `Ctrl+Shift+G`, `Ctrl+Shift+F` |
 | rename or move | `F2`, or drag it onto a folder |
 | delete | `Delete`. It asks, as it is for good: only what the last commit has can be brought back |
@@ -127,7 +129,9 @@ A very large file shows its first part and says so. **Rendered | Source** switch
 ## On the phone
 **Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
 
-Open the page and add it to the home screen. Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most, as `lol: done` with the name of the server. Two things are not told: a run that ends together with its lol, as `lol -p` does, and one that was over before your relay saw that terminal for the first time. On an iPhone or iPad this works only from the home screen.
+Open the page and add it to the home screen. Is the bar with Android's own buttons white? The app was added before lol was dark, and Android keeps its colours: it renews them about once a day when you open the app, or at once when you remove the app and add it again.
+
+Where you start a task, or in Settings under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. A `lol` you started yourself in a terminal is told the same way, half a minute later at most, as `lol: done` with the name of the server. Two things are not told: a run that ends together with its lol, as `lol -p` does, and one that was over before your relay saw that terminal for the first time. On an iPhone or iPad this works only from the home screen.
 
 ## What it does for your servers
 | When | It |

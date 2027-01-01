@@ -1,18 +1,17 @@
 @use '../../../shared/tokens' as t;
 
 .composer {
-  @include t.safe-area-padding(block-end, t.space(3));
-
   flex: none;
   inline-size: 100%;
   max-inline-size: calc(68ch + 2 * #{t.space(6)});
   margin-inline: auto;
   padding-inline: t.space(6);
+  padding-block-end: calc(#{t.space(3)} + var(--edge-below));
   font-size: t.rem(16px);
 
   @include t.respond-down(md) {
     padding-inline: t.space(2);
-    padding-block-end: max(#{t.space(2)}, #{t.safe-area-inset(block-end)});
+    padding-block-end: max(#{t.space(2)}, var(--edge-below));
   }
 
   [data-flows] & {

@@ -1,6 +1,7 @@
 # Makes, moves and deletes for the page: make <file or dir> <path>, move <from> <to>,
-# delete <file or dir> <path> [when it was last written, in milliseconds], or put <path> <bytes> [over]
-# with a file on stdin, which takes the place of another one only with `over`.
+# delete <file or dir> <path> [when it was last written, in milliseconds], or put <path> <bytes> [stamp]
+# with a file on stdin, which takes the place of another one only while that is as `bytes.sh` gave the
+# stamp for it.
 # 3: not there. 4: not allowed. 12: that name is taken. 13: it will not, and says a word for why.
 # 14: a file has the name of a folder on the way. 15: some of it is still there. 17: it is not what was
 # asked about, and a word for that.
@@ -44,6 +45,14 @@ one() {
   ! repo "$1" || no repo
 }
 
+# Ends here when the file $1 cannot be replaced in one step, or is another than the stamp $2 is of.
+same() {
+  # Only by writing into it would its other name lead to the new one, and that can end in the middle.
+  [[ $(stat -c %h -- "$1") == 1 ]] || no names
+  [[ $(stat -c %d-%i-%.9Y-%.9Z -- "$1") == "$2" ]] || { printf seen && exit 17; }
+}
+rights() { stat -c %u-%g-%a -- "$1"; }
+
 case $1 in
   make)
     real "$3" || exit 14
@@ -64,7 +73,9 @@ case $1 in
     if is "$at"; then
       # Of a link it is the file it leads to. What is no file is not taken the place of.
       [[ ${4-} ]] && IFS= read -rd '' to < <(realpath -ez -- "$at" 2>/dev/null) && [[ -f $to ]] || exit 12
+      [[ $to/ != */.git/* ]] || no git
       [[ -w $to ]] || exit 4
+      same "$to" "$4"
     fi
     # It can take a phone minutes: until all of it is there nothing of it stands in the folder, where an
     # agent may commit it.
@@ -77,11 +88,15 @@ case $1 in
       chmod "$(printf %o $((0666 & ~$(umask))))" "$part"
       # It fails when somebody was faster.
       ln -T -- "$part" "$to" || { ! is "$to" || exit 12 && exit 1; }
-    # As a save does it: with the owner and the rights of the old one, or else into that one.
-    elif [[ $(stat -c %h "$to") == 1 ]] && cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
-      mv -fT -- "$part" "$to" || exit 1
     else
-      cat -- "$part" >"$to" || exit 1
+      # A save from the page and this wait for each other.
+      { exec 9<"${to%/*}/" 8<"$to" && flock -w 10 9 && flock -w 10 8; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
+      # Who may not give a file away hears nothing of it from `cp`.
+      cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null || no owner
+      [[ $(rights "$part") == "$(rights "$to")" ]] || no owner
+      # It took its time to come, and somebody may have written here meanwhile.
+      same "$to" "$4"
+      mv -fT -- "$part" "$to" || exit 1
     fi
     printf %s "$to"
     ;;

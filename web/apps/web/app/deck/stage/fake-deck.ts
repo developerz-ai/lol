@@ -254,7 +254,8 @@ export const fakeDeck = (scene: Scene): Stage => {
       return `.lol-uploads/${file.name}`;
     },
     put: async (at, path, file, options) => {
-      asked.push({ at, name: 'put', input: { path, isOver: options?.isOver === true } });
+      const seen = options?.seen;
+      asked.push({ at, name: 'put', input: { path, ...(seen !== undefined && { seen }) } });
       await put(path, file, options);
       return path;
     },

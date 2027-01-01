@@ -7,6 +7,7 @@ import { EditBox } from '../box/edit-box';
 import { useNav } from '../nav/nav';
 import { Button } from '../parts/button';
 import { TextField } from '../parts/field';
+import { Flag } from '../parts/flag';
 import { Menu, type MenuItem } from '../parts/menu';
 import { Confirm, Sheet } from '../parts/sheet';
 import { type DeckTranslator, useT } from '../parts/text';
@@ -183,7 +184,10 @@ function Server(props: {
   return (
     <li class={styles.row}>
       <span class={styles.words}>
-        <span class={styles.name}>{props.box.name}</span>
+        <span class={styles.name}>
+          <Flag of={props.box.country} />
+          {props.box.name}
+        </span>
         <span class={[styles.sub, styles.address] as string[]}>{addressOf(props.box)}</span>
       </span>
       <Show when={props.online}>

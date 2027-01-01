@@ -124,10 +124,10 @@ export const createTreeModel = (of: TreeModelOf) => {
       },
     },
     /** Brings a file into this folder, which is open then; as `Arrivals.bring` has it. */
-    bring: async (dir: string, file: File, isOver: boolean): Promise<boolean> => {
+    bring: async (dir: string, file: File, seen: string | undefined): Promise<boolean> => {
       const top = untrack(state.dir);
       if (dir !== top) state.unfold([...between(top, dir), dir]);
-      const isThere = await arrivals.bring(dir, file, isOver);
+      const isThere = await arrivals.bring(dir, file, seen);
       if (isThere) setActive(inFolder(dir, file.name));
       return isThere;
     },

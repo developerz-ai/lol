@@ -73,11 +73,18 @@ const toSession = (member: Member, session: string, name: string, size: number):
   const host = member.hostOf(session);
   return { session, write: (body) => host.upload(session, name, body, size) };
 };
-const toPath = (member: Member, box: string, path: string, size: number, isOver: boolean): Goal => {
+/** `seen`: the file there that it takes the place of. */
+const toPath = (
+  member: Member,
+  box: string,
+  path: string,
+  size: number,
+  seen: string | undefined,
+): Goal => {
   const { files } = member.host(box);
   return {
     session: `${box} ${path}`,
-    write: (body) => files.put(path, body, size, isOver),
+    write: (body) => files.put(path, body, size, seen),
   };
 };
 
@@ -242,8 +249,10 @@ export const startRelay = (options: RelayOptions): Relay => {
       if (!Number.isSafeInteger(size) || !Number.isSafeInteger(at) || size < 0 || at < 0) {
         throw refuse('invalid', 'size and at are bytes.');
       }
+      // Only who says so replaces something, and says which file that is.
+      const seen = read('over') === '1' ? read('seen') : undefined;
       const { session, write } = url.searchParams.has('box')
-        ? toPath(member, read('box'), read('path'), size, read('over') !== '')
+        ? toPath(member, read('box'), read('path'), size, seen)
         : toSession(member, read('session'), read('name'), size);
       const bytes = await uploads.read(me.uid, request);
       const part = { member: me.uid, session, size, at, id: url.searchParams.get('id'), bytes };

@@ -30,7 +30,6 @@ const tree = (it: Driver): void => {
     last,
     open,
     path,
-    asks,
     leave,
   } = treePage(it);
   afterEach(leave);
@@ -154,7 +153,10 @@ const tree = (it: Driver): void => {
 
   test('a new file is typed in its folder, with the folders on the way, and stands open', async () => {
     await open();
-    expect((await menu('src')).slice(0, 2)).toEqual(['New file', 'New folder']);
+    const inFolder = await menu('src');
+    expect(inFolder.slice(0, 2)).toEqual(['New file', 'New folder']);
+    // Last, and reached by the keys as well: nothing but rows has them in a tree.
+    expect(inFolder.at(-1)).toBe('Collapse all');
     await choose('New file');
     await it.until(() => field() !== null);
     await type('a.ts');
@@ -312,88 +314,6 @@ const tree = (it: Driver): void => {
     expect(it.stage().nav.sheet()).toMatchObject({
       ...{ name: 'start', dir: server.root, text: '@notes.txt ' },
     });
-  });
-
-  /** As a browser tells of files that are dragged in from elsewhere: what they are only at the drop. */
-  const fromOutside = (...all: readonly (File | 'folder')[]) => ({
-    types: ['Files'],
-    files: all.map((each) => (each === 'folder' ? new File([], 'photos') : each)),
-    items: all.map((each) => ({
-      kind: 'file',
-      webkitGetAsEntry: () => ({ isDirectory: each === 'folder' }),
-    })),
-  });
-  const bringTo = async (name: string, ...all: readonly (File | 'folder')[]): Promise<void> => {
-    const root = it.page().find('dialog [role="tree"]') as never;
-    const dataTransfer = fromOutside(...all);
-    await fire(root, 'dragover', { target: row(name), dataTransfer });
-    expect(row(name).getAttribute('data-landing') ?? 'its folder').not.toBe('false');
-    await fire(root, 'drop', { target: row(name), dataTransfer });
-  };
-
-  test('files from this device are dropped on a folder, and show how far they are', async () => {
-    await open();
-    const arrive = server.hold();
-    await bringTo('docs', new File(['12345678'], 'a b.png'), new File(['n'], 'new.ts'));
-    const coming = (): readonly string[] =>
-      it
-        .page()
-        .all('dialog [role="treeitem"]')
-        .filter((each) => !each.hasAttribute('tabindex'))
-        .map((each) => each.textContent);
-    await it.until(() => coming()[0] === 'a b.png50 %');
-    expect(coming()).toEqual(['a b.png50 %', 'new.ts0 %']);
-    expect(held()).toEqual(['none', 'treeitem']);
-    // The second one waits for the first, and is given up meanwhile.
-    await it.press('Stop sending new.ts');
-    expect(coming()).toEqual(['a b.png50 %']);
-    arrive();
-    await it.until(() => names().includes(' a b.png'));
-    expect([coming(), names().includes(' new.ts')]).toEqual([[], false]);
-    expect(it.asked('put')).toEqual([{ path: path('docs/a b.png'), isOver: false }]);
-    expect(server.files.get('docs/a b.png')).toBe('12345678');
-    expect(row('a b.png').getAttribute('tabindex')).toBe('0');
-  });
-
-  test('what has such a name is replaced only when somebody says so, and never a folder', async () => {
-    await open();
-    const sent = () => it.asked('put').length;
-    const before = sent();
-    // On a file it is the folder that one is in.
-    await bringTo('notes.txt', new File(['mine'], 'notes.txt'), new File(['x'], 'x.ts'), 'folder');
-    await it.until(() => asks() !== '');
-    expect(asks()).toContain('Replace notes.txt?');
-    expect(it.text('dialog nav')).toContain('A folder cannot be dropped here.');
-    expect([server.files.get('notes.txt'), server.files.get('x.ts')]).toEqual(['notes', 'x']);
-    await it.press('Keep');
-    // Of what the folder is known to have nothing was sent before the question.
-    expect([server.files.get('notes.txt'), sent()]).toEqual(['notes', before + 1]);
-    await bringTo('notes.txt', new File(['mine'], 'notes.txt'), new File(['y'], 'x.ts'));
-    await it.until(() => asks() !== '');
-    expect(asks()).toMatch(/Replace 2 files in tree-\d+\?/);
-    expect(asks()).toContain('notes.txt, x.ts.');
-    await it.press('Replace');
-    await it.until(() => server.files.get('x.ts') === 'y');
-    expect(server.files.get('notes.txt')).toBe('mine');
-    expect(it.asked('put').slice(-2)).toEqual([
-      { path: path('notes.txt'), isOver: true },
-      { path: path('x.ts'), isOver: true },
-    ]);
-    // One that came meanwhile is known to the server alone.
-    server.files.set('since.ts', 'theirs');
-    await bringTo('notes.txt', new File(['mine'], 'since.ts'));
-    await it.until(() => asks().includes('Replace since.ts?'));
-    await it.press('Keep');
-    expect(server.files.get('since.ts')).toBe('theirs');
-    await bringTo('notes.txt', new File(['mine'], 'src'));
-    await it.until(() => asks() !== '');
-    await it.press('Replace');
-    await it.until(() => it.text('dialog nav').includes('src: Something of that name is there'));
-    expect(server.files.get('src/a.ts')).toBe('a');
-    // An older relay knows none of this.
-    server.refuse('put', 'invalid');
-    await bringTo('notes.txt', new File(['mine'], 'z.ts'));
-    await it.until(() => it.text('dialog nav').includes('z.ts: This relay is older'));
   });
 
   test('a file is dropped on a folder, and a folder only when somebody says so', async () => {

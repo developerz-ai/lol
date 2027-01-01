@@ -137,8 +137,9 @@ test.each(calls)('%s reaches nothing of another member', async (call, attack) =>
 
   // And what happens on Ann's box is told to Ann alone.
   host.tell(1, 'asking');
-  host.events.box(host.box());
+  host.events.box({ ...host.box(), country: 'DE' });
   await ann.until(() => ann.pushes.length === 2);
+  expect(JSON.stringify(ann.pushes)).toContain('"country":"DE"');
   expect(JSON.stringify(mallory.pushes)).not.toContain(added.id);
 });
 
@@ -259,10 +260,19 @@ test('nor does a file go to a folder of somebody else’s server', async () => {
   // The same file to the end: another path is another one.
   expect((await send(1, '/w/c', `at=2&id=${first.id}`)).error.code).toBe('not_found');
   expect((await send(1, '/w/a b', `at=2&id=${first.id}`)).path).toBe('/w/a b');
-  const over = await send(1, '/w/c', 'at=0&over=1');
-  expect((await send(1, '/w/c', `at=2&over=1&id=${over.id}`)).path).toBe('/w/c');
+  // It takes the place of a file only when it says so, and says of which.
+  for (const [at, more] of [
+    ['/w/c', 'over=1&seen=1-2-3'],
+    ['/w/d', 'over=0&seen=1-2-3'],
+    ['/w/e', 'seen=1-2-3'],
+  ] as const) {
+    const begun = await send(1, at, `at=0&${more}`);
+    expect((await send(1, at, `at=2&${more}&id=${begun.id}`)).path).toBe(at);
+  }
   expect(world.ssh.at(id).calls.slice(before)).toEqual([
-    'files.put "/w/a b" 4 4 false',
-    'files.put "/w/c" 4 4 true',
+    'files.put "/w/a b" 4 4',
+    'files.put "/w/c" 4 4 "1-2-3"',
+    'files.put "/w/d" 4 4',
+    'files.put "/w/e" 4 4',
   ]);
 });

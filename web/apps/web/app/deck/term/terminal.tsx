@@ -29,7 +29,6 @@ import type { Early } from './early';
 import { EarlyKeys } from './early-keys';
 import { chosenFont, keepFont } from './font';
 import { KeyBar } from './key-bar';
-import { onCovered } from './keyboard';
 import { nextSticky, type Sticky, spent, withCtrl } from './keys';
 import { type LiveTerminal, type Owner, openLive } from './live';
 import { usePool } from './pool';
@@ -213,9 +212,6 @@ export function Terminal(props: TerminalProps): JSX.Element {
         if (props.shown) attached.claim();
       }),
       onHand(frame, () => attached.here()),
-      onCovered(frame, visualViewport, (pixels) => {
-        frame.style.setProperty('--term-covered', `${pixels}px`);
-      }),
     );
     attached.way(online());
     give(props.early.take(session));

@@ -143,7 +143,7 @@ export function ArrivalLine(props: {
   const t = useT();
   const name = untrack(() => shownName(`/${props.of.name}`));
   const part = (): number =>
-    props.of.size === 0 ? 0 : Math.floor((props.of.sent / props.of.size) * 100);
+    props.of.size === 0 ? 0 : Math.floor((props.of.sent() / props.of.size) * 100);
   return (
     // biome-ignore lint/a11y/useFocusableInteractive: it is no file yet; its button has the keys
     <div

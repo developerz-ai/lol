@@ -2,6 +2,7 @@
 # with the new text on stdin. Every answer begins with a line, or a NUL ends each part of it.
 # 3: not there. 4: not allowed. 6: too large. 11: it is not what was read before.
 export LC_ALL=C # the relay reads what went wrong
+rights() { stat -c %u-%g-%a -- "$1"; }
 stamp() { local sum; sum=$(sha256sum <"$1") && printf %s "${sum%% *}"; }
 
 case $1 in
@@ -42,8 +43,9 @@ case $1 in
     [[ $now == "$3" ]] || exit 11
     # In one step, as long as the new file can be all that the old one is: its owner, its group and
     # its rights, those beyond the usual ones too, and no other name leads to that one. Else into the
-    # file itself, which keeps them.
-    if [[ $(stat -c %h "$to") == 1 ]] && cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
+    # file itself, which keeps them. Who may not give a file away hears nothing of it from `cp`.
+    if [[ $(stat -c %h "$to") == 1 ]] && cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null &&
+      [[ $(rights "$part") == "$(rights "$to")" ]]; then
       mv -fT -- "$part" "$to" || exit 1
     else
       cat -- "$to" >"$old" || exit 1

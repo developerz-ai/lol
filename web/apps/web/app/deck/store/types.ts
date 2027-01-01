@@ -178,13 +178,15 @@ export interface Deck {
   upload(session: DeckId, file: File, options?: Sending): Promise<string>;
   /**
    * Puts a file of this device at a path of a server, with the folders on the way; answers where it
-   * was written. Rejects with `exists` when something has that name, unless it is a file and `isOver`.
+   * was written. Rejects with `exists` when something has that name. With `seen`, the stamp that
+   * `files.bytes` gave for the file there, it takes the place of that one, and rejects with `changed`
+   * once it is another.
    */
   put(
     box: DeckId,
     path: string,
     file: File,
-    options?: Sending & { readonly isOver?: boolean | undefined },
+    options?: Sending & { readonly seen?: string | undefined },
   ): Promise<string>;
 
   /** Ticks every second while the page is visible: ages and countdowns read it. */

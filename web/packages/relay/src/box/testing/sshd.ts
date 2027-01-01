@@ -58,6 +58,12 @@ const NOT_HERE = [
   ...['systemctl', 'systemd-run', 'journalctl', 'fallocate', 'mkswap', 'swapon', 'earlyoom'],
 ];
 
+/** No test leaves this machine: what it loads from is a file. */
+const CURL = `#!/bin/sh
+case "$*" in *file://*) PATH=/usr/local/bin:/usr/bin:/bin exec curl "$@" ;; esac
+exit 6
+`;
+
 const left = new Set<() => Promise<void>>();
 
 /**
@@ -110,6 +116,7 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
   for (const name of NOT_HERE) {
     await writeFile(join(home, 'bin', name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   }
+  await writeFile(join(home, 'bin', 'curl'), CURL, { mode: 0o755 });
   const pair = utils.generateKeyPairSync('ed25519');
   const parsed = utils.parseKey(pair.public);
   if (parsed instanceof Error) throw parsed;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
-import { type LinkEvent, UPLOAD_PART_BYTES } from '@web/protocol';
+import type { LinkEvent } from '@web/protocol';
 import { ADA, aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
 import { aBox, aSession, settle } from '../../../test/relay';
 import type { Hub } from './hub';
@@ -9,7 +9,6 @@ import type { Deck, HubRelay } from './types';
 mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
 const { flush } = await import('solid-js');
 const { createDeck, hostOf } = await import('./deck');
-const { relayError } = await import('./error');
 
 const { open, stopAll } = deckOver(createDeck, flush);
 afterEach(stopAll);
@@ -149,6 +148,27 @@ describe('looking and not looking', () => {
     await deck.askHub();
     flush();
     expect([deck.ready(), deck.hubWhy()]).toEqual([true, undefined]);
+  });
+
+  test('asked by hand while it is asked by itself, the hub answers both at once', async () => {
+    const world = aHub([]);
+    const starts: { resolve(): void; reject(why: Error): void }[] = [];
+    const start: Hub['start'] = () => {
+      const held = Promise.withResolvers<void>();
+      starts.push(held);
+      return held.promise.then(() => world.hub.start());
+    };
+    const { deck } = open({ ...world, hub: { ...world.hub, start } });
+    const byHand = deck.askHub();
+    expect(starts).toHaveLength(1);
+    starts[0]?.reject(new RangeError('no answer'));
+    await byHand;
+    expect(deck.hubWhy()?.code).toBe('no_hub');
+    const again = [deck.askHub(), deck.askHub()];
+    starts[1]?.resolve();
+    await Promise.all(again);
+    flush();
+    expect([starts.length, deck.hubWhy()]).toEqual([2, undefined]);
   });
 
   test('a session on a relay that is not there fails in words', () => {
@@ -457,34 +477,18 @@ describe('relays come and go', () => {
     expect(host.posted[0]?.token).toBe('t');
   });
 
-  test('a file goes to a path of a server, and a relay that knows none of that says so', async () => {
+  test('a file goes to a path of a server, and over another one only with the stamp of that', async () => {
     const { deck, host } = open();
     await settle();
     const file = new File(['abc'], 'a.png');
     host.onPost = () => ({ id: 'u', at: 3, path: '/w/a b.png' });
-    expect(await deck.put('home/b1', '/w/a b.png', file, { isOver: true })).toBe('/w/a b.png');
-    const { searchParams } = host.posted[0]?.url ?? new URL('https://none.example.com');
-    expect(Object.fromEntries(searchParams)).toEqual({
-      ...{ box: 'b1', path: '/w/a b.png', over: '1', size: '3', at: '0' },
-    });
-    // It looks for the session this is for.
-    const gone = relayError({ code: 'not_found', message: 'This session is gone.' });
-    host.onPost = () => {
-      throw gone;
-    };
-    expect(await why(deck.put('home/b1', '/w/a', file))).toBe('invalid');
-    // Once it has taken a part, that is what it says.
-    const large = new File([new Uint8Array(UPLOAD_PART_BYTES + 1)], 'large');
-    let parts = 0;
-    host.onPost = () => {
-      parts += 1;
-      if (parts > 1) throw gone;
-      return { id: 'u', at: UPLOAD_PART_BYTES, path: null };
-    };
-    expect(await why(deck.put('home/b1', '/w/large', large))).toBe('not_found');
-    expect(
-      Object.keys(Object.fromEntries(host.posted.at(-1)?.url.searchParams ?? [])),
-    ).not.toContain('over');
+    const sent = { box: 'b1', path: '/w/a b.png', size: '3', at: '0' };
+    expect(await deck.put('home/b1', '/w/a b.png', file)).toBe('/w/a b.png');
+    await deck.put('home/b1', '/w/a b.png', file, { seen: '1-2-3' });
+    expect(host.posted.map(({ url }) => Object.fromEntries(url.searchParams))).toEqual([
+      sent,
+      { ...sent, over: '1', seen: '1-2-3' },
+    ]);
   });
 });
 

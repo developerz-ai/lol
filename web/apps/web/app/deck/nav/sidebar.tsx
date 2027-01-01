@@ -232,7 +232,7 @@ function Waiting(): JSX.Element {
 }
 
 /** The one way to the sheet of keys for a hand that does not know of it; a finger has no keys. */
-function KeysButton(): JSX.Element {
+export function KeysButton(): JSX.Element {
   const t = useT();
   const nav = useNav();
   return (

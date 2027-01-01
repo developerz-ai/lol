@@ -105,6 +105,10 @@ const care = row<Care>(
   },
 );
 
+/** What is no such two letters would be drawn as something else than a flag. */
+const country: Fit<string> = (value) =>
+  typeof value === 'string' && /^[A-Z]{2}$/.test(value) ? value : undefined;
+
 const step = row<Step>(
   {
     id: oneOf('connect', 'system', 'memory', 'lol', 'providers', 'github', 'workspace'),
@@ -130,6 +134,7 @@ export const box = row<Box>(
     why: problem,
     recent: list(row<Pick<Dir, 'path' | 'name'>>({ path: text, name: called }, {})),
     oldKeyUntil: moment,
+    country,
     vitals,
     facts: row<Facts>(
       {

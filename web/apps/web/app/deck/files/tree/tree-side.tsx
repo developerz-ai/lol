@@ -86,7 +86,13 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
     setWhy(undefined);
     work.catch(fail);
   };
+  /** One after the other: a file can be there, and its name taken, while something else is asked. */
+  const waiting: Question[] = [];
   const ask = (next: Question): void => {
+    if (untrack(question) !== undefined) {
+      waiting.push(next);
+      return;
+    }
     // What was said of the others that were dropped with it stays.
     if (next.ask !== 'replace') setWhy(undefined);
     over(true);
@@ -106,35 +112,50 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
     if (item.kind === 'dir') ask({ ask: 'move', path: item.path, to });
     else dared(deeds.move(item.path, to));
   };
-  /** Files of this device into this folder. What has such a name already is asked about, all at once. */
-  const bring = async (files: readonly File[], dir: string, isOver = false): Promise<void> => {
+  /**
+   * A file of this device into this folder, in place of the one that they have `seen` there. Answers
+   * with what has its name and nobody has said may go: that is never replaced.
+   */
+  const bringOne = async (
+    dir: string,
+    file: File,
+    seen: string | undefined,
+  ): Promise<string | undefined> => {
+    const path = inFolder(dir, file.name);
+    const say = (code: string, message: string): undefined => {
+      setWhy({ code, message: `${shownName(`/${file.name}`)}: ${message}` });
+    };
+    if (targetOf(dir, file.name) !== path) return say('invalid_name', t('tree.name.bad'));
+    const there = untrack(() => model.itemAt(path));
+    try {
+      // Seen in the tree: whoever says no has not waited for all of it to be sent.
+      const isTaken = seen === undefined && there?.kind === 'file' && !there.isGone;
+      const taken = isTaken ? await deeds.seenAt(path) : undefined;
+      if (taken !== undefined) return taken;
+      await model.bring(dir, file, seen);
+      return undefined;
+    } catch (error) {
+      const problem = problemOf(error);
+      const isOther = problem.code === 'exists' || problem.code === 'changed';
+      const taken = isOther ? await deeds.seenAt(path).catch(() => undefined) : undefined;
+      return taken ?? say(problem.code, words(problem));
+    }
+  };
+  /** What has such a name already is asked about, all at once; and again what is another by then. */
+  const bring = async (
+    files: readonly File[],
+    dir: string,
+    seen?: ReadonlyMap<File, string>,
+  ): Promise<void> => {
     setWhy(undefined);
-    const taken: File[] = [];
+    const all = new Map<File, string>();
     await Promise.all(
       files.map(async (file) => {
-        if (targetOf(dir, file.name) !== inFolder(dir, file.name)) {
-          const message = `${shownName(`/${file.name}`)}: ${t('tree.name.bad')}`;
-          setWhy({ code: 'invalid_name', message });
-          return;
-        }
-        // Seen in the tree: whoever says no has not waited for all of it to be sent.
-        const there = untrack(() => model.itemAt(inFolder(dir, file.name)));
-        if (!isOver && there?.kind === 'file' && !there.isGone) {
-          taken.push(file);
-          return;
-        }
-        try {
-          await model.bring(dir, file, isOver);
-        } catch (error) {
-          const problem = problemOf(error);
-          if (isOver || problem.code !== 'exists') {
-            const name = shownName(`/${file.name}`);
-            setWhy({ code: problem.code, message: `${name}: ${words(problem)}` });
-          } else taken.push(file);
-        }
+        const taken = await bringOne(dir, file, seen?.get(file));
+        if (taken !== undefined) all.set(file, taken);
       }),
     );
-    if (taken.length > 0) ask({ ask: 'replace', path: dir, files: taken });
+    if (all.size > 0) ask({ ask: 'replace', path: dir, files: all, isAgain: seen !== undefined });
   };
   /** Of a file in a repository: git says something else of it than when they were asked. */
   const isWrittenSince = (asked: ToDelete, now: ChangedFile | undefined): boolean =>
@@ -169,9 +190,10 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
   const answered = async (asked: Question): Promise<void> => {
     if (asked.ask === 'move') await deeds.move(asked.path, asked.to);
     // How far it is stands in the tree, and not under the question.
-    else if (asked.ask === 'replace') void bring(asked.files, asked.path, true);
+    else if (asked.ask === 'replace') void bring([...asked.files.keys()], asked.path, asked.files);
     else next = await remove(asked);
   };
+  const foldAll: Entry = { label: t('tree.foldAll'), onSelect: model.foldAll };
   const entriesOfTop = (): readonly (readonly Entry[])[] => {
     const dir = untrack(state.dir);
     return [
@@ -179,7 +201,7 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
         { label: t('tree.newFile'), keys: 'newFile', onSelect: () => begin('file', dir) },
         { label: t('tree.newFolder'), onSelect: () => begin('dir', dir) },
       ],
-      [{ label: t('tree.foldAll'), onSelect: model.foldAll }],
+      [foldAll],
     ];
   };
   const entriesOf = (item: Item): readonly (readonly Entry[])[] => {
@@ -222,6 +244,7 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
           : [{ label: t('tree.copyShort'), onSelect: () => copy(inRepo) } as const]),
       ],
       leading,
+      kind === 'dir' ? [foldAll] : [],
       change === undefined
         ? []
         : [
@@ -353,7 +376,7 @@ export function TreeSide(props: TreeSideProps): JSX.Element {
             dir={state.dir()}
             onYes={() => answered(asked)}
             onClose={() => {
-              const then = next;
+              const then = next ?? waiting.shift();
               next = undefined;
               setQuestion(then);
               if (then !== undefined) return;

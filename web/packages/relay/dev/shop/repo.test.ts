@@ -75,13 +75,17 @@ test('a folder that holds an empty one alone is one, and a file that is brought 
   const files = scripted();
   await files.make(`${ROOT}/tmp/inner`, 'dir');
   expect((await files.list(`${ROOT}/tmp`)).entries.map(({ name }) => name)).toEqual(['inner']);
-  const put = (text: string, isOver: boolean) =>
-    files.put(`${ROOT}/tmp/inner/a.txt`, new Blob([text]).stream(), text.length, isOver);
-  await put('one', false);
-  expect(await code(put('two', false))).toBe('exists');
-  await put('three', true);
+  const put = (text: string, seen?: string) =>
+    files.put(`${ROOT}/tmp/inner/a.txt`, new Blob([text]).stream(), text.length, seen);
+  const seen = async () =>
+    (await files.bytes(`${ROOT}/tmp/inner/a.txt`, { at: 0, length: 0 })).stamp;
+  await put('one');
+  expect(await code(put('two'))).toBe('exists');
+  const was = await seen();
+  await put('three', was);
   expect((await files.read(`${ROOT}/tmp/inner/a.txt`)).text).toBe('three');
-  expect(await code(files.put(`${ROOT}/src`, new Blob(['x']).stream(), 1, true))).toBe('exists');
+  expect(await code(put('four', was))).toBe('changed');
+  expect(await code(files.put(`${ROOT}/src`, new Blob(['x']).stream(), 1, was))).toBe('exists');
 });
 
 test('it refuses what a server would, and nothing goes', async () => {

@@ -11,11 +11,14 @@ import { inView } from '../nav/new-terminal';
 import { useDeck } from '../store/context';
 import { IconButton } from './button';
 import { Count } from './count';
+import { Flag } from './flag';
 import styles from './header.module.scss';
 import { useT } from './text';
 
 export interface PageHeaderProps {
   readonly title: string;
+  /** Of a server: its country. */
+  readonly country?: string | undefined;
   /** Beside the title: the state, the box. */
   readonly sub?: JSX.Element | undefined;
   readonly actions?: JSX.Element | undefined;
@@ -50,9 +53,15 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
         <BackButton />
       </Show>
       <div class={styles.words}>
-        <h1 class={styles.title}>{props.title}</h1>
+        <h1 class={styles.title}>
+          <Flag of={props.country} />
+          {props.title}
+        </h1>
         <button type="button" class={styles.switch} onClick={() => nav.open({ name: 'side' })}>
-          <span class={styles.title}>{props.title}</span>
+          <span class={styles.title}>
+            <Flag of={props.country} />
+            {props.title}
+          </span>
           <Icon glyph={iconChevronsUpDown} class={styles.arrows} />
           <Count of={elsewhere()} />
           {/* After what stands there: by that it is called when somebody says what to press. */}

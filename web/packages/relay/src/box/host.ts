@@ -1,20 +1,10 @@
 // One box of one member: its connection, its probe, its setup, its sessions, all behind `BoxHost`.
-import type {
-  Box,
-  BoxState,
-  Dir,
-  Facts,
-  Problem,
-  Reclaim,
-  Session,
-  Step,
-  Vitals,
-} from '@web/protocol';
+import type { Box, BoxState, Dir, Problem, Reclaim, Session, Step, Vitals } from '@web/protocol';
 import { problemIn } from '../problem';
+import { About } from './about';
 import { distrust, letIn, prove, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
-import { readFacts } from './facts';
 import { type Files, filesOf } from './files';
 import { cloneRepo, listDirs, putFile } from './folders';
 import { Follows } from './follows';
@@ -49,7 +39,6 @@ const AGAIN_MS = 1000;
 const SILENT_MS = 90_000;
 
 const HOST_KEY = 'hostkey';
-const FACTS = 'facts';
 
 export interface HostOptions extends LineOptions, StepsOptions {
   readonly againMs?: number;
@@ -69,6 +58,7 @@ export class Host implements BoxHost {
   readonly #listDirs: () => Promise<readonly Dir[]>;
   readonly #measure: () => Promise<readonly Reclaim[]>;
   readonly #sessions: Sessions;
+  readonly #about: About;
   readonly #keeper: Keeper;
   readonly #steps: Steps;
   readonly #againMs: number;
@@ -76,7 +66,6 @@ export class Host implements BoxHost {
   #spec: BoxSpec;
   #state: BoxState = 'connecting';
   #why: Problem | undefined;
-  #facts: Facts | undefined;
   #vitals: Vitals | undefined;
   #told = '';
   #watched = false;
@@ -100,8 +89,6 @@ export class Host implements BoxHost {
     this.#silentMs = options.silentMs ?? SILENT_MS;
     this.#ready.promise.catch(() => undefined);
     const { notes } = env;
-    const facts = notes.get(FACTS);
-    if (facts !== null) this.#facts = JSON.parse(facts) as Facts;
     this.#recent = new Recent(notes);
     this.#line = new Line(
       {
@@ -119,6 +106,12 @@ export class Host implements BoxHost {
       },
       options,
     );
+    this.#about = new About({
+      line: this.#line,
+      notes,
+      host: () => this.#spec.host,
+      changed: () => this.#tell(),
+    });
     this.#share = shareOf(env.member);
     this.#follows = new Follows(this.#line, this.#share, this.#againMs);
     this.#reader = {
@@ -142,7 +135,7 @@ export class Host implements BoxHost {
       line: this.#line,
       notes,
       // Until it is known no load is too much.
-      cores: () => this.#facts?.cores ?? Number.POSITIVE_INFINITY,
+      cores: () => this.#about.facts?.cores ?? Number.POSITIVE_INFINITY,
       changed: () => this.#tell(),
       cleaned: () => this.#probe?.all(),
     });
@@ -162,7 +155,7 @@ export class Host implements BoxHost {
       ...this.#spec,
       state: this.#state,
       ...(this.#why === undefined ? {} : { why: this.#why }),
-      ...(this.#facts === undefined ? {} : { facts: this.#facts }),
+      ...this.#about.shown(),
       ...(this.#vitals === undefined ? {} : { vitals: this.#vitals }),
       recent: this.#recent.list(),
       setup: this.#steps.list(),
@@ -278,6 +271,7 @@ export class Host implements BoxHost {
     }
     if (turn !== this.#turn) return;
     this.#become('online', 'done');
+    void this.#about.locate();
     if (this.#steps.get('lol').state !== 'failed') this.#sessions.settled();
     clearTimeout(this.#lolAgain);
     this.#lolAgain = setTimeout(() => {
@@ -287,12 +281,8 @@ export class Host implements BoxHost {
     }, this.#steps.lolDueIn());
   }
 
-  async #learn(turn: number): Promise<void> {
-    const facts = await readFacts(this.#line);
-    if (turn !== this.#turn) return;
-    this.#facts = facts;
-    this.#env.notes.set(FACTS, JSON.stringify(facts));
-    this.#tell();
+  #learn(turn: number): Promise<void> {
+    return this.#about.learn(() => turn === this.#turn);
   }
 
   /** A script that hangs keeps its place in the connection, so all of that goes and comes anew. */
@@ -397,7 +387,7 @@ export class Host implements BoxHost {
   }
 
   async githubToken(): Promise<string | null> {
-    return this.#line.up && this.#facts?.gh ? readToken(this.#line) : null;
+    return this.#line.up && this.#about.facts?.gh ? readToken(this.#line) : null;
   }
 
   async dirs(): Promise<readonly Dir[]> {

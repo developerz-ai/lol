@@ -139,7 +139,7 @@ Installed, it is one window: a tapped message and a second press on its icon go 
 
 ## Parts
 
-In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu`, `Keys` (by what it does, never spelled out: `keys-of.ts`) · `Splitter` (the edge of a sidebar), `Part` (`app/deck/aside/`: a part of the right one, which folds) · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
+In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu`, `Keys` (by what it does, never spelled out: `keys-of.ts`) · `Splitter` (the edge of a sidebar), `Part` (`app/deck/aside/`: a part of the right one, which folds) · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `Flag` (a server's country, before its name wherever the server itself is listed), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
 
 They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does at least as much for a keyboard and a screen reader. A class of ours on a part of the kit goes through `t.on-kit`: the kit's sheets come after ours and weigh the same.
 

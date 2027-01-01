@@ -93,6 +93,13 @@ describeStage('side-phone', (it) => {
     await it.arrives({ at: 'session', session: HERE });
   });
 
+  test('a window that is narrow shows the keys from here, as there is no sidebar', async () => {
+    it.stage().nav.open({ name: 'side' });
+    await it.until(() => rows().length > 0);
+    await it.press('Keys');
+    await it.until(() => it.stage().nav.sheet()?.name === 'keys');
+  });
+
   test('its field leads to the search, and a server starts work from here', async () => {
     it.stage().nav.open({ name: 'side' });
     await it.until(() => rows().length > 0);

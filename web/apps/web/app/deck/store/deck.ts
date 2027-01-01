@@ -147,7 +147,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     const left = new Set<string>();
     /** Calls off the next try of a hub that did not answer; `undefined` while none waits. */
     let hubLater: (() => void) | undefined;
-    const begin = async (): Promise<void> => {
+    const ask = async (): Promise<void> => {
       hubLater?.();
       hubLater = undefined;
       const asked = all;
@@ -155,7 +155,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         const start = await hub.start();
         if (stopped) return;
         // Somebody joined, renamed or left a relay meanwhile: this answer is from before that.
-        if (all !== asked) return await begin();
+        if (all !== asked) return await ask();
         const listed = start.relays.filter(({ id }) => !left.has(id));
         const mine = kept?.me.uid === start.me.uid ? kept : undefined;
         const owner = who ?? kept?.me;
@@ -194,6 +194,14 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         ready.write(true);
         hubLater = host.later(() => void begin(), HUB_AGAIN_MS);
       }
+    };
+    let asking: Promise<void> | undefined;
+    /** One at a time: a try that fails late would say that it is away after another one has it. */
+    const begin = (): Promise<void> => {
+      asking ??= ask().finally(() => {
+        asking = undefined;
+      });
+      return asking;
     };
     for (const relay of all) relay.connection.start();
     void begin();
@@ -433,23 +441,10 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       terminal: (session, size, sink) => sure(session).terminals.add(session, size, sink),
       upload: (session, file, options) =>
         send(session, { session: wireId(session), name: file.name }, file, options),
-      put: async (box, path, file, options) => {
-        let isTaken = false;
-        const to = { box: wireId(box), path, ...(options?.isOver === true && { over: '1' }) };
-        try {
-          return await send(box, to, file, {
-            ...options,
-            onProgress: (sent) => {
-              isTaken = true;
-              options?.onProgress?.(sent);
-            },
-          });
-        } catch (error) {
-          const problem = problemOf(error);
-          // A relay of before 1.18 knows of files for a session alone, and looks for that.
-          if (isTaken || problem.code !== 'not_found') throw error;
-          throw relayError({ ...problem, code: 'invalid' });
-        }
+      put: (box, path, file, options) => {
+        const seen = options?.seen;
+        const over = seen === undefined ? {} : { over: '1', seen };
+        return send(box, { box: wireId(box), path, ...over }, file, options);
       },
       now: now.read,
       forget,

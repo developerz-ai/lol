@@ -61,7 +61,7 @@ export interface TreeOf {
   readonly marks: Marks;
   readonly files?: ReadonlyMap<string, ChangedFile> | undefined;
   readonly field?: FieldAt | undefined;
-  readonly arrivals?: readonly Arrival[] | undefined;
+  readonly arrivals?: ReadonlyMap<string, readonly Arrival[]> | undefined;
 }
 
 const NOTHING = { entries: [], more: false } as const;
@@ -101,7 +101,7 @@ export const shownIn = (tree: TreeOf, before?: Shown): Shown => {
     if (why !== undefined && !isGone) add({ kind: 'trouble', dir, level, why });
     const isJoined = field?.dir === dir && field.path === undefined;
     if (isJoined) add({ kind: 'field', dir, level });
-    const coming = tree.arrivals?.filter((each) => each.dir === dir) ?? [];
+    const coming = tree.arrivals?.get(dir) ?? [];
     for (const each of coming) add({ kind: 'arrival', dir, level, of: each });
     const own = inside(dir, isGone);
     const [only] = own;

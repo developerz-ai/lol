@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test';
 import { FakeHost } from '../../../test/relay';
 import { keepDraft } from '../files/drafts';
+import { relayError } from '../store/error';
+import { upload } from '../store/upload';
 import { ASK_EVERY_MS, JUST_CAME_MS, nothingOpen, staysNewest, UNSEEN_MS } from './newest';
 
 const setup = (controller: unknown = {}) => {
@@ -170,4 +172,28 @@ test('a sheet, a question, or a file that is not saved keeps the page as it is',
     field('ls', { class: 'xterm-helper-textarea' }),
   ];
   expect(nothingOpen(undefined, page(null, others))).toBe(true);
+});
+
+test('a file on its way to a task keeps the page too, until it is there or was refused', async () => {
+  const page = { querySelector: () => null, querySelectorAll: () => [] } as never;
+  const host = new FakeHost();
+  const [one, two] = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+  host.onPost = (url) => (url.searchParams.get('name') === 'one' ? one : two).promise;
+  const send = (name: string): Promise<string> =>
+    upload({
+      address: 'https://relay.example.com',
+      to: { session: 's1', name },
+      file: new File(['abc'], 'a.png'),
+      token: async () => 'secret',
+      host,
+      words: (code) => ({ code, message: code }),
+    });
+  const all = [send('one'), send('two')];
+  expect(nothingOpen(undefined, page)).toBe(false);
+  one.resolve({ id: 'u', at: 3, path: 'tmp/a.png' });
+  expect(await all[0]).toBe('tmp/a.png');
+  expect(nothingOpen(undefined, page)).toBe(false);
+  two.reject(relayError({ code: 'not_found', message: 'This session is gone.' }));
+  await expect(all[1]).rejects.toThrow('This session is gone.');
+  expect(nothingOpen(undefined, page)).toBe(true);
 });

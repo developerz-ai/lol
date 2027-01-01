@@ -133,7 +133,7 @@ test('a backup is a store of its own, and is made again under the same name', as
   expect((await command('backup', copy)).code).toBe(0);
   expect((await command('backup', copy)).code).toBe(0);
   writeFileSync(join(data, 'secret'), SECRET);
-  expect(command('backup', join(data, 'secret'))).rejects.toThrow('no copy of a relay');
+  await expect(command('backup', join(data, 'secret'))).rejects.toThrow('is no copy of this relay');
   store.close();
   const restored = Store.open(copy, SECRET);
   expect(restored.of('gh:1').key()).toEqual(key);

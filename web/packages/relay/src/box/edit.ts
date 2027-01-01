@@ -16,14 +16,15 @@ export interface Edit {
   delete(path: string, kind: 'file' | 'dir', seen?: number): Promise<void>;
   /**
    * A file from elsewhere, and the folders on the way: refused with `exists` when something has that
-   * name, unless it is a file and `isOver`. Answers where it was written. `size` is known before: the
-   * parts go on as they come, and a file that was cut off is none.
+   * name. With `seen`, the stamp that `files.bytes` gave for the file there, it takes the place of that
+   * one, and is refused with `changed` once it is another. Answers where it was written. `size` is
+   * known before: the parts go on as they come, and a file that was cut off is none.
    */
   put(
     path: string,
     body: ReadableStream<Uint8Array>,
     size: number,
-    isOver: boolean,
+    seen?: string,
   ): Promise<{ readonly path: string }>;
 }
 
@@ -31,6 +32,9 @@ export interface Edit {
 const DELETE_MS = 5 * 60_000;
 /** A phone sends slowly; one that stops altogether is let go by the relay before. */
 const PUT_MS = 60 * 60_000;
+
+/** As `bytes.sh` writes it. */
+const STAMP = /^\d+-\d+-[\d.-]+$/;
 
 /** Without a slash at its end: of a link that would be what it leads to. Two are as one. */
 const plain = (path: string): string =>
@@ -58,11 +62,14 @@ export const editOf = (line: Runs, long: Runs = line): Edit => {
     delete: async (path, kind, seen) => {
       await run(['delete', kind, plain(path), String(seen ?? '')], { timeoutMs: DELETE_MS });
     },
-    put: async (path, body, size, isOver) => {
+    put: async (path, body, size, seen) => {
       if (size > MAX_UPLOAD_BYTES) {
         throw refuse('too_big', `A file can have ${MAX_UPLOAD_BYTES / 1024 / 1024} MB at most.`);
       }
-      const args = ['put', fresh(path), String(size), isOver ? 'over' : ''];
+      if (seen !== undefined && !STAMP.test(seen)) {
+        throw refuse('invalid', 'This does not say which file it is to take the place of.');
+      }
+      const args = ['put', fresh(path), String(size), seen ?? ''];
       return { path: await receive(args, { input: body, timeoutMs: PUT_MS }) };
     },
   };

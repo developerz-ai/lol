@@ -67,6 +67,10 @@ export const scriptedFiles = (
     if (held === undefined) throw refuse('not_found', 'It is not there any more.');
     return held;
   };
+  const versionOf = async (path: string): Promise<string> => {
+    const { repo, name } = at(path);
+    return `1-${(await bytesOf(there(path))).length}-${repo.timeOf(name) ?? 0}`;
+  };
   /** One thing in a repository, and not the repository or something above it. */
   const one = (path: string): ReturnType<typeof at> => {
     const place = at(path);
@@ -111,10 +115,12 @@ export const scriptedFiles = (
       const { repo, name } = at(path);
       repo.make(name, kind);
     },
-    put: async (path, body, _size, isOver) => {
+    put: async (path, body, _size, seen) => {
       const { repo, name } = at(path);
-      if (repo.get(name) === undefined || !isOver) repo.make(name, 'file');
       const bytes = await new Response(body).bytes();
+      const held = repo.get(name);
+      if (held === undefined || seen === undefined) repo.make(name, 'file');
+      else if ((await versionOf(path)) !== seen) throw notSeen();
       repo.set(name, async () => bytes);
       return { path };
     },
@@ -182,7 +188,7 @@ export const scriptedFiles = (
     bytes: async (path, { at: from, length }) => {
       const bytes = await bytesOf(there(path));
       const part = Buffer.from(bytes.subarray(from, from + length)).toString('base64');
-      return { bytes: part, size: bytes.length, stamp: `1-${bytes.length}` };
+      return { bytes: part, size: bytes.length, stamp: await versionOf(path) };
     },
     write: async (path, text, stamp) => {
       const { repo, name } = at(path);

@@ -6,6 +6,7 @@ import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, createUniqueId, For, Show } from 'solid-js';
 import { hostBeside } from '../parts/address';
 import { IconButton } from '../parts/button';
+import { Flag } from '../parts/flag';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -100,7 +101,10 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
           aria-current={here()}
         >
           <span class={styles.who}>
-            <span class={styles.called}>{name()}</span>{' '}
+            <span class={styles.called}>
+              <Flag of={box()?.country} />
+              {name()}
+            </span>{' '}
             <Show when={hostBeside(box())}>
               {(host) => <span class={styles.host}>{host()}</span>}
             </Show>

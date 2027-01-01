@@ -231,6 +231,8 @@ export const describeStage = (
     cancelIdleCallback: (id: ReturnType<typeof setImmediate>) => clearImmediate(id),
     innerWidth: 1000,
     innerHeight: 800,
+    // No keyboard comes up over it: a test that wants one brings its own.
+    visualViewport: null,
     ...begin.globals,
   };
   const island = { build: buildIslands, root, shell: '<p>…</p>', globals, timeoutMs: BUILD_MS };

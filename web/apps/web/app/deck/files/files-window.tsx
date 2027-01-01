@@ -172,7 +172,7 @@ function Files(props: FilesWindowProps): JSX.Element {
   /** The keyboard of a phone lies over the end of the list. */
   const watchCover = (element: HTMLElement): void => {
     const cover = (pixels: number): void => element.style.setProperty('--covered', `${pixels}px`);
-    uncover = onCovered(element, globalThis.visualViewport ?? null, cover);
+    uncover = onCovered(element, globalThis.visualViewport ?? null, globalThis, cover);
   };
   // Of the whole page: all that is marked with Ctrl+A begins at the title, above what is drawn here.
   onSettled(() => {

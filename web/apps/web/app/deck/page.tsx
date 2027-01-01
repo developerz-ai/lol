@@ -20,11 +20,12 @@ export const config = defineRoute({
   // one column or two, and an editor in the colours of 40 languages with marks for what is new
   // (decision 033, which decided this number anew). What somebody waits for is the first
   // picture, and `deck.test.ts` holds that: 100 kB gzip at most, nothing of the window in it.
-  // measured: 1206727 B (`bunx x build --target static`), 14 kB more than before: files that are
-  // dropped on a folder, the page without its site, one list for every key that is shown, the empty
-  // pane, large trees and changes in groups. Room: 0.6 kB. What comes after that takes something
-  // away first, or this number is decided anew.
-  budget: { js: '1179kb' },
+  // measured: 1208966 B (`bunx x build --target static`), 17 kB more than before: files that are
+  // dropped on a folder, and replace another only as it was seen; the page without its site, one
+  // list for every key that is shown, the empty pane, large trees and changes in groups; a phone's
+  // keyboard over the page; and the flag before a server's name, the owner’s wish. Room: 0.4 kB.
+  // What comes after that takes something away first, or this number is decided anew.
+  budget: { js: '1181kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),
