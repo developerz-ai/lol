@@ -709,6 +709,44 @@ TEST_CASE("run: Esc while the judge stream stalls ends the drive as cancelled", 
     CHECK(result.status == RunResult::Status::cancelled);
 }
 
+TEST_CASE("run: a judge whose verdict cannot be read is told why, and that once",
+          "[agent][judge]") {
+    constexpr std::string_view kBroken = R"({"verdict": "met" "gaps": []})";
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([&](const lol::provider::Request& asked) {
+        return FakeProvider::Reply(
+            say(asked.messages.size() == 1 ? std::string(kBroken) : verdict_json(true)));
+    });
+    const auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::met);
+    const auto asked = rig.judge_model.requests();
+    REQUIRE(asked.size() == 2);
+    REQUIRE(asked[1].messages.size() == 3);
+    CHECK(lol::provider::text_of(asked[1].messages[0]) ==
+          lol::provider::text_of(asked[0].messages[0]));
+    CHECK(asked[1].messages[1].role == lol::provider::Role::assistant);
+    CHECK(lol::provider::text_of(asked[1].messages[1]) == kBroken);
+    CHECK(last_text(asked[1]).contains("could not be read"));
+    CHECK(last_text(asked[1]).contains("\"gaps\": []}"));
+
+    // Another question is asked as if nothing had been.
+    FakeProvider model;
+    model.push(say(std::string(kBroken)));
+    model.push(say(verdict_json(true)));
+    run_co(
+        [](FakeProvider& m) -> asio::awaitable<void> {
+            Judge judge(m, "judge-model", std::string(kJudgePrompt));
+            // Not inside CHECK: it names its expression twice, and GCC 14 awaits it each time.
+            const auto broken = co_await judge.judge("goal", {"tests pass"}, Evidence{});
+            CHECK_FALSE(broken);
+            const auto another = co_await judge.judge("another", {"tests pass"}, Evidence{});
+            CHECK(another);
+        },
+        model);
+    CHECK(model.requests().back().messages.size() == 1);
+}
+
 TEST_CASE("judge: a verdict cut at max_tokens or failed is no verdict", "[agent][judge]") {
     for (auto stop : {lol::provider::StopReason::max_tokens, lol::provider::StopReason::error}) {
         FakeProvider model;

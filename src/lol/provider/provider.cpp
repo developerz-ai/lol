@@ -135,6 +135,45 @@ private:
     std::string last_{};
 };
 
+// A reply that says nothing while its server holds the line open with comments (`: keep-alive`) and
+// pings. Bytes come, so no idle limit ends it, and a run waited for ever on a gateway that had lost
+// its upstream.
+class Silence {
+public:
+    explicit Silence(const Request& request)
+        : most_(std::max<std::chrono::milliseconds>(
+                    detail::kFirstByte, std::chrono::seconds{request.max_tokens / kSlowest}) *
+                request.patience) {}
+
+    // At a piece of the body, with how many events were decoded so far. True: it is given up.
+    [[nodiscard]] bool too_long(std::int64_t events, SystemTime now) {
+        if (events != events_) {
+            events_ = events;
+            since_ = now;
+            pieces_ = 0;
+        }
+        return ++pieces_ > kFewestPieces && now - since_ > most_;
+    }
+
+    [[nodiscard]] std::chrono::milliseconds most() const { return most_; }
+
+private:
+    // Tokens a second. A long thought may be all pings: what Claude thinks is not shown unless
+    // asked for, and at `max` that has lasted five minutes for 35k tokens. Who gives up too early
+    // asks again and is billed again. So a thought may take as long as a slow vendor needs to fill
+    // the whole reply with it, and never less than is waited for a first byte. Should one take
+    // longer all the same, the router is more patient the next time (Request::patience).
+    static constexpr std::int64_t kSlowest = 30;
+    // In a silence as long as most_ more pieces than this have come, as net's idle limit is two
+    // minutes. Fewer: the clock was set, or it ran on while the machine slept.
+    static constexpr int kFewestPieces = 4;
+
+    std::chrono::milliseconds most_;
+    std::int64_t events_ = -1; // the first byte counts like an event
+    SystemTime since_{};
+    int pieces_ = 0; // since then
+};
+
 // Forwards to the caller and the assembler, and remembers what the router must know: whether
 // output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes or would
 // not end (then nothing more is forwarded and reading stops).
@@ -150,6 +189,7 @@ public:
         if (over_budget_ || endless_) {
             return;
         }
+        ++events_;
         bytes_ += payload_bytes(event);
         if (bytes_ > kMaxTurnBytes) {
             over_budget_ = true;
@@ -198,6 +238,9 @@ public:
 
     [[nodiscard]] bool output_started() const { return output_started_; }
 
+    // What the decoder made of the stream so far, empty deltas included.
+    [[nodiscard]] std::int64_t events() const { return events_; }
+
     [[nodiscard]] std::size_t bytes() const { return bytes_; }
 
     [[nodiscard]] bool over_budget() const { return over_budget_; }
@@ -243,6 +286,7 @@ private:
     bool over_budget_ = false;
     bool endless_ = false;
     Runaway runaway_;
+    std::int64_t events_ = 0;
     std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
     std::optional<Refusal> refusal_{};
@@ -257,12 +301,7 @@ constexpr std::size_t kHeadBytes = std::size_t{64} << 10U;
 
 // A payload a stream can end on: `[DONE]`, or whole JSON. Anything else was cut mid-line.
 bool whole_payload(std::string_view data) {
-    if (data == "[DONE]") {
-        return true;
-    }
-    boost::system::error_code ec{};
-    (void)boost::json::parse(data, ec);
-    return !ec;
+    return data == "[DONE]" || detail::EventJson{data}.valid();
 }
 
 // The error a 2xx body that is no SSE stands for: its JSON `error` mapped like one in a stream
@@ -465,6 +504,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         auto decoder = make_decoder(dialect_);
         Assembler assembler{};
         TurnSink turn(sink, assembler, endpoint, request.max_tokens);
+        Silence silence(request);
+        bool silent = false;
         std::optional<std::string> parse_error{};
         bool any_event = false;
         std::string head{}; // the body's start while no event came: what a 200 that is no SSE said
@@ -501,7 +542,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 }
                 parser.feed(bytes);
                 if (drain([&] { return parser.next(); })) {
-                    return net::Next::more;
+                    silent = silence.too_long(turn.events(), now());
+                    return silent ? net::Next::stop : net::Next::more;
                 }
                 // Only a reply that ended by itself leaves a connection worth keeping: any other
                 // is closed, or the server would go on writing (and billing) it.
@@ -548,6 +590,17 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             message.provider = name_;
             return message;
         };
+        if (silent && !whole) {
+            // A connection that is as good as lost, though no quick try is worth it: the router
+            // goes by Error::silent. Billed: it may have thought all the while.
+            base.kind = ErrorKind::transport;
+            base.silent = silence.most();
+            base.message =
+                std::format("nothing but keep-alives for {} min",
+                            std::chrono::duration_cast<std::chrono::minutes>(base.silent).count());
+            note_output(true);
+            co_return std::unexpected(std::move(base));
+        }
         if (!response && !whole) {
             auto lost = from_net(response.error(), name_);
             base.kind = lost.kind;

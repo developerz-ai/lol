@@ -95,6 +95,12 @@ std::size_t elide_old_tool_output(provider::Messages& history,
                                   std::size_t keep_turns = kElideAfterTurns,
                                   const config::Scrubber* known = nullptr);
 
+// The calls whose words `now` no longer has as `was` had them: a result that was elided or left
+// out, or a call that a summary stands for. Of a batch, the calls it carried, by the ids they ran
+// with.
+[[nodiscard]] std::vector<std::string> calls_gone(const provider::Messages& was,
+                                                  const provider::Messages& now);
+
 // Early, cache-friendly elision (from kEarlyElidePercent of the threshold): a `read` result that a
 // later read of the same path and range supersedes becomes a stub, and one an edit or write of
 // its path made stale later is dropped. Applied only when it saves at least `min_tokens`, so the

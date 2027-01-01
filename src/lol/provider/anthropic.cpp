@@ -5,6 +5,7 @@
 // so (Claude models only).
 // Thinking: a budget or adaptive + effort, per model (thinking_form).
 
+#include "lol/provider/call_ids.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/estimate.hpp"
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -41,12 +44,19 @@ bool goes_back(const Thinking& thinking, std::string_view model) {
 // message without one (an assistant's that held only another provider's thinking) leaves nothing.
 class Turns {
 public:
-    Turns(json::Writer& out, const Endpoint& endpoint, std::string_view model)
-        : out_(out), endpoint_(endpoint), model_(model) {}
+    Turns(json::Writer& out, const Endpoint& endpoint, const Request& request)
+        : out_(out)
+        , endpoint_(endpoint)
+        , asked_(request.model)
+        , model_(detail::true_name(endpoint, request)) {}
 
     void add(const Message& m) {
         const std::string_view role = m.role == Role::assistant ? "assistant" : "user";
         const bool keep_thinking = replays_thinking(m, endpoint_);
+        // A model that is no Claude gets its own ids back untouched: Kimi goes on counting from
+        // `functions.read:3`, and stopped calling tools when a gateway had renamed them
+        // (github.com/BerriAI/litellm/issues/34522).
+        const bool own_ids = keep_thinking && m.model == asked_ && !detail::is_claude(model_);
         for (const auto& part : m.parts) {
             if (const auto* t = std::get_if<Text>(&part)) {
                 if (!t->text.empty()) { // the API rejects empty text blocks
@@ -69,8 +79,8 @@ public:
             } else if (const auto* call = std::get_if<ToolCall>(&part)) {
                 begin_block(role);
                 out_.member("type", "tool_use")
-                    .member("id", call->id)
-                    .member("name", call->name)
+                    .member("id", ids_.call(*call, own_ids))
+                    .member("name", detail::tool_name(call->name, spare_))
                     .member("input", call->args)
                     .end_object();
             } else if (const auto* result = std::get_if<ToolResult>(&part)) {
@@ -98,6 +108,9 @@ private:
         if (role_ != role) {
             end_turn();
             role_ = role;
+            if (role == "assistant") {
+                ids_.next_turn();
+            }
             out_.begin_object().member("role", role).key("content").begin_array();
         }
         end_result();
@@ -121,7 +134,9 @@ private:
         if (result == nullptr) {
             return;
         }
-        out_.member("type", "tool_result").member("tool_use_id", result->call_id).key("content");
+        out_.member("type", "tool_result")
+            .member("tool_use_id", ids_.result(result->call_id).sent)
+            .key("content");
         if (images_.empty()) {
             out_.string(result->content);
         } else {
@@ -166,7 +181,10 @@ private:
 
     json::Writer& out_;
     const Endpoint& endpoint_;
-    std::string_view model_;
+    std::string_view asked_; // Request::model
+    std::string_view model_; // what that is
+    detail::CallIds ids_{};
+    std::string spare_{};                // detail::tool_name()'s
     std::string_view role_{};            // of the turn that is open
     const ToolResult* result_ = nullptr; // its last block, begun
     std::vector<const Image*> images_{}; // of that result
@@ -243,7 +261,7 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     }
 
     body.key("messages").begin_array();
-    Turns turns{body, endpoint, model};
+    Turns turns{body, endpoint, request};
     for (const auto& m : request.messages) {
         turns.add(m);
     }
@@ -321,11 +339,15 @@ Usage usage_of(const boost::json::object& u) {
 
 class AnthropicDecoder final : public Decoder {
 public:
-    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+    void on_event(std::string_view event, std::string_view data, EventSink& out) override {
         const detail::EventJson parsed(data);
         const auto* o = parsed.object();
         if (o == nullptr) {
-            detail::malformed(data, out);
+            detail::no_object(event, data, out);
+            return;
+        }
+        if (const auto status = detail::status_of_event(event, *o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         const auto type = json::string_at(*o, "type");
@@ -344,7 +366,7 @@ public:
         } else if (type == "content_block_stop") {
             const auto index = json::int_at(*o, "index").value_or(-1);
             if (const auto* tool = tool_at(index)) {
-                out.on_event(ToolCallEnd{*tool});
+                out.on_event(ToolCallEnd{tool->id});
             }
         } else if (type == "message_delta") {
             if (const auto* u = json::object_at(*o, "usage")) {
@@ -364,9 +386,6 @@ public:
             if (stop_) {
                 out.on_event(Stop{.reason = *stop_, .category = category_, .said = said_});
             }
-        } else if (type == "error") {
-            const auto* e = json::object_at(*o, "error");
-            out.on_event(ProviderError{e != nullptr ? detail::status_of_error(*e) : 400, data});
         }
         // ping: nothing to map.
     }
@@ -384,9 +403,11 @@ private:
         }
         const auto kind = json::string_at(*block, "type");
         if (kind == "text") {
-            out.on_event(TextDelta{json::string_at(*block, "text")});
+            text_ = {};
+            out.on_event(TextDelta{whole(text_, *block, "text", index)});
         } else if (kind == "thinking") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*block, "thinking"),
+            thinking_ = {};
+            out.on_event(ThinkingDelta{.text = whole(thinking_, *block, "thinking", index),
                                        .signature = json::string_at(*block, "signature"),
                                        .block_start = true});
         } else if (kind == "redacted_thinking") {
@@ -394,7 +415,9 @@ private:
                                        .redacted = true,
                                        .block_start = true});
         } else if (kind == "tool_use") {
-            tools_.push_back({index, std::string{json::string_at(*block, "id")}});
+            const auto id = json::string_at(*block, "id");
+            const bool own = !id.empty() && !std::ranges::contains(tools_, id, &OpenTool::id);
+            tools_.push_back({index, own ? std::string{id} : detail::synthetic_call_id(), {}});
             out.on_event(ToolCallStart{tools_.back().id, json::string_at(*block, "name")});
         }
     }
@@ -405,30 +428,45 @@ private:
             return;
         }
         const auto kind = json::string_at(*d, "type");
+        const auto index = json::int_at(o, "index").value_or(-1);
         if (kind == "text_delta") {
-            out.on_event(TextDelta{json::string_at(*d, "text")});
+            out.on_event(TextDelta{whole(text_, *d, "text", index)});
         } else if (kind == "thinking_delta") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*d, "thinking")});
+            out.on_event(ThinkingDelta{.text = whole(thinking_, *d, "thinking", index)});
         } else if (kind == "signature_delta") {
             out.on_event(ThinkingDelta{.signature = json::string_at(*d, "signature")});
         } else if (kind == "input_json_delta") {
-            if (const auto* tool = tool_at(json::int_at(o, "index").value_or(-1))) {
-                out.on_event(ToolCallArgsDelta{*tool, json::string_at(*d, "partial_json")});
+            if (auto* tool = tool_at(index)) {
+                out.on_event(
+                    ToolCallArgsDelta{tool->id, whole(tool->cut, *d, "partial_json", index)});
             }
         }
     }
 
-    const std::string* tool_at(std::int64_t index) const {
-        const auto it = std::ranges::find(tools_, index, &OpenTool::index);
-        return it != tools_.end() ? &it->id : nullptr;
+    // A piece of block `index`.
+    std::string_view whole(detail::Cut& cut,
+                           const boost::json::object& o,
+                           std::string_view key,
+                           std::int64_t index) {
+        return detail::join_halves(
+            cut, json::string_at(o, key), spare_, static_cast<std::uint64_t>(index));
     }
 
     struct OpenTool {
         std::int64_t index{};
         std::string id{};
+        detail::Cut cut{};
     };
 
+    OpenTool* tool_at(std::int64_t index) {
+        const auto it = std::ranges::find(tools_, index, &OpenTool::index);
+        return it != tools_.end() ? &*it : nullptr;
+    }
+
     std::vector<OpenTool> tools_{};
+    detail::Cut text_{};
+    detail::Cut thinking_{};
+    std::string spare_{}; // join_halves()'s
     std::optional<StopReason> stop_{};
     std::string category_{}; // Stop::category
     std::string said_{};     // Stop::said

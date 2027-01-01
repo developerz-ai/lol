@@ -53,9 +53,9 @@ struct Node {
 [[nodiscard]] std::string decode_entities(std::string_view text);
 // Windows-1252 (and Latin-1, which browsers read as it, WHATWG Encoding) as UTF-8.
 [[nodiscard]] std::string windows1252_to_utf8(std::string_view text);
-// A URL as a request line takes it: surrounding spaces and line breaks dropped, and what RFC 3986
-// never allows (non-ASCII bytes, spaces, `[` past the host, a '%' that begins no escape …)
-// percent-encoded; everything else stays.
+// A URL as a request line takes it: surrounding spaces and line breaks dropped, a host outside
+// ASCII as the DNS has it (ascii_host), and what RFC 3986 never allows (non-ASCII bytes, spaces,
+// `[` past the host, a '%' that begins no escape …) percent-encoded; everything else stays.
 [[nodiscard]] std::string encode_url(std::string_view url);
 // ref resolved against base (absolute, relative, scheme-relative), both as pages write them;
 // nullopt when unparseable.

@@ -5,7 +5,7 @@
 // (SIGTERM the group → grace → SIGKILL → confirm gone) that the destructor runs when the owner
 // never reaped it. Shared by bash, background tasks and MCP stdio servers.
 
-#include "lol/config/scrub.hpp"
+#include "lol/config/said.hpp"
 #include "lol/os/fd.hpp"
 
 #include <sys/types.h>
@@ -183,16 +183,21 @@ stream_command(SpawnSpec spec,
                std::function<bool(std::string_view)> on_out,
                std::chrono::milliseconds silence);
 
+// The processes of a command: those of the session `leader` leads (a Child's pid), as `timeout`
+// makes a group of its own, and every descendant of one. `leader` is not reaped yet: after that its
+// number may be another's.
+[[nodiscard]] std::vector<pid_t> processes_of(pid_t leader);
+
 // What a command has used so far.
 struct Used {
     std::chrono::milliseconds cpu{0};
     std::uint64_t written = 0; // bytes, to files, pipes and sockets
     std::string client{};      // one of them that waits for a server's answer: "ssh", "psql"
+    bool seen = false;         // the leader is among them: without /proc nobody is, and all is 0
 };
 
-// By every process of the session `leader` leads (a Child's pid) and every descendant of one, from
-// /proc. A child its parent has waited for is in the parent's numbers, so one that came and went
-// between two looks counts. `leader` is not reaped yet: after that its number may be another's.
+// By every one of processes_of(leader), from /proc. A child its parent has waited for is in the
+// parent's numbers, so one that came and went between two looks counts.
 [[nodiscard]] Used used_by(pid_t leader);
 // Whether a command that says nothing is at work, by two looks `apart` from each other: a slow
 // script, a loop of test runs, a download. One that waits (a sleep, a prompt, a poll loop) is not.

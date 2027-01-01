@@ -64,16 +64,17 @@ public:
 
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-    acquire(std::string label) override;
+    acquire(std::string label, tools::OnHeavyWait waits) override;
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-    acquire_small(std::string label) override;
+    acquire_small(std::string label, tools::OnHeavyWait waits) override;
 
 private:
-    // A place in `pool`'s FIFO, then a slot once fewer than `slots` of that pool run.
+    // A place in `pool`'s FIFO, then a slot once fewer than `slots` of that pool run. `waits` is
+    // told when the second try finds none either: a wait that is over by then is nobody's news.
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
-    wait_in(std::string_view pool, int slots, std::string label);
+    wait_in(std::string_view pool, int slots, std::string label, tools::OnHeavyWait waits);
 
     struct Ledger {
         Ledger(std::filesystem::path p, std::chrono::milliseconds wait)

@@ -15,10 +15,15 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,11 +31,13 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -285,6 +292,200 @@ TEST_CASE("mcp http: a batch of messages is read message by message", "[tools][m
     CHECK(f.call().content == "[mcp remote · t]\nhi");
 }
 
+TEST_CASE("mcp: an answer whose id is text or a decimal is the call's", "[tools][mcp]") {
+    // It was no answer at all, and the call waited out its whole time.
+    CHECK(text_of(answered(says("hi", "\"1\"") + "\n")) == "hi");
+    CHECK(text_of(answered(says("hi", "1.0") + "\n")) == "hi");
+    Http f(one_tool(), {raw(says("hi", "\"%ID%\"")), raw(says("hi", "%ID%.0"))});
+    CHECK(f.call().content == "[mcp remote · t]\nhi");
+    CHECK(f.call().content == "[mcp remote · t]\nhi");
+}
+
+TEST_CASE("mcp: a call whose answer has the id of no request says so", "[tools][mcp]") {
+    // "got no answer" sent people to look for a server that hangs.
+    const auto wrong = [](std::string_view id) {
+        const auto r = answered(says("hi", id) + "\n", 1s);
+        REQUIRE_FALSE(r);
+        CHECK(r.error().kind == RpcError::Kind::timeout);
+        return describe(r.error());
+    };
+    CHECK(wrong("7") == "timeout: tools/call got no answer; the server sent an answer with id 7, "
+                        "which no request had");
+    CHECK(wrong("\"tok-s3cr3t\"") == "timeout: tools/call got no answer; the server sent an answer "
+                                     "with an id that is no number, which no request had");
+    Http f(one_tool(),
+           {raw(says("hi", "99")),
+            raw("data: " + says("hi", "\"tok-s3cr3t\"") + "\n\n", "text/event-stream")});
+    CHECK(
+        f.call().content.contains("; the server sent an answer with id 99, which no request had"));
+    const auto text = f.call().content;
+    CHECK(text.contains("with an id that is no number, which no request had"));
+    CHECK_FALSE(text.contains("s3cr3t"));
+}
+
+namespace {
+
+// Over HTTP: a server that asks for a ping in the stream of a call, and answers the call only once
+// it has the reply.
+class PingsFirst final : public web::Http {
+public:
+    std::vector<json::value> sent; // to it, in order
+    bool ponged = false;
+
+    boost::asio::awaitable<std::expected<web::HttpResponse, std::string>>
+    request(web::HttpRequest req) override {
+        sent.push_back(json::parse(req.body));
+        const auto& message = sent.back().as_object();
+        if (!message.contains("method")) {
+            ponged = message.at("id") == "p1" && message.at("result").is_object();
+            co_return FakeHttp::status(202)(req);
+        }
+        const auto method = std::string(message.at("method").as_string());
+        if (method == "initialize") {
+            co_return FakeHttp::json_result(init_result())(req);
+        }
+        if (method == "tools/list") {
+            co_return FakeHttp::json_result(json::object{{"tools", one_tool()}})(req);
+        }
+        if (method != "tools/call") {
+            co_return FakeHttp::status(202)(req);
+        }
+        const auto id = json::serialize(message.at("id"));
+        web::HttpResponse r{.status = 200, .headers = {{"Content-Type", "text/event-stream"}}};
+        r.body = "data: {\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}\n\n";
+        CHECK_FALSE(req.enough(r.body));
+        boost::asio::steady_timer wait(co_await boost::asio::this_coro::executor);
+        for (int i = 0; i < 400 && !ponged; ++i) {
+            wait.expires_after(5ms);
+            const auto waited =
+                co_await wait.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            if (std::get<0>(waited)) {
+                break;
+            }
+        }
+        if (!ponged) {
+            co_return std::unexpected("closed: no reply to the ping");
+        }
+        r.body += "data: " + says("done", id) + "\n\n";
+        CHECK(req.enough(r.body));
+        co_return r;
+    }
+};
+
+} // namespace
+
+TEST_CASE("mcp http: a ping in the stream of a call is answered while the call waits",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    PingsFirst http;
+    Manager m(h.io.get_executor(), Http::options(), nullptr, &http);
+    m.reconcile({remote()});
+    const auto r = h.call(gateway_tool(m, Tier::main),
+                          {{"action", "call"}, {"server", "remote"}, {"tool", "t"}});
+    CHECK(r.content == "[mcp remote · t]\ndone");
+    CHECK(http.ponged);
+    run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp http: a tool that came after the list was read is found", "[tools][mcp]") {
+    // Such a change is announced on a stream lol does not open: the tool was "not on the server".
+    const auto tools = [](std::initializer_list<std::string_view> names) {
+        json::array all;
+        for (const auto name : names) {
+            all.push_back(json::object{{"name", name}, {"inputSchema", json::object{}}});
+        }
+        return FakeHttp::json_result(json::object{{"tools", all}});
+    };
+    Http f(one_tool(),
+           {raw(says("one", "%ID%")),
+            tools({"t", "late"}),
+            raw(says("two", "%ID%")),
+            tools({"t", "late", "later"}),
+            tools({"t"})});
+    const auto call = [&f](std::string_view tool) {
+        return f.h.call(f.tool, {{"action", "call"}, {"server", "remote"}, {"tool", tool}});
+    };
+    CHECK(call("t").content == "[mcp remote · t]\none");
+    CHECK(f.sent("tools/list") == 1);
+    CHECK(call("late").content == "[mcp remote · late]\ntwo");
+    CHECK(f.sent("tools/list") == 2);
+    const auto none = call("nope"); // once: then it is said not to be there
+    CHECK(none.is_error);
+    CHECK(none.content.contains("no tool `nope` on `remote`"));
+    CHECK(f.sent("tools/list") == 3);
+    const auto listed = f.h.call(f.tool, {{"server", "remote"}}).content;
+    CHECK(listed.contains("remote (ready, 1 tools)"));
+    CHECK(f.sent("tools/list") == 4);
+}
+
+TEST_CASE("mcp http: a first call for a tool that is not there reads the list once",
+          "[tools][mcp]") {
+    Http f(one_tool(), {});
+    const auto r = f.h.call(f.tool, {{"action", "call"}, {"server", "remote"}, {"tool", "nope"}});
+    CHECK(r.is_error);
+    CHECK(f.sent("tools/list") == 1);
+}
+
+namespace {
+
+// Servers over HTTP that list their tools until `silent`: from then on each question hangs.
+class FallsSilent final : public web::Http {
+public:
+    bool silent = false;
+    int waiting = 0; // questions without an answer, and the most there were at once
+    int most = 0;
+
+    boost::asio::awaitable<std::expected<web::HttpResponse, std::string>>
+    request(web::HttpRequest req) override {
+        if (silent) {
+            most = std::max(most, ++waiting);
+            boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, 30s);
+            (void)co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            --waiting;
+            co_return std::unexpected("request cancelled"); // as net's client: no throw
+        }
+        if (req.body.contains(R"("method":"initialize")")) {
+            co_return FakeHttp::json_result(init_result())(req);
+        }
+        if (req.body.contains(R"("method":"tools/list")")) {
+            co_return FakeHttp::json_result(json::object{{"tools", one_tool()}})(req);
+        }
+        co_return FakeHttp::status(202)(req);
+    }
+};
+
+} // namespace
+
+TEST_CASE("mcp http: servers that fell silent are asked for their lists side by side",
+          "[tools][mcp]") {
+    // One after the other, each with its own 8 s: a list of five took 40 s, past its deadline.
+    lol::test::ToolHarness h;
+    FallsSilent http;
+    auto options = Http::options();
+    options.list_wait = 200ms;
+    Manager m(h.io.get_executor(), options, nullptr, &http);
+    std::vector<ServerConfig> servers;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 5; ++i) {
+        auto& server = servers.emplace_back(remote());
+        server.name = ids.emplace_back(std::format("s{}", i));
+        server.url = std::format("https://s{}.example.test/mcp", i);
+    }
+    m.reconcile(std::move(servers));
+    REQUIRE(run(h.io, m.list(ids)).size() == 5);
+    http.silent = true;
+    const auto listed = run(h.io, m.list(ids));
+    CHECK(http.most == 5);
+    CHECK(http.waiting == 0);
+    REQUIRE(listed.size() == 5);
+    for (const auto& server : listed) {
+        CHECK(server.state == "ready");
+        CHECK(server.tools.size() == 1); // the last list it gave
+    }
+    http.silent = false;
+    run(h.io, m.shutdown());
+}
+
 // ---- a server that dies ------------------------------------------------------------------------
 
 TEST_CASE("mcp stdio: a call the server dies in says how it died", "[tools][mcp][concurrency]") {
@@ -457,7 +658,7 @@ std::string noise(std::mt19937_64& dice) {
         "listening on stdio",
         "{\"level\":\"info\",\"id\":1,\"result\":{}}",
         "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"one\",\"result\":{}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"p\"}",
         "{\"jsonrpc\":\"2.0\",\"id\":",

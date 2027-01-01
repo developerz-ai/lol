@@ -1,5 +1,6 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/screen_observer.hpp"
+#include "lol/tools/heavy.hpp"
 
 #include "support/cpu_clock.hpp"
 #include "support/ui_fakes.hpp"
@@ -370,6 +371,18 @@ TEST_CASE("app screen: a provider's long error shows as much as ever, with its m
     CHECK(all().contains("tail of a…"));
     s.out.on_wait("openrouter", std::chrono::system_clock::now(), "503 no server\n<html>");
     CHECK(s.shows("(503 no server …)"));
+}
+
+TEST_CASE("app screen: main's command that waits for a slot says so, a subagent's does not",
+          "[app]") {
+    Scrollback s;
+    const tools::HeavyWait wait{.holder = "bin/check", .repo = "/home/me/api", .ahead = 0};
+    s.out.on_queue("worker:a", "make lint", wait, true);
+    CHECK_FALSE(s.shows("waits for a heavy slot"));
+    s.out.on_queue("main", "make test", wait, true);
+    CHECK(s.shows("⏸ `make test` waits for a heavy slot"));
+    s.out.on_queue("main", "make test", wait, false);
+    CHECK_FALSE(s.shows("▶"));
 }
 
 TEST_CASE("app screen: a judge's gaps are read one by one, and break between words", "[app]") {

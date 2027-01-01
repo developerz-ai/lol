@@ -62,13 +62,13 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
     HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1);
     auto ledger = open();
     boost::asio::io_context io;
-    auto first = test::run(io, queue.acquire("a"));
+    auto first = test::run(io, queue.acquire("a", {}));
     REQUIRE(first.has_value());
 
     boost::asio::cancellation_signal esc;
     auto second = boost::asio::co_spawn(
         io,
-        queue.acquire("b"),
+        queue.acquire("b", {}),
         boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
     const auto waiting = [&] {
         return ledger.raw().execAndGet("SELECT COUNT(*) FROM heavy_queue").getInt();
@@ -82,7 +82,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
 
     first->reset();
     CHECK(store::heavy::holders(ledger).value().empty());
-    CHECK(test::run(io, queue.acquire("c")).has_value());
+    CHECK(test::run(io, queue.acquire("c", {})).has_value());
 }
 
 TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a failure",
@@ -101,7 +101,7 @@ TEST_CASE("heavy queue: another lol holding lol.db's write lock is a wait, not a
     auto other = open();
     other.raw().exec("BEGIN IMMEDIATE"); // past several busy waits
     boost::asio::io_context io;
-    auto waiting = boost::asio::co_spawn(io, queue.acquire("build"), boost::asio::use_future);
+    auto waiting = boost::asio::co_spawn(io, queue.acquire("build", {}), boost::asio::use_future);
     (void)test::run_until(io, [] { return false; }, 4 * kBusyWait);
     REQUIRE(waiting.wait_for(std::chrono::seconds{0}) == std::future_status::timeout);
     other.raw().exec("COMMIT");
@@ -123,11 +123,11 @@ TEST_CASE("heavy queue: once a newer lol migrated lol.db, a command runs without
 
     HeavyQueue queue(path, "/repo", 1, 1);
     boost::asio::io_context io;
-    const auto first = test::run(io, queue.acquire("make test"));
+    const auto first = test::run(io, queue.acquire("make test", {}));
     INFO((first.has_value() ? std::string{} : first.error()));
     REQUIRE(first.has_value());
-    CHECK(test::run(io, queue.acquire("make test")).has_value());
-    CHECK(test::run(io, queue.acquire_small("pytest tests/test_a.py")).has_value());
+    CHECK(test::run(io, queue.acquire("make test", {})).has_value());
+    CHECK(test::run(io, queue.acquire_small("pytest tests/test_a.py", {})).has_value());
     CHECK(raw.execAndGet("PRAGMA user_version").getInt() == newer);
     CHECK(raw.execAndGet("SELECT COUNT(*) FROM heavy_slots").getInt() == 0);
 }
@@ -142,12 +142,12 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
     HeavyQueue queue(dir.path() / "lol.db", "/repo", 1, 1, std::chrono::milliseconds{10});
     auto ledger = open();
     boost::asio::io_context io;
-    auto gate = test::run(io, queue.acquire("bin/check"));
+    auto gate = test::run(io, queue.acquire("bin/check", {}));
     REQUIRE(gate.has_value());
     // The heavy pool is full; the small one is not. Polled with a deadline: a small run that
     // waited behind the gate would fail here, not hang the shard.
     auto first_small = boost::asio::co_spawn(
-        io, queue.acquire_small("pytest tests/test_a.py"), boost::asio::use_future);
+        io, queue.acquire_small("pytest tests/test_a.py", {}), boost::asio::use_future);
     REQUIRE(test::run_until(io, [&] {
         return first_small.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
     }));
@@ -165,7 +165,7 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
 
     // A second small one waits for the first, not for the gate.
     auto two = boost::asio::co_spawn(
-        io, queue.acquire_small("pytest tests/test_b.py"), boost::asio::use_future);
+        io, queue.acquire_small("pytest tests/test_b.py", {}), boost::asio::use_future);
     REQUIRE(
         test::run_until(io, [&] { return in_pool("heavy_queue", store::heavy::kSmallPool) == 1; }));
     one->reset();
@@ -173,6 +173,43 @@ TEST_CASE("heavy queue: a single test file waits in the small pool, never behind
         io, [&] { return two.wait_for(std::chrono::seconds{0}) == std::future_status::ready; }));
     CHECK(two.get().has_value());
     CHECK(in_pool("heavy_slots", store::heavy::kHeavyPool) == 1); // the gate held throughout
+}
+
+TEST_CASE("heavy queue: a command that waits is told of once, with who has the slot of its pool",
+          "[app]") {
+    const test::TempDir dir;
+    HeavyQueue api(dir.path() / "lol.db", "/work/api", 1, 1, std::chrono::milliseconds{10});
+    HeavyQueue web(dir.path() / "lol.db", "/work/web", 1, 1, std::chrono::milliseconds{10});
+    boost::asio::io_context io;
+    std::vector<tools::HeavyWait> told;
+    const auto tell = [&told](const tools::HeavyWait& wait) { told.push_back(wait); };
+    auto gate = test::run(io, api.acquire("bin/check", tell));
+    auto one = test::run(io, api.acquire_small("pytest tests/test_a.py", tell));
+    REQUIRE(gate.has_value());
+    REQUIRE(one.has_value());
+    CHECK(told.empty()); // each had its slot at once
+
+    const auto over = [&io](auto& waiting) {
+        return test::run_until(io, [&] {
+            return waiting.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+        });
+    };
+    auto two = boost::asio::co_spawn(
+        io, web.acquire_small("pytest tests/test_b.py", tell), boost::asio::use_future);
+    REQUIRE(test::run_until(io, [&] { return !told.empty(); }));
+    CHECK(told.back().holder == "pytest tests/test_a.py"); // not the gate: that is not in its way
+    CHECK(told.back().repo == "/work/api");
+    CHECK(told.back().ahead == 0);
+    auto three = boost::asio::co_spawn(
+        io, web.acquire_small("pytest tests/test_c.py", tell), boost::asio::use_future);
+    REQUIRE(test::run_until(io, [&] { return told.size() == 2; }));
+    CHECK(told.back().ahead == 1);
+    one->reset();
+    REQUIRE(over(two));
+    two.get()->reset();
+    REQUIRE(over(three));
+    CHECK(three.get().has_value());
+    CHECK(told.size() == 2);
 }
 
 TEST_CASE("gate commands: the lines of the Commands block that say gate", "[app]") {

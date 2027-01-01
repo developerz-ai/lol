@@ -59,6 +59,9 @@ struct Error {
     std::vector<Error> no_help{};
     // What net says to do about it, when it is about certificates: no provider is to blame for one.
     std::string fix{};
+    // Its server held the line for so long with keep-alives and sent nothing else, so lol hung up;
+    // 0: it is about something else.
+    std::chrono::milliseconds silent{0};
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);

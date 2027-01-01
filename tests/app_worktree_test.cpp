@@ -199,6 +199,49 @@ TEST_CASE("app: the setup runs on its own runner, never under git's short limit"
     CHECK(std::filesystem::exists(wt->path / ".setup-ran"));
 }
 
+TEST_CASE("app: the checkout of a worktree is not under git's short limit either", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto inner = git.runner();
+    // Failure first: a repository whose files take over two minutes to write got no worktree, ever,
+    // and the advice to install git.
+    const RunCommand short_limit = [&](std::span<const std::string> argv,
+                                       const std::filesystem::path& cwd) {
+        if (std::ranges::contains(argv, std::string{"add"})) {
+            return std::expected<CommandResult, std::string>(
+                std::unexpected("git timed out after 2min"));
+        }
+        return inner(argv, cwd);
+    };
+    const auto cut = ensure_worktree(root, "big", short_limit, inner);
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(cut.error().message == "git timed out after 2min");
+    CHECK(cut.error().fix.empty());
+
+    std::vector<std::string> checkouts;
+    const RunCommand checkout = [&](std::span<const std::string> argv,
+                                    const std::filesystem::path& cwd) {
+        checkouts.push_back(argv.back());
+        return inner(argv, cwd);
+    };
+    const auto wt = ensure_worktree(root, "big", short_limit, inner, nullptr, checkout);
+    INFO((wt ? std::string{} : wt.error().message));
+    REQUIRE(wt.has_value());
+    CHECK(checkouts == std::vector<std::string>{wt->path.string()}); // of its git calls that one
+    CHECK(ensure_worktree(root, "big", short_limit, inner, nullptr, checkout).has_value());
+    CHECK(checkouts.size() == 1); // used again, nothing is checked out
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{1};
+    lol::app::GitWorktrees trees{
+        root, short_limit, pool.get_executor(), nullptr, nullptr, {}, {}, checkout};
+    const auto lease = lol::test::run(io, trees.open("worker"));
+    INFO((lease ? std::string{} : lease.error()));
+    CHECK(lease.has_value());
+    pool.join();
+}
+
 TEST_CASE("app: a .env ignored only by an uncommitted .gitignore stays ignored in the worktree",
           "[app]") {
     TempDir dir;

@@ -1,6 +1,7 @@
 #include "lol/app/json_events.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
 
@@ -330,6 +331,35 @@ TEST_CASE("app: every bill is one usage event, under the agent only when it boug
     json.settle();
     CHECK(bought().empty());
     CHECK(ledger.totals().cost_usd == 1 + 2 + 4 + 5 + 6 + 7 + 8 + 9 + 10);
+}
+
+TEST_CASE("app: a command that waits for a heavy slot is told by --json, by the screen in words",
+          "[app]") {
+    using boost::json::parse;
+    using lol::app::queue_line;
+    using lol::tools::HeavyWait;
+    Sink s;
+    lol::app::JsonObserver json(s.events);
+    lol::app::Fanout fanout;
+    const std::vector<std::string> keys{"acme-live-key-0123456789"};
+    const lol::config::Scrubber scrubber(keys);
+    fanout.scrub_with(scrubber);
+    fanout.add(json);
+    const HeavyWait wait{
+        .holder = "T=acme-live-key-0123456789 make", .repo = "/home/me/api", .ahead = 2};
+    fanout.on_queue("worker:a", "make test", wait, true);
+    CHECK(s.last() == parse(R"({"t":"queue","agent":"worker:a","command":"make test","ahead":2,
+                               "holder":"T=«redacted» make","repo":"/home/me/api"})"));
+    fanout.on_queue("worker:a", "make test", wait, false);
+    CHECK(s.last() == parse(R"({"t":"queue_over","agent":"worker:a","command":"make test"})"));
+    fanout.on_queue("main", "make", {}, true); // who has the slot is not known
+    CHECK(s.last() == parse(R"({"t":"queue","agent":"main","command":"make","ahead":0})"));
+
+    CHECK(queue_line("make test", {.holder = "bin/check", .repo = "/home/me/api", .ahead = 2}) ==
+          "`make test` waits for a heavy slot: `bin/check` in api has it, 2 more wait before it");
+    CHECK(queue_line("make test", {.holder = "bin/check", .repo = {}, .ahead = 1}) ==
+          "`make test` waits for a heavy slot: `bin/check` has it, 1 more waits before it");
+    CHECK(queue_line("make test", {}) == "`make test` waits for a heavy slot");
 }
 
 TEST_CASE("app: a compaction is one --json event with the tokens before and after", "[app]") {

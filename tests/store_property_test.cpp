@@ -203,7 +203,8 @@ TEST_CASE("maintenance: a scratch file that cannot be removed is named, the rest
     const TempDir dir;
     const auto paths = paths_of(dir);
     auto db = Db::open(paths.db()).value();
-    const FakeClock clock;
+    FakeClock clock;
+    clock.past_the_files(std::chrono::days(30));
     const auto repo = dir.path() / "repo";
     REQUIRE(sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at()));
     const auto scratch = repo / "tmp" / "lol";

@@ -19,6 +19,11 @@ Error cancelled() {
 // caller waits, who says so on the screen.
 constexpr std::chrono::minutes kQuickWait{1};
 
+// Request::patience for a target that was silent for the usual time and is asked all the same: it
+// may have been a thought that takes longer. No more than that, or it is hours until the user is
+// told that lol waits.
+constexpr int kPatienceAfterSilence = 2;
+
 constexpr double kPerMillion = 1'000'000.0;
 constexpr double kCacheWriteMarkup = 1.25;
 constexpr double kHourWriteMarkup = 2.0;
@@ -313,6 +318,20 @@ void Router::note_refusal(const Target& target, const Request& request) {
                         .newest = request.messages.watch(request.messages.size() - 1)});
 }
 
+std::optional<Router::Rest> Router::rest_of(const Target& target) const {
+    const std::scoped_lock lock(gaps_->mutex);
+    const auto it = gaps_->resting.find(ref_of(target));
+    return it != gaps_->resting.end() && it->second.until > deps_.clock.now()
+               ? std::optional{it->second}
+               : std::nullopt;
+}
+
+void Router::note_silence(const Target& target, const Error& error) {
+    const std::scoped_lock lock(gaps_->mutex);
+    gaps_->resting.insert_or_assign(
+        ref_of(target), Rest{.until = deps_.clock.now() + rest_after(error), .why = error});
+}
+
 bool Router::is_no_help(const Target& target) const {
     const std::scoped_lock lock(gaps_->mutex);
     return gaps_->no_help.contains(ref_of(target));
@@ -452,15 +471,27 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
         std::vector<const Target*> skipped{};
         std::vector<const Target*> refusers{}; // of this conversation: asked if nobody else can be
         bool nobody_else = false;
-        std::optional<std::pair<const Target*, SystemTime>> passed_over{}; // the first not asked
+        std::vector<const Target*> resting{}; // after a silence: asked once nobody else answered
+        bool last_resort = false;             // that is now
+
+        struct PassedOver {
+            const Target* target;
+            SystemTime until;
+            std::optional<Error> silent;
+        };
+
+        std::optional<PassedOver> passed_over{}; // the first not asked
         const auto tell_switch = [&](const Target& next) {
             if (deps_.listener == nullptr) {
                 return;
             }
             if (why) {
                 deps_.listener->on_failover(*why, next);
-            } else if (passed_over) {
-                deps_.listener->on_skip(*passed_over->first, passed_over->second, next);
+            } else if (passed_over && passed_over->target != &next) {
+                deps_.listener->on_skip(*passed_over->target,
+                                        passed_over->until,
+                                        next,
+                                        passed_over->silent ? &*passed_over->silent : nullptr);
             }
         };
         while (!pass.empty()) {
@@ -471,7 +502,15 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                     keep_first(refill, *target, *until);
                     skipped.push_back(target);
                     if (!passed_over) {
-                        passed_over.emplace(target, *until);
+                        passed_over.emplace(target, *until, std::nullopt);
+                    }
+                    continue;
+                }
+                auto rest = rest_of(*target);
+                if (rest && !last_resort) {
+                    resting.push_back(target);
+                    if (!passed_over) {
+                        passed_over.emplace(target, rest->until, std::move(rest->why));
                     }
                     continue;
                 }
@@ -492,6 +531,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
                 request.stands_for = target->stands_for;
+                request.patience = rest ? kPatienceAfterSilence : 1;
                 const auto room =
                     target->max_output > 0 ? std::min(usual, target->max_output) : usual;
                 request.max_tokens = room;
@@ -513,6 +553,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                         {
                             const std::scoped_lock lock(gaps_->mutex);
                             gaps_->no_help.erase(ref_of(*target));
+                            gaps_->resting.erase(ref_of(*target));
                         }
                         co_return std::move(*result);
                     }
@@ -526,6 +567,10 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                         // call a model that is out of fuel.
                         deps_.gauge.mark_exhausted(name, target->model, *reset, names(error));
                     }
+                    const bool silent = error.silent.count() > 0;
+                    if (silent) {
+                        note_silence(*target, error); // in mid-reply too, for the call after this
+                    }
                     if (refuses_content(error)) {
                         note_refusal(*target, request);
                     } else if (error.output_started || error.kind == ErrorKind::cancelled) {
@@ -536,6 +581,18 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                         out_of_fuel = true;
                         last = std::move(error);
                         break;
+                    }
+                    if (silent) {
+                        const bool alone = targets_.size() + deps_.fallbacks == 1;
+                        if (!alone || request.patience > 1) {
+                            last = std::move(error);
+                            break;
+                        }
+                        request.patience = kPatienceAfterSilence;
+                        if (deps_.listener != nullptr) {
+                            deps_.listener->on_ask_again(error);
+                        }
+                        continue;
                     }
                     const auto told = retry_after(error.headers, now);
                     if (!is_retryable(error) || attempt == kBackoff.size() ||
@@ -583,6 +640,11 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 }
             }
             if (!pass.empty()) {
+                continue;
+            }
+            if (!resting.empty()) {
+                last_resort = true;
+                pass = std::exchange(resting, {});
                 continue;
             }
             if (!failed && !refill && no_help.empty() && !refusers.empty()) {

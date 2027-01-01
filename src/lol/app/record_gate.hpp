@@ -57,6 +57,15 @@ public:
         base_.forget_reads(agent, paths);
     }
 
+    void forget_shown(std::string_view agent, std::span<const std::string> calls) override {
+        base_.forget_shown(agent, calls);
+    }
+
+    boost::asio::awaitable<std::string>
+    files_now(std::string_view agent, std::filesystem::path start, std::string since) override {
+        co_return co_await base_.files_now(agent, std::move(start), std::move(since));
+    }
+
     [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
                                             const std::filesystem::path& start) override {
         return base_.cwd(agent, start);

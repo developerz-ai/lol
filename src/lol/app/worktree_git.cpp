@@ -3,6 +3,7 @@
 #include "lol/app/log.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/os/process.hpp"
+#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -45,10 +46,11 @@ git(const RunCommand& run, const fs::path& dir, const std::vector<std::string>& 
     std::vector<std::string> argv{"git", "-C", dir.string()};
     argv.insert(argv.end(), args.begin(), args.end());
     auto r = run(argv, dir);
-    if (!r) {
+    if (!r) { // it is not there, did not end in time, or lol was stopped
+        const bool there = !tools::find_program("git").empty();
         return std::unexpected(Error{.exit = Exit::stopped,
-                                     .message = std::format("cannot run git: {}", r.error()),
-                                     .fix = "install git and put it on PATH"});
+                                     .message = there ? r.error() : "cannot run git: " + r.error(),
+                                     .fix = there ? "" : "install git and put it on PATH"});
     }
     return std::move(*r);
 }
@@ -60,13 +62,18 @@ git(const RunCommand& run, const fs::path& dir, std::initializer_list<std::strin
 
 std::expected<std::string, Error>
 git_ok(const RunCommand& run, const fs::path& dir, std::initializer_list<std::string_view> args) {
+    return git_ok(run, dir, std::vector<std::string>(args.begin(), args.end()));
+}
+
+std::expected<std::string, Error>
+git_ok(const RunCommand& run, const fs::path& dir, const std::vector<std::string>& args) {
     auto r = git(run, dir, args);
     if (!r) {
         return std::unexpected(r.error());
     }
     if (r->exit != 0) {
         std::string cmd = "git";
-        for (const auto a : args) {
+        for (const auto& a : args) {
             cmd += ' ';
             cmd += a;
         }
@@ -78,7 +85,7 @@ git_ok(const RunCommand& run, const fs::path& dir, std::initializer_list<std::st
     if (r->truncated) { // half an answer is a wrong one: a changed file would look unchanged
         return std::unexpected(
             Error{.exit = Exit::stopped,
-                  .message = std::format("git {} says more than lol reads", *args.begin()),
+                  .message = std::format("git {} says more than lol reads", args.front()),
                   .fix = {}});
     }
     return std::move(r->out);

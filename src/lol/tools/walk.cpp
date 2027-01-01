@@ -417,22 +417,22 @@ public:
         : opt_(options), on_file_(on_file), root_path_(normal_path(options.root)) {
         // Under a root named through a link, what is skipped may be spelled either way.
         std::error_code ec;
-        const auto real = normal_path(std::filesystem::weakly_canonical(options.root, ec));
-        const auto add = [&](std::vector<std::string>& to, const std::filesystem::path& p) {
-            for (const auto& root : {root_path_, ec ? root_path_ : real}) {
-                if (auto rel = below(normal_path(p), root)) { // one outside the root is never met
-                    to.push_back(std::move(*rel));
-                }
+        std::vector<std::filesystem::path> dirs = lol_state_dirs();
+        for (const auto& dir : opt_.skip) {
+            dirs.push_back(dir);
+            if (auto real = std::filesystem::weakly_canonical(dir, ec); !ec) {
+                dirs.push_back(std::move(real));
             }
-        };
-        for (const auto& s : opt_.skip) {
-            add(skip_, s);
         }
-        for (const auto& s : lol_state_dirs()) {
-            add(skip_, s);
+        const auto files = lol_state_files();
+        leave_out(root_path_, {}, dirs, files);
+        if (const auto real = std::filesystem::weakly_canonical(opt_.root, ec); !ec) {
+            leave_out(normal_path(real), {}, dirs, files);
         }
-        for (const auto& f : lol_state_files()) {
-            add(skip_files_, f);
+        if (opt_.enter) {
+            for (const auto& prefix : opt_.enter->prefixes()) {
+                follow_links_in(prefix, dirs, files);
+            }
         }
     }
 
@@ -531,6 +531,52 @@ private:
             return std::nullopt;
         }
         return std::string(path.substr(root.size() + 1));
+    }
+
+    // Notes what of `dirs` and `files` is not to be met at or below `lead`, the walk's name for the
+    // directory `real` ("": the root, which the call named itself).
+    void leave_out(const std::string& real,
+                   const std::string& lead,
+                   std::span<const std::filesystem::path> dirs,
+                   std::span<const std::filesystem::path> files) {
+        const auto start = lead.empty() ? lead : lead + "/";
+        for (const auto& dir : dirs) {
+            const auto path = normal_path(dir);
+            if (auto rel = below(path, real)) {
+                skip_.push_back(start + *rel);
+            } else if (!lead.empty() && !path.empty() && (path == real || below(real, path))) {
+                skip_.push_back(lead);
+            }
+        }
+        for (const auto& file : files) {
+            if (auto rel = below(normal_path(file), real)) {
+                skip_files_.push_back(start + *rel);
+            }
+        }
+    }
+
+    // A link to a directory in a glob's literal prefix was named by the call, as a root that is
+    // one: it is walked, wherever it leads. One met below it is not, so none leads round in a
+    // circle.
+    void follow_links_in(const std::string& prefix,
+                         std::span<const std::filesystem::path> dirs,
+                         std::span<const std::filesystem::path> files) {
+        for (auto end = prefix.find('/');; end = prefix.find('/', end + 1)) {
+            const auto rel = prefix.substr(0, end);
+            const auto path = opt_.root / rel;
+            std::error_code ec;
+            if (!rel.empty() && std::filesystem::is_symlink(path, ec) &&
+                std::filesystem::is_directory(path, ec)) {
+                const auto real = std::filesystem::canonical(path, ec);
+                if (!ec) {
+                    links_.push_back(rel);
+                    leave_out(normal_path(real), rel, dirs, files);
+                }
+            }
+            if (end == std::string::npos) {
+                return;
+            }
+        }
     }
 
     // The ancestors' scopes as a chain.
@@ -811,10 +857,11 @@ private:
         // From the root's own descriptor: the kernel looks up what lies below it, not the way
         // there.
         const bool at_root = task.rel.empty();
+        const int follow = std::ranges::contains(links_, task.rel) ? 0 : O_NOFOLLOW;
         const UniqueFd dir(at_root ? ::open(root_path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
                                    : ::openat(root_fd_.get(),
                                               task.rel.c_str(),
-                                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+                                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | follow));
         auto& listing = lanes_[self]->listing;
         if (!dir || !listing.read(dir.get())) {
             unreadable_.fetch_add(1);
@@ -854,15 +901,18 @@ private:
             if (name == ".git") {
                 return true;
             }
-            const auto type = type_of(dir.get(), entry, listed);
-            if (type != DT_DIR && type != DT_REG) {
-                return true; // symlinks are never followed: loops and escapes out of the tree
-            }
+            auto type = type_of(dir.get(), entry, listed);
             rel.resize(rel_base);
             rel += name;
+            if (type == DT_LNK && std::ranges::contains(links_, rel)) {
+                type = DT_DIR;
+            }
+            if (type != DT_DIR && type != DT_REG) {
+                return true; // no other link is followed: loops and escapes out of the tree
+            }
             Node::Item item{.at = names.size(), .size = name.size(), .dir = {}, .prepared = {}};
             if (type == DT_DIR) {
-                const auto gate = opt_.enter ? opt_.enter(rel) : Enter::yes;
+                const auto gate = opt_.enter ? (*opt_.enter)(rel) : Enter::yes;
                 if (gate == Enter::no || std::ranges::contains(skip_, rel)) {
                     return true;
                 }
@@ -1037,6 +1087,7 @@ private:
     UniqueFd root_fd_;
     std::vector<std::string> skip_;       // below the root, relative to it
     std::vector<std::string> skip_files_; // lol_state_files(): never listed
+    std::vector<std::string> links_;      // to directories: followed (follow_links_in)
     std::vector<Scope> ancestors_;        // by kind, of one kind the outermost first
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;

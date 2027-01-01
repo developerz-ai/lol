@@ -122,6 +122,18 @@ int sweep_in_txn(Db& db, const std::string& host) {
     return swept;
 }
 
+// A row of `SELECT id, pid, pid_start, repo, cmd, started_at FROM heavy_slots`.
+Holder holder_of(SQLite::Statement& row) {
+    return {
+        .id = row.getColumn(0).getInt64(),
+        .process = ProcessId{.pid = static_cast<pid_t>(row.getColumn(1).getInt64()),
+                             .start = static_cast<std::uint64_t>(row.getColumn(2).getInt64())},
+        .repo = row.getColumn(3).getString(),
+        .cmd = row.getColumn(4).getString(),
+        .started_at = from_ms(row.getColumn(5).getInt64()),
+    };
+}
+
 } // namespace
 
 Slot::Slot(Db& db, std::int64_t id) : db_(&db), id_(id) {
@@ -266,6 +278,19 @@ Result<int> Ticket::ahead() {
     });
 }
 
+Result<std::optional<Holder>> Ticket::held_by() {
+    if (db_ == nullptr || id_ == 0) {
+        return fail(Code::invalid, "heavy ticket already used");
+    }
+    return guard([&]() -> std::optional<Holder> {
+        auto q = db_->stmt("SELECT id, pid, pid_start, repo, cmd, started_at FROM heavy_slots"
+                           " WHERE host = ? AND pool = ? ORDER BY id LIMIT 1");
+        q->bind(1, hostname());
+        q->bind(2, request_.pool);
+        return q->executeStep() ? std::optional(holder_of(*q)) : std::nullopt;
+    });
+}
+
 Result<int> sweep(Db& db) {
     auto txn = Txn::begin(db);
     if (!txn) {
@@ -288,15 +313,7 @@ Result<std::vector<Holder>> holders(Db& db) {
         q->bind(1, hostname());
         std::vector<Holder> out;
         while (q->executeStep()) {
-            out.push_back(Holder{
-                .id = q->getColumn(0).getInt64(),
-                .process =
-                    ProcessId{.pid = static_cast<pid_t>(q->getColumn(1).getInt64()),
-                              .start = static_cast<std::uint64_t>(q->getColumn(2).getInt64())},
-                .repo = q->getColumn(3).getString(),
-                .cmd = q->getColumn(4).getString(),
-                .started_at = from_ms(q->getColumn(5).getInt64()),
-            });
+            out.push_back(holder_of(*q));
         }
         return out;
     });

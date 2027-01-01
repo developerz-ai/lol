@@ -127,6 +127,24 @@ std::optional<std::pair<std::string_view, std::uint16_t>> split_port(std::string
     return std::pair{entry.substr(0, colon), port};
 }
 
+// `localhost`, a name under it, a loopback address, or `0.0.0.0`, which a client reaches its own
+// machine by.
+bool this_machine(std::string_view host) {
+    if (host.ends_with('.')) {
+        host.remove_suffix(1);
+    }
+    boost::system::error_code ec;
+    const auto address = boost::asio::ip::make_address(host, ec);
+    if (ec) {
+        return host_matches("localhost", host);
+    }
+    if (address.is_v6() && address.to_v6().is_v4_mapped()) {
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, address.to_v6())
+            .is_loopback();
+    }
+    return address.is_loopback() || address.is_unspecified();
+}
+
 } // namespace
 
 ProxyConfig ProxyConfig::from_env(const EnvLookup& env) {
@@ -178,7 +196,8 @@ bool no_proxy_matches(std::string_view no_proxy, std::string_view host, std::uin
 
 std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config, const Url& target) {
     const std::string& raw = target.tls ? config.https : config.http;
-    if (raw.empty() || no_proxy_matches(config.no_proxy, target.host, target.port)) {
+    if (raw.empty() || this_machine(target.host) ||
+        no_proxy_matches(config.no_proxy, target.host, target.port)) {
         return std::optional<Url>{};
     }
     // curl accepts "host:port" without a scheme; so do we.

@@ -1,11 +1,15 @@
 #include "lol/agent/repeat.hpp"
 
 #include "lol/agent/batch.hpp"
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <format>
+#include <span>
 
 namespace lol::agent {
 
@@ -18,6 +22,106 @@ constexpr std::string_view kInReply = " bytes as the same call above in this rep
 constexpr std::string_view kAbove = " above, still there: read them there]";
 constexpr std::string_view kGone =
     "[unchanged then, and gone since with the older messages: call it again if you need it]";
+
+constexpr bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+constexpr bool is_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// The size of the path `rest` starts with, when it is one below a temp directory: pytest, mktemp
+// and a build in a sandbox work in a new one each time. 0: it is none.
+std::size_t temp_path(std::string_view rest, std::string_view temp) {
+    static constexpr std::array<std::string_view, 6> kTemp{
+        "/tmp", "/var/tmp", "/dev/shm", "/var/folders", "/private/tmp", "/private/var"};
+    while (temp.ends_with('/')) {
+        temp.remove_suffix(1);
+    }
+    const auto below = [rest](std::string_view dir) {
+        return !dir.empty() && rest.starts_with(dir) && rest.substr(dir.size()).starts_with('/');
+    };
+    if (!below(temp) && std::ranges::none_of(kTemp, below)) {
+        return 0;
+    }
+    return std::min(rest.find_first_of(" \t\r\"'`\\<>()[]{},;:|"), rest.size());
+}
+
+// The size of the name `rest` starts with, when no person gave it: a UUID, or seven and more hex
+// digits with a letter and a number among them (a container, a hash). 0: it is none.
+std::size_t drawn_name(std::string_view rest) {
+    static constexpr std::string_view kDigits = "0123456789";
+    static constexpr std::string_view kHex = "0123456789abcdefABCDEF";
+    const auto hex_from = [rest](std::size_t from) {
+        return std::min(rest.find_first_not_of(kHex, from), rest.size()) - from;
+    };
+    const auto ends_at = [rest](std::size_t at) {
+        return at == rest.size() || !(is_digit(rest[at]) || is_letter(rest[at]));
+    };
+    const auto first = hex_from(0);
+    std::size_t uuid = first == 8 ? first : 0;
+    for (const std::size_t size : {4UZ, 4UZ, 4UZ, 12UZ}) {
+        const bool goes_on =
+            uuid != 0 && rest.substr(uuid).starts_with('-') && hex_from(uuid + 1) == size;
+        uuid = goes_on ? uuid + 1 + size : 0;
+    }
+    if (uuid != 0 && ends_at(uuid)) {
+        return uuid;
+    }
+    const auto name = rest.substr(0, first);
+    const bool drawn = first >= 7 && ends_at(first) && name.find_first_of(kDigits) != name.npos &&
+                       name.find_first_not_of(kDigits) != name.npos;
+    return drawn ? first : 0;
+}
+
+// How many bytes of `line` from `at` on are another at each run (gist()); 0: none are.
+std::size_t passing(std::string_view line,
+                    std::size_t at,
+                    std::span<const std::string_view> names,
+                    std::string_view temp) {
+    const auto rest = line.substr(at);
+    for (const auto name : names) {
+        if (!name.empty() && rest.starts_with(name)) {
+            return name.size();
+        }
+    }
+    const char before = at > 0 ? line[at - 1] : ' ';
+    if (!is_digit(before) && !is_letter(before)) {
+        // `./tmp/x`, `~/tmp/x` and `$DIR/tmp/x` are in no temp directory.
+        const auto path = std::string_view("_-.~})*").contains(before) ? 0 : temp_path(rest, temp);
+        if (const auto size = path != 0 ? path : drawn_name(rest); size != 0) {
+            return size;
+        }
+    }
+    if (!is_digit(rest.front()) || (at > 0 && is_digit(line[at - 1]))) {
+        return 0;
+    }
+    if (rest.starts_with("0x")) { // an address
+        return std::min(rest.find_first_not_of("0123456789abcdefABCDEF", 2), rest.size());
+    }
+    std::size_t end = 0;
+    bool joined = false; // `0.12`, `12:31:05`
+    while (end < rest.size() &&
+           (is_digit(rest[end]) || ((rest[end] == '.' || rest[end] == ':') &&
+                                    end + 1 < rest.size() && is_digit(rest[end + 1])))) {
+        joined = joined || !is_digit(rest[end]);
+        ++end;
+    }
+    static constexpr std::array<std::string_view, 20> kUnits{
+        "ns",  "us",   "µs",     "ms",      "s", "sec", "secs", "second", "seconds", "m",
+        "min", "mins", "minute", "minutes", "h", "hr",  "hrs",  "hour",   "hours",   "msec"};
+    const auto from = end + (end < rest.size() && rest[end] == ' ' ? 1 : 0);
+    auto to = from;
+    while (to < rest.size() &&
+           (is_letter(rest[to]) || static_cast<unsigned char>(rest[to]) >= 0x80)) {
+        ++to;
+    }
+    if (std::ranges::contains(kUnits, rest.substr(from, to - from))) {
+        return to;
+    }
+    return joined || end >= 4 ? end : 0;
+}
 
 // The calls the results of message `at` answer: those of the reply before it.
 const provider::Message* reply_before(const provider::Messages& history, std::size_t at) {
@@ -134,12 +238,46 @@ bool is_repeat_line(std::string_view body) {
     return body.starts_with(kHead);
 }
 
+bool says_it_again(std::string_view was, std::string_view now) {
+    const auto line = was.starts_with(kHead) ? next_line(was, 0) : std::nullopt;
+    // What stands behind the line (a reminder) stays behind the result.
+    return line && now.size() == line->bytes + was.size() - line->size &&
+           now.ends_with(was.substr(line->size));
+}
+
 std::string_view repeatable(std::string_view tool, std::string_view result) {
     if (tool != "bash") {
         return result;
     }
     const auto first = result.find('\n');
     return first == result.npos ? std::string_view{} : result.substr(first + 1);
+}
+
+std::uint64_t gist(std::string_view result, std::string_view call_id, std::string_view temp) {
+    const auto log = call_id.empty() ? std::string{} : tools::safe_stem(call_id);
+    const std::array names{call_id, std::string_view{log}};
+    std::uint64_t sum = 0;
+    while (!result.empty()) {
+        const auto line = next_piece(result, '\n');
+        std::uint64_t hash = fnv1a({});
+        std::size_t kept = 0; // of the line, what is in the hash or was left out of it
+        for (std::size_t at = 0; at < line.size();) {
+            const auto size = passing(line, at, names, temp);
+            if (size == 0) {
+                ++at;
+                continue;
+            }
+            // `1 min 3 s` is as long a wait as `59 s`: one mark for all that stand together.
+            const bool goes_on = kept > 0 && trim(line.substr(kept, at - kept)).empty();
+            if (!goes_on) {
+                hash = fnv1a("#", fnv1a(line.substr(kept, at - kept), hash));
+            }
+            at += size;
+            kept = at;
+        }
+        sum += fnv1a(line.substr(kept), hash);
+    }
+    return sum;
 }
 
 std::optional<std::size_t> Brought::steps_to(const provider::Messages& history,

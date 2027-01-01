@@ -5,17 +5,22 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
 #include <iterator>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol::provider;
 using lol::provider::testing::decode_fixture;
 using lol::provider::testing::must;
 using lol::provider::testing::RecordingSink;
+namespace strict = lol::test::strict;
 
 namespace {
 
@@ -62,16 +67,24 @@ TEST_CASE("chat decoder: malformed chunks and error objects become ProviderError
     decoder->on_event("message", "{oops", sink);
     decoder->on_event("message", R"({"error":{"code":429,"message":"slow down"}})", sink);
     decoder->on_event("message", R"({"error":{"code":"1302","type":"rate_limit_error"}})", sink);
-    // Nothing names a busy or broken server: the request's fault, returned at once with its words.
+    // Words alone: it had begun to answer, so it broke (contracts § 2).
     decoder->on_event("message", R"({"error":{"message":"boom"}})", sink);
+    decoder->on_event("message", R"({"choices":[{"index":0,"error":{"message":"boom"}}]})", sink);
+    // A code nobody listed is the request's fault, returned at once with the server's words.
+    decoder->on_event("message", R"({"error":{"message":"boom","code":"1211"}})", sink);
     decoder->on_event("message", R"({"error":{"message":"x","type":"server_error"}})", sink);
     decoder->on_event(
         "message",
         R"({"error":{"message":"x","type":"invalid_request_error","code":"context_length_exceeded"}})",
         sink);
-    CHECK(sink.lines ==
-          std::vector<std::string>{
-              "error:0", "error:429", "error:429", "error:400", "error:500", "error:413"});
+    CHECK(sink.lines == std::vector<std::string>{"error:0",
+                                                 "error:429",
+                                                 "error:429",
+                                                 "error:500",
+                                                 "error:500",
+                                                 "error:400",
+                                                 "error:500",
+                                                 "error:413"});
 }
 
 TEST_CASE("chat decoder: a stream without finish_reason never claims a stop", "[provider][chat]") {
@@ -305,7 +318,31 @@ TEST_CASE("chat encoder: a result is named after its own call, where each reply 
     CHECK(body.at("messages").at(3).at("name") == "grep");
 }
 
-TEST_CASE("chat encoder: user images use image_url parts; bad args go back verbatim",
+TEST_CASE("chat encoder: two calls of one id in a turn: each result has the id and name of its own",
+          "[provider][chat]") {
+    // Failure first: both results were named `grep`, the first one's id was that of `read`.
+    const std::string model = GENERATE("moonshotai/kimi-k3", "anthropic/claude-opus-4.6");
+    CAPTURE(model);
+    const Request req{
+        .model = model,
+        .messages = {Message{.role = Role::assistant,
+                             .parts = {ToolCall{.id = "call_0", .name = "read"},
+                                       ToolCall{.id = "call_0", .name = "grep"}}},
+                     Message{.role = Role::tool,
+                             .parts = {ToolResult{.call_id = "call_0", .content = "a file"},
+                                       ToolResult{.call_id = "call_0", .content = "a match"}}}}};
+    auto ep = endpoint_for("openrouter", "https://openrouter.ai/api/v1");
+    ep.quirks.tool_result_name = true;
+    const auto m = body_of(encode_openai_chat(ep, req)).at("messages").as_array();
+    REQUIRE(m.size() == 3);
+    for (const std::size_t nth : {0U, 1U}) {
+        const auto& call = m.at(0).at("tool_calls").at(nth);
+        CHECK(m.at(nth + 1).at("tool_call_id") == call.at("id"));
+        CHECK(m.at(nth + 1).at("name") == call.at("function").at("name"));
+    }
+}
+
+TEST_CASE("chat encoder: user images use image_url parts; bad args go back inside an object",
           "[provider][chat]") {
     const auto ep = endpoint_for("vllm", "http://127.0.0.1:8000/v1");
     Request req{
@@ -318,7 +355,180 @@ TEST_CASE("chat encoder: user images use image_url parts; bad args go back verba
     const auto body = body_of(encode_openai_chat(ep, req));
     const auto& m = body.at("messages").as_array();
     CHECK(m[0].at("content").as_array()[1].at("image_url").at("url") == "data:image/jpeg;base64,B");
-    CHECK(m[1].at("tool_calls").as_array()[0].at("function").at("arguments") == "{bad");
+    CHECK(m[1].at("tool_calls").as_array()[0].at("function").at("arguments") ==
+          R"({"INVALID_JSON":"{bad"})");
+}
+
+TEST_CASE("openai encoders: a call that no server could read refuses no later request",
+          "[provider][chat][responses]") {
+    // Failure first: the text went back as it came, a server that reads it (llama.cpp, older vLLM)
+    // answered 400 or 500, and so it did to every request after that.
+    const auto dialect = GENERATE(Dialect::openai_chat, Dialect::openai_responses);
+    const auto wire = dialect == Dialect::openai_chat ? strict::Wire::openai_chat
+                                                      : strict::Wire::openai_responses;
+    CAPTURE(to_string(dialect));
+    auto ep = endpoint_for("llama", "http://127.0.0.1:8080/v1");
+    ep.dialect = dialect;
+    Request req{.model = "m", .messages = {Message{.role = Role::user, .parts = {Text{"go"}}}}};
+    std::string before;
+    int n = 0;
+    for (const std::string raw :
+         {"{\"path\": \"a", " ", "[1]", "\"{\\\"path\\\": 1}\"", "not json \x02 \xFF"}) {
+        CAPTURE(raw);
+        const auto id = std::format("call_{}", ++n);
+        // As the store keeps it, so a session of an older lol is cured too.
+        const Message call{.role = Role::assistant,
+                           .parts = {ToolCall{.id = id, .name = "read", .raw_args = raw}},
+                           .provider = "llama"};
+        const auto stored = message_from_json(to_json(call));
+        REQUIRE(stored.has_value());
+        req.messages.push_back(*stored);
+        req.messages.push_back(
+            Message{.role = Role::tool, .parts = {ToolResult{.call_id = id, .content = "no"}}});
+        const auto body = encode(ep, req).body;
+        const auto refusal = strict::check(wire, body);
+        INFO(refusal.value_or(strict::Refusal{}).body);
+        CHECK_FALSE(refusal.has_value());
+        // The next request repeats this one: the prompt cache is keyed by it.
+        CHECK(body.starts_with(before));
+        before = body.substr(0, body.find("]", body.rfind("\"no\"")));
+    }
+}
+
+TEST_CASE("chat encoder: Claude gets the call ids of another model as it takes them",
+          "[provider][chat]") {
+    // Failure first: Kimi to Claude, both at OpenRouter, "Provider returned error" (400) for every
+    // request from then on (cline/cline#8942).
+    const auto ids_for = [](std::string model) {
+        Request req{.model = std::move(model),
+                    .messages = {Message{.role = Role::user, .parts = {Text{"go"}}}}};
+        for (const std::string id : {"functions.glob:0", "call_0", "call_0"}) {
+            req.messages.push_back(Message{.role = Role::assistant,
+                                           .parts = {ToolCall{.id = id, .name = "glob"}},
+                                           .model = "moonshotai/kimi-k3",
+                                           .provider = "openrouter"});
+            req.messages.push_back(
+                Message{.role = Role::tool, .parts = {ToolResult{.call_id = id, .content = "a"}}});
+        }
+        const auto sent =
+            encode_openai_chat(endpoint_for("openrouter", "https://openrouter.ai/api/v1"), req);
+        const auto refusal = strict::check(strict::Wire::openai_chat, sent.body);
+        INFO(refusal.value_or(strict::Refusal{}).body);
+        CHECK_FALSE(refusal.has_value());
+        const auto body = body_of(sent);
+        std::vector<std::string> ids;
+        for (const std::size_t at : {1U, 3U, 5U}) {
+            const auto& id = body.at("messages").at(at).at("tool_calls").at(0).at("id");
+            CHECK(body.at("messages").at(at + 1).at("tool_call_id") == id);
+            ids.emplace_back(id.as_string());
+        }
+        return ids;
+    };
+    CHECK(ids_for("anthropic/claude-opus-4.6") ==
+          std::vector<std::string>{"functions_glob_0", "call_0", "call_0_2"});
+    CHECK(ids_for("moonshotai/kimi-k3") ==
+          std::vector<std::string>{"functions.glob:0", "call_0", "call_0"});
+}
+
+TEST_CASE("encoders: a tool name no server takes back is sent as one it takes",
+          "[provider][chat][responses][anthropic]") {
+    // Failure first: "string does not match pattern", for this request and every later one.
+    const auto dialect =
+        GENERATE(Dialect::openai_chat, Dialect::openai_responses, Dialect::anthropic);
+    CAPTURE(to_string(dialect));
+    auto ep = endpoint_for("here", "https://llm.example.test/v1");
+    ep.dialect = dialect;
+    ep.quirks.tool_result_name = true;
+
+    struct Case {
+        std::string called;
+        std::string sent;
+    };
+
+    for (const auto& c : {Case{"multi_tool_use.parallel", "batch"}, // which it is, for lol
+                          Case{"functions.read", "read"},
+                          Case{"read file\n", "read_file_"},
+                          Case{"", "unnamed"},
+                          Case{std::string(70, 'n'), std::string(64, 'n')},
+                          Case{"read", "read"}}) {
+        CAPTURE(c.called);
+        const Request req{
+            .model = "claude-opus-4-6",
+            .messages = {
+                Message{.role = Role::user, .parts = {Text{"go"}}},
+                Message{.role = Role::assistant, .parts = {ToolCall{.id = "a", .name = c.called}}},
+                Message{.role = Role::tool,
+                        .parts = {ToolResult{.call_id = "a", .content = "unknown tool"}}}}};
+        const auto sent = encode(ep, req);
+        const auto refusal = strict::check(must(strict::wire_of("POST", sent.url)), sent.body);
+        INFO(refusal.value_or(strict::Refusal{}).body);
+        CHECK_FALSE(refusal.has_value());
+        CHECK(sent.body.contains(std::format(R"("name":"{}")", c.sent)));
+        if (dialect == Dialect::openai_chat) {
+            CHECK(body_of(sent).at("messages").at(2).at("name").as_string() == c.sent);
+        }
+    }
+}
+
+TEST_CASE("chat decoder: calls of one reply that share an id are calls of their own",
+          "[provider][chat]") {
+    // Failure first: both calls' arguments ran into one, which no tool could read.
+    const auto calls_of = [](const std::vector<std::string>& deltas) {
+        auto decoder = make_decoder(Dialect::openai_chat);
+        Assembler assembler;
+        for (const auto& delta : deltas) {
+            decoder->on_event(
+                "message",
+                std::format(R"({{"choices":[{{"index":0,"delta":{{"tool_calls":[{}]}}}}]}})",
+                            delta),
+                assembler);
+        }
+        decoder->finish(assembler);
+        std::vector<ToolCall> calls;
+        for (const auto& part : assembler.take().parts) {
+            calls.push_back(std::get<ToolCall>(part));
+        }
+        return calls;
+    };
+    const auto two = calls_of(
+        {R"({"index":0,"id":"call_0","function":{"name":"read","arguments":"{\"path\":"}})",
+         R"({"index":1,"id":"call_0","function":{"name":"grep","arguments":"{\"pattern\":"}})",
+         R"({"index":0,"function":{"arguments":"\"a\"}"}})",
+         R"({"index":1,"id":"call_0","function":{"arguments":"\"b\"}"}})"});
+    REQUIRE(two.size() == 2);
+    CHECK(two[0].id == "call_0");
+    CHECK(two[1].id != "call_0");
+    CHECK(two[0].args == boost::json::parse(R"({"path":"a"})"));
+    CHECK(two[1].name == "grep");
+    CHECK(two[1].args == boost::json::parse(R"({"pattern":"b"})"));
+
+    // A piece on a new index that names no tool goes on with the call of its id.
+    const auto one = calls_of(
+        {R"({"index":0,"id":"call_7","function":{"name":"read","arguments":"{\"path\":"}})",
+         R"({"index":1,"id":"call_7","function":{"arguments":"\"a\"}"}})"});
+    REQUIRE(one.size() == 1);
+    CHECK(one[0].args == boost::json::parse(R"({"path":"a"})"));
+
+    // Another id on an index is another call, also where lol gave the one before it an id of its
+    // own: that the id was taken, or came late, or not at all, changes nothing about the wire's.
+    const auto three = calls_of(
+        {R"({"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":\"x\"}"}})",
+         R"({"index":1,"id":"a","function":{"name":"grep","arguments":"{\"pattern\":"}})",
+         R"({"index":1,"id":"a","function":{"arguments":"\"y\"}"}})",
+         R"({"index":1,"id":"b","function":{"name":"glob","arguments":"{\"pattern\":\"z\"}"}})"});
+    REQUIRE(three.size() == 3);
+    CHECK(three[1].name == "grep");
+    CHECK(three[1].args == boost::json::parse(R"({"pattern":"y"})"));
+    CHECK(three[2].id == "b");
+    CHECK(three[2].name == "glob");
+    CHECK(three[2].args == boost::json::parse(R"({"pattern":"z"})"));
+    const auto late = calls_of(
+        {R"({"index":0,"function":{"name":"read","arguments":""}})",
+         R"({"index":0,"id":"a","function":{"arguments":"{\"path\":\"x\"}"}})",
+         R"({"index":0,"id":"b","function":{"name":"grep","arguments":"{\"pattern\":\"y\"}"}})"});
+    REQUIRE(late.size() == 2);
+    CHECK(late[0].args == boost::json::parse(R"({"path":"x"})"));
+    CHECK(late[1].name == "grep");
 }
 
 TEST_CASE("chat decoder: tool calls assemble by index across providers", "[provider][chat]") {

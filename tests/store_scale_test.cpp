@@ -37,6 +37,7 @@ using lol::store::test::FakeClock;
 using lol::store::test::paths_of;
 using lol::store::test::read_file;
 using lol::store::test::TempDir;
+using lol::store::test::write_file;
 using namespace std::chrono_literals;
 
 namespace {
@@ -256,9 +257,11 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
         auto ticket =
             heavy::Ticket::enqueue(db, {.repo = "/r1", .cmd = "make"}, 1, clock.at()).value();
         REQUIRE(ticket.ahead());
+        REQUIRE(ticket.held_by());
         const auto slot = ticket.try_take(clock.at()).value();
         REQUIRE(heavy::holders(db));
     }
+    write_file(paths.cache / "old.log", "x"); // the open sessions' messages are asked for it
     for (const auto& job : Maintenance(db, paths, clock.now()).run({})) {
         INFO(job.job);
         CHECK_FALSE(job.error);
@@ -302,7 +305,8 @@ void fill(Db& db, TimePoint now, int sessions, int messages, int usage) {
 TEST_CASE("scale: no statement of the store reads a whole table", "[store]") {
     const TempDir dir;
     const auto paths = paths_of(dir);
-    const FakeClock clock;
+    FakeClock clock;
+    clock.past_the_files(std::chrono::days(30));
     auto db = Db::open(paths.db()).value();
     fill(db, clock.at(), 12, 2, 2);
     REQUIRE(messages::clear(db, 3));

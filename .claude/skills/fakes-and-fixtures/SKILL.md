@@ -34,3 +34,4 @@ A case that stays long because its input is big is tagged `[slow]`: the inner lo
 2. One double per seam, shared through `tests/support/`; never a second copy in a test file.
 3. SSE fixtures are byte-exact recordings (keys scrubbed) or hand-written from the official docs, one file per scenario: a stream is `.sse` (`text`, `tool_call`, `thinking`, `truncated`), a refused request `.http`, named after its status (`429.http`).
 4. A fake that can't fail is half a fake: give it a failure mode and test that path first.
+5. Never `CHECK(co_await …)`: Catch2 names the expression more than once, and GCC 14 awaits it each time. Await into a variable, then check that.

@@ -659,7 +659,12 @@ private:
         const std::string target(req.target());
         const auto colon = target.rfind(':');
         auto upstream = std::make_shared<tcp::socket>(ioc_);
-        const tcp::endpoint ep(asio::ip::make_address(target.substr(0, colon)),
+        boost::system::error_code name; // a test server's: it is here, as the name says nowhere
+        auto address = asio::ip::make_address(target.substr(0, colon), name);
+        if (name) {
+            address = asio::ip::address_v4::loopback();
+        }
+        const tcp::endpoint ep(address,
                                static_cast<std::uint16_t>(std::stoi(target.substr(colon + 1))));
         if (auto got = co_await upstream->async_connect(ep, kTuple); std::get<0>(got)) {
             const auto reply = http_response(502);

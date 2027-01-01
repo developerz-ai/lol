@@ -1,4 +1,5 @@
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/web/host.hpp"
 #include "lol/tools/web/html.hpp"
 
 #include "support/tools_web_fakes.hpp"
@@ -672,6 +673,44 @@ TEST_CASE("a URL as pages write it resolves as in a browser", "[tools][web][html
         CAPTURE(script);
         CHECK(md(std::format("<p><a href=\"{}\">open</a></p>", script)) == "open");
     }
+}
+
+TEST_CASE("a host outside ASCII is named as the DNS has it", "[tools][web][html]") {
+    // `b%C3%BCcher.example` was asked for, a name no server has. The answers are Python's
+    // encoder's.
+    CHECK(ascii_host("bücher.example") == "xn--bcher-kva.example");
+    CHECK(ascii_host("b%C3%BCcher.example") == "xn--bcher-kva.example");
+    CHECK(ascii_host("BÜCHER.Example") == "xn--bcher-kva.example");
+    CHECK(ascii_host("münchen-ost.example") == "xn--mnchen-ost-9db.example");
+    CHECK(ascii_host("faß.example") == "xn--fa-hia.example");
+    CHECK(ascii_host("ŻÓŁĆ.example") == "xn--kda4b0koi.example");
+    CHECK(ascii_host("ПРИМЕР.РФ") == "xn--e1afmkfd.xn--p1ai");
+    CHECK(ascii_host("例え。テスト") == "xn--r8jz45g.xn--zckzah");
+    CHECK(ascii_host("他们为什么不说中文") == "xn--ihqwcrb4cv8a8dqg056pqjye");
+    CHECK(ascii_host("3年b組金八先生") == "xn--3b-ww4c5e180e575a65lsy2b");
+    for (const auto* same : {"", "a.example", "A.example", "a%20b", "[::1]"}) {
+        CAPTURE(same);
+        CHECK_FALSE(ascii_host(same));
+    }
+    std::string long_label;
+    for (int i = 0; i < 64; ++i) {
+        long_label += "ü";
+    }
+    for (const auto& no_name : {std::string("ü b"),
+                                std::string("ü/b"),
+                                std::string("\xFC.example"),
+                                std::string("\xC3"),
+                                long_label}) {
+        CAPTURE(no_name);
+        CHECK_FALSE(ascii_host(no_name));
+    }
+    CHECK(encode_url("https://ü:ö@bücher.example:8080/ü?q=ü#ü") ==
+          "https://%C3%BC:%C3%B6@xn--bcher-kva.example:8080/%C3%BC?q=%C3%BC#%C3%BC");
+    CHECK(encode_url("bücher.example/x") == "b%C3%BCcher.example/x"); // no host: a path
+    CHECK(resolve_url("https://a.example/", "//bücher.example/x") ==
+          "https://xn--bcher-kva.example/x");
+    CHECK(md("<p><a href=\"https://bücher.example/\">b</a></p>") ==
+          "[b](https://xn--bcher-kva.example/)");
 }
 
 TEST_CASE("only a page's head is searched for a refresh", "[tools][web][html]") {

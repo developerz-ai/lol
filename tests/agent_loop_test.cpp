@@ -829,6 +829,291 @@ TEST_CASE("loop: a commit, or a word from the user, starts the repeat count agai
               inbox) == 0);
 }
 
+namespace {
+
+// `make test`, `n` times: what it says is `says(run)`. With `edits`, a shell line of another text
+// goes in front of each, and calls it. How many of the tests were refused.
+int refused_tests(Rig& rig,
+                  int n,
+                  const std::function<std::string(int)>& says,
+                  const std::function<void()>& edits = {}) {
+    int runs = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        if (string_arg(c, "command") == "make test") {
+            return ok(c, says(++runs));
+        }
+        edits();
+        return ok(c, "exit=0 (2 ms)");
+    });
+    for (int i = 0; i < n; ++i) {
+        if (edits) {
+            rig.provider.push(calls({call(std::format("e{}", i),
+                                          "bash",
+                                          {{"command", std::format("sed -i s/1/{}/ a.c", i)}})}));
+        }
+        rig.provider.push(calls({call(std::format("t{}", i), "bash", {{"command", "make test"}})}));
+    }
+    rig.provider.push(say("Done.\nChanged: a.c\nVerified: make test → 0"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("make the tests pass");
+        }(ex, rig);
+    });
+    return n - runs;
+}
+
+// The same failure each time, as test programs tell it: it took another time, has another pid and
+// seed, and tests that run side by side end in another order.
+std::string same_failure(int run) {
+    const std::array lines{std::format("ok adds (0.0{}s)", run),
+                           std::string("FAIL divides: 1 != 2"),
+                           std::format("[pid {}] seed={}", 48210 + run, 90001 * run)};
+    const auto at = static_cast<std::size_t>(run);
+    return std::format("exit=1 ({} ms)\n{}\n{}\n{}\n1 failed, 1 passed in {}.31s",
+                       run * 700,
+                       lines[at % 3],
+                       lines[(at + 1) % 3],
+                       lines[(at + 2) % 3],
+                       run);
+}
+
+} // namespace
+
+TEST_CASE(
+    "loop: a test that fails the same way with nothing changed is stopped, whatever its times",
+    "[agent][loop]") {
+    Rig rig;
+    int tree = 0;
+    rig.tools.files = [&] { return std::format("tree {}", tree); };
+    CHECK(refused_tests(rig, 12, same_failure) == 5); // from the 8th on
+
+    Rig unknown; // no git: as if nothing changed
+    CHECK(refused_tests(unknown, 12, same_failure) == 5);
+
+    Rig writes; // a report of its own at each run
+    writes.tools.files = rig.tools.files;
+    CHECK(refused_tests(writes, 12, [&](int run) {
+              ++tree;
+              return same_failure(run);
+          }) == 5);
+}
+
+TEST_CASE("loop: a test run again after a shell line changed files is no loop", "[agent][loop]") {
+    Rig rig;
+    int tree = 0;
+    rig.tools.files = [&] { return std::format("tree {}", tree); };
+    CHECK(refused_tests(rig, 20, same_failure, [&] { ++tree; }) == 0);
+
+    Rig nothing; // lines that change no file
+    nothing.tools.files = rig.tools.files;
+    CHECK(refused_tests(nothing, 12, same_failure, [] {}) == 5);
+}
+
+TEST_CASE("loop: of identical calls side by side each is counted in its own place",
+          "[agent][loop]") {
+    // Failure first: all of them were counted before git had answered for the first, and the third
+    // was refused as the eighth.
+    const auto refused = [](bool changes) {
+        Rig rig;
+        int tree = 0;
+        rig.tools.files = [&] { return std::format("tree {}", tree); };
+        rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+        rig.tools.add("bash", [&](const auto& c, const auto&) {
+            ++tree;
+            return ok(c, "exit=0 (2 ms)");
+        });
+        const auto reads = [](int from, int to) {
+            std::vector<lol::provider::ToolCall> out;
+            for (int i = from; i < to; ++i) {
+                out.push_back(call(std::format("r{}", i), "read", {{"path", "a.cpp"}}));
+            }
+            return calls(std::move(out));
+        };
+        rig.provider.push(reads(0, 1));
+        rig.provider.push(reads(1, 2));
+        if (changes) {
+            rig.provider.push(calls({call("s", "bash", {{"command", "sed -i s/1/2/ a.cpp"}})}));
+        }
+        rig.provider.push(reads(2, 8));
+        rig.provider.push(reads(8, 9));
+        rig.provider.push(say("done"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto end = co_await agent.run("look at it");
+                h = agent.history();
+                co_return end;
+            }(ex, rig, history);
+        });
+        std::vector<std::string> out;
+        for (const auto& message : history) {
+            for (const auto* result : results_of(message)) {
+                if (result->is_error) {
+                    out.push_back(result->call_id);
+                }
+            }
+        }
+        return out;
+    };
+    CHECK(refused(false) == std::vector<std::string>{"r7", "r8"}); // the 8th and the 9th
+    CHECK(refused(true).empty()); // a change behind the 2nd: these are the first seven
+}
+
+TEST_CASE("loop: a failing test that works in a new temp directory each time is stopped",
+          "[agent][loop]") {
+    // Failure first: each run said something new, for ever.
+    Rig rig;
+    CHECK(refused_tests(rig, 12, [](int run) {
+              return std::format("exit=1 (5 ms)\nE assert 1 == 2\n  tmp_path = "
+                                 "PosixPath('/tmp/pytest-of-me/pytest-{}/test_add0')\n"
+                                 "container 3f9ad{:07x}\n1 failed",
+                                 run,
+                                 run);
+          }) == 5);
+}
+
+TEST_CASE("loop: a call that says something new each time is told how to wait, and stopped late",
+          "[agent][loop]") {
+    // A deploy that is polled, or a test with a number of its own in each run: nobody can tell.
+    const auto new_each_time = [](int run) {
+        return std::format("exit=1 (5 ms)\nup {} of 900", run);
+    };
+    const auto told = [](const Rig& rig) {
+        const auto all = all_text(rig.provider.requests().back().messages);
+        std::vector<int> at;
+        for (int run = 1; run <= 60; ++run) {
+            if (all.contains(
+                    std::format("<lol-reminder>this exact call has run {} times, and", run))) {
+                at.push_back(run);
+            }
+        }
+        return at;
+    };
+    Rig polls;
+    CHECK(refused_tests(polls, 45, new_each_time) == 6); // from the 40th on
+    CHECK(told(polls) == std::vector{12, 24, 36});
+    CHECK(all_text(polls.provider.requests().back().messages)
+              .contains("refused: this exact call has run 39 times"));
+
+    Rig edits; // by a shell line in front of each run
+    int tree = 0;
+    edits.tools.files = [&] { return std::format("tree {}", tree); };
+    CHECK(refused_tests(edits, 45, new_each_time, [&] { ++tree; }) == 0);
+    CHECK(told(edits).empty());
+}
+
+TEST_CASE("loop: a call that says something new is no loop, one that says two things in turn is",
+          "[agent][loop]") {
+    Rig fewer; // a database that is filled meanwhile, a service that comes up
+    CHECK(refused_tests(fewer, 20, [](int run) {
+              return std::format("exit=1 (5 ms)\n{} failed", 30 - run);
+          }) == 0);
+
+    Rig flaky;
+    CHECK(refused_tests(flaky, 20, [](int run) {
+              return std::format("exit={} (5 ms)", run % 2);
+          }) == 12); // the 2nd run says the other one, and the 8th from there is refused
+}
+
+TEST_CASE("loop: what works in silence is not taken for polling", "[agent][loop]") {
+    const auto told = [](const std::function<std::string(int)>& command) {
+        Rig rig;
+        rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (3 ms)"); });
+        for (int i = 0; i < 9; ++i) {
+            rig.provider.push(
+                calls({call(std::format("m{}", i), "bash", {{"command", command(i)}})}));
+        }
+        rig.provider.push(say("done"));
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                co_return co_await agent.run("set it up");
+            }(ex, rig);
+        });
+        return std::ranges::any_of(rig.provider.requests(), [](const auto& req) {
+            return last_text(req).contains("brought nothing new");
+        });
+    };
+    CHECK_FALSE(told([](int i) { return std::format("mkdir -p src/{}", i); }));
+    CHECK(told([](int i) { return i % 2 == 0 ? "test -f a.lock" : "test -f b.lock"; }));
+}
+
+namespace {
+
+// Asked how the files stand, it never answers.
+class NeverTells final : public Toolbox {
+public:
+    explicit NeverTells(FakeTools& tools) : tools_(tools) {}
+
+    std::function<void()> asked{};
+
+    [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+        return tools_.defs();
+    }
+
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& c) const override {
+        return tools_.parallel_safe(c);
+    }
+
+    asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                      const CallContext& ctx) override {
+        co_return co_await tools_.call(c, ctx);
+    }
+
+    asio::awaitable<std::string> files_now(std::string_view /*agent*/,
+                                           std::filesystem::path /*start*/,
+                                           std::string /*since*/) override {
+        asio::steady_timer never(co_await asio::this_coro::executor, std::chrono::hours{1});
+        asked();
+        co_await never.async_wait(asio::use_awaitable);
+        co_return std::string{};
+    }
+
+private:
+    FakeTools& tools_;
+};
+
+} // namespace
+
+TEST_CASE("loop: an Esc while it looks what a call changed leaves the call's result",
+          "[agent][loop]") {
+    Rig rig;
+    NeverTells tools(rig.tools);
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=1 (3 ms)\nred"); });
+    for (int i = 0; i < 3; ++i) {
+        rig.provider.push(calls({call(std::format("t{}", i), "bash", {{"command", "make test"}})}));
+    }
+    Messages history;
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, NeverTells& box, Messages& h) -> asio::awaitable<TurnEnd> {
+            const auto base = r.services();
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{base.model,
+                                 box,
+                                 base.observer,
+                                 base.cwd,
+                                 base.scratch_dir,
+                                 base.inbox,
+                                 base.commands,
+                                 nullptr,
+                                 nullptr});
+            box.asked = [&agent] { agent.cancel(); };
+            auto e = co_await agent.run("make the tests pass");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, tools, history);
+    });
+    CHECK(end.status == TurnEnd::Status::cancelled);
+    REQUIRE_FALSE(history.empty());
+    const auto results = results_of(history[history.size() - 1]);
+    REQUIRE(results.size() == 1);
+    CHECK(results.front()->content.starts_with("exit=1 (3 ms)\nred"));
+    CHECK_FALSE(results.front()->is_error);
+}
+
 TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent][loop]") {
     Rig rig;
     const std::string big(std::size_t{40} * 1024, 'x');

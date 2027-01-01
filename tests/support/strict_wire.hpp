@@ -18,6 +18,10 @@
 // |                         | the latest turn's text unchanged   |                               |
 // | every call answered     | tool_use ↔ tool_result next turn   | tool_calls ↔ tool messages;   |
 // |                         |                                    | function_call ↔ _output       |
+// | ids of calls            | Claude: letters, digits, `_`, `-`; | Chat: Claude's, the same      |
+// |                         | no two in the conversation alike   |                               |
+// | names of calls          | the same characters                | the same characters           |
+// | arguments of calls      | an object                          | the JSON of an object         |
 // | roles                   | user/assistant; no prefill on      | system/developer/user/        |
 // |                         | Claude ≥ 4.6                       | assistant/tool                |
 // | empty text              | text blocks non-empty, non-blank;  | an assistant message says     |
@@ -29,6 +33,8 @@
 // The messages are the vendors' documented ones (platform.claude.com/docs/en/api/errors and
 // thinking-troubleshooting; OpenAI's as its API returns them). The UTF-8 one is the documented
 // rule, never seen live (findings/gaps.md § Not covered), so only its status and type are pinned.
+// OpenAI does not read a call's arguments. The servers that do are llama.cpp, whose words these are
+// (its status is a 500), and vLLM until 2026, whose status it is.
 //
 // Signatures: a strict fake signs a thinking block it hands out with sign_thinking() — the hash
 // of everything before the block, and of its text. A signature in any other form (a recorded
@@ -117,6 +123,37 @@ inline std::string_view str(const boost::json::value* v) {
 
 inline std::string_view str(const boost::json::object& o, std::string_view key) {
     return str(o.if_contains(key));
+}
+
+// `^[a-zA-Z0-9_-]+$`
+inline bool plain(std::string_view name) {
+    return !name.empty() &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                  "0123456789_-") == std::string_view::npos;
+}
+
+// A call in OpenAI's two formats, by the object with its `name` and `arguments`; `at`: where that
+// object is in the body. A test's own body may leave either out.
+inline std::optional<Refusal>
+check_openai_call(Wire wire, const boost::json::object& call, const std::string& at) {
+    if (call.contains("name") && !plain(str(call, "name"))) {
+        return refuse(wire,
+                      std::format("Invalid '{}.name': string does not match pattern. Expected a "
+                                  "string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                                  at),
+                      at + ".name");
+    }
+    if (call.contains("arguments")) {
+        boost::system::error_code ec;
+        const auto arguments = boost::json::parse(str(call, "arguments"), ec);
+        if (ec || !arguments.is_object()) {
+            return refuse(wire,
+                          "Failed to parse tool call arguments as JSON: " +
+                              (ec ? ec.message() : std::string{"no object"}),
+                          at + ".arguments");
+        }
+    }
+    return std::nullopt;
 }
 
 // FNV-1a 64: stable across processes and builds, unlike std::hash.
@@ -347,7 +384,8 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
     }
     const auto model = claude(str(body, "model"));
     Prefixes prefixes{body};
-    std::vector<std::string> open_calls; // tool_use ids of the previous assistant turn
+    std::vector<std::string> open_calls;     // tool_use ids of the previous assistant turn
+    std::set<std::string, std::less<>> used; // tool_use ids so far
     std::size_t open_turn = 0;
     std::size_t last_assistant = messages.size();
     for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -411,7 +449,35 @@ inline std::optional<Refusal> check_anthropic(const boost::json::object& body) {
                                               i,
                                               j));
                 }
-                calls.emplace_back(str(block, "id"));
+                const auto id = str(block, "id");
+                if (model && !plain(id)) {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}.tool_use.id: String should "
+                                              "match pattern '^[a-zA-Z0-9_-]+$'",
+                                              i,
+                                              j));
+                }
+                if (!used.emplace(id).second && model) {
+                    return refuse(
+                        Wire::anthropic,
+                        std::format("messages.{}.content.{}: `tool_use` ids must be unique", i, j));
+                }
+                if (block.contains("name") && !plain(str(block, "name"))) {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}.tool_use.name: String should "
+                                              "match pattern '^[a-zA-Z0-9_-]{{1,128}}$'",
+                                              i,
+                                              j));
+                }
+                if (const auto* input = block.if_contains("input");
+                    input != nullptr && !input->is_object()) {
+                    return refuse(Wire::anthropic,
+                                  std::format("messages.{}.content.{}.tool_use.input: Input should "
+                                              "be a valid dictionary",
+                                              i,
+                                              j));
+                }
+                calls.emplace_back(id);
             } else if (type == "tool_result") {
                 const auto id = str(block, "tool_use_id");
                 if (std::ranges::find(open_calls, id) == open_calls.end()) {
@@ -512,7 +578,9 @@ inline std::optional<Refusal> check_openai_chat(const boost::json::object& body)
                       "messages");
     }
     const auto& messages = all->get_array();
+    const auto model = claude(str(body, "model"));
     std::vector<std::string> open_calls;
+    std::set<std::string, std::less<>> used; // ids of calls so far
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto param = std::format("messages.[{}]", i);
         if (!messages[i].is_object()) {
@@ -568,9 +636,31 @@ inline std::optional<Refusal> check_openai_chat(const boost::json::object& body)
                           param + ".content");
         }
         if (has_calls) {
-            for (const auto& c : calls->get_array()) {
-                if (c.is_object()) {
-                    open_calls.emplace_back(str(c.get_object(), "id"));
+            for (std::size_t j = 0; j < calls->get_array().size(); ++j) {
+                const auto& c = calls->get_array()[j];
+                if (!c.is_object()) {
+                    continue;
+                }
+                const auto id = str(c.get_object(), "id");
+                if (model && (!plain(id) || !used.emplace(id).second)) { // OpenRouter passes it on
+                    return refuse(
+                        Wire::openai_chat,
+                        std::format("Provider returned error: messages.{}.content.{}.tool_use.id: "
+                                    "{}",
+                                    i,
+                                    j,
+                                    plain(id) ? "`tool_use` ids must be unique"
+                                              : "String should match pattern '^[a-zA-Z0-9_-]+$'"));
+                }
+                open_calls.emplace_back(id);
+                const auto* function = c.get_object().if_contains("function");
+                if (function != nullptr && function->is_object()) {
+                    if (auto refusal = check_openai_call(
+                            Wire::openai_chat,
+                            function->get_object(),
+                            std::format("messages[{}].tool_calls[{}].function", i, j))) {
+                        return refusal;
+                    }
                 }
             }
         }
@@ -602,6 +692,10 @@ inline std::optional<Refusal> check_openai_responses(const boost::json::object& 
         const auto type = str(item, "type");
         if (type == "function_call") {
             calls.emplace_back(str(item, "call_id"));
+            if (auto refusal =
+                    check_openai_call(Wire::openai_responses, item, std::format("input[{}]", i))) {
+                return refusal;
+            }
         } else if (type == "function_call_output") {
             const auto id = str(item, "call_id");
             if (std::ranges::find(calls, id) == calls.end()) {

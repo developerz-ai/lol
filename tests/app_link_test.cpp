@@ -1,6 +1,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/link.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/tools/heavy.hpp"
 
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
@@ -398,6 +399,21 @@ TEST_CASE("app link: text that streams is written while it does", "[app]") {
     CHECK(within(10s, [&] { return rig.kinds().back() == "text"; }));
     rig.link->on_text("main", "two");
     CHECK(within(10s, [&] { return text_of(rig.last(), "delta") == "two"; }));
+}
+
+TEST_CASE("app link: main's command that waits for a heavy slot is told in a notice", "[app]") {
+    const Rig rig;
+    rig.session();
+    const auto before = rig.events().size();
+    const tools::HeavyWait wait{.holder = "bin/check", .repo = "/home/me/api", .ahead = 0};
+    rig.link->on_queue("worker:a", "make lint", wait, true);
+    CHECK(rig.events().size() == before); // main's voice only, as on the screen
+    rig.link->on_queue("main", "make test", wait, true);
+    CHECK(text_of(rig.last(), "t") == "notice");
+    CHECK(text_of(rig.last(), "text") ==
+          "`make test` waits for a heavy slot: `bin/check` in api has it");
+    rig.link->on_queue("main", "make test", wait, false);
+    CHECK(rig.events().size() == before + 1);
 }
 
 TEST_CASE("app link: a run is told in order, each thing when it changed", "[app]") {

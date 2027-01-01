@@ -18,6 +18,7 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -371,6 +372,28 @@ public:
                       std::span<const std::filesystem::path> paths) override {
         std::scoped_lock lock(mu_);
         forgotten.insert(forgotten.end(), paths.begin(), paths.end());
+    }
+
+    std::vector<std::string> gone{}; // forget_shown: `<agent> <call>`, in order
+
+    void forget_shown(std::string_view agent, std::span<const std::string> calls) override {
+        std::scoped_lock lock(mu_);
+        for (const auto& call : calls) {
+            gone.push_back(std::format("{} {}", agent, call));
+        }
+    }
+
+    std::function<std::string()> files{}; // files_now; unset: nobody can tell
+
+    asio::awaitable<std::string> files_now(std::string_view /*agent*/,
+                                           std::filesystem::path /*start*/,
+                                           std::string /*since*/) override {
+        if (!files) {
+            co_return std::string{};
+        }
+        // As the real one, which asks git on the pool: the calls beside this one go on meanwhile.
+        co_await asio::post(co_await asio::this_coro::executor, asio::use_awaitable);
+        co_return files();
     }
 
     std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) override {

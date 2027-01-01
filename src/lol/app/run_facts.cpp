@@ -732,6 +732,28 @@ bool RunFacts::changed_by_run(std::span<const TreePrint> trees, const Patience& 
     });
 }
 
+std::string RunFacts::files_now(const fs::path& cwd,
+                                const std::string& since,
+                                const std::stop_token& stop) const {
+    const auto patience = from_now(stop);
+    const auto print = reader_ ? reader_->read(cwd, patience) : Told<TreePrint>{};
+    if (!print || print->tree.empty()) {
+        return {};
+    }
+    auto now = std::format("{} {}", print->tree, print->top.string());
+    const auto at = since.find(' ');
+    if (at == since.npos || since == now || since.substr(at + 1) != print->top.string()) {
+        return now;
+    }
+    // Not each file that differs is one: `lol -p --json > run.jsonl` grows with every step.
+    const auto changed =
+        reader_->changed({.top = print->top, .tree = since.substr(0, at)}, *print, patience);
+    if (!changed) {
+        return {};
+    }
+    return changed->empty() ? since : now;
+}
+
 void RunFacts::look(const std::stop_token& stop) {
     std::vector<CheckList::Entry> held;
     std::uint64_t as_of = 0;

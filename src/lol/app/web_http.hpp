@@ -9,13 +9,17 @@ namespace lol::app {
 // for the session, with the proxy from the environment (net keeps it off unless passed in).
 class NetWebHttp final : public tools::web::Http {
 public:
-    explicit NetWebHttp(net::HttpsClient& client) : client_(client) {}
+    // `pages`: for what a person would look at in a browser (net::Request::close_ends_body), not
+    // for the messages of a protocol.
+    explicit NetWebHttp(net::HttpsClient& client, bool pages = false)
+        : client_(client), pages_(pages) {}
 
     boost::asio::awaitable<std::expected<tools::web::HttpResponse, std::string>>
     request(tools::web::HttpRequest request) override;
 
 private:
     net::HttpsClient& client_;
+    bool pages_;
 };
 
 // The method name tools use ("GET", "post") as net's enum; nullopt for anything else.

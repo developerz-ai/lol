@@ -1631,6 +1631,8 @@ struct Stream::Impl {
     std::string url;
     std::chrono::milliseconds idle_timeout{};
     std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
+    bool close_ends_body = false;                   // Request::close_ends_body
+    bool maybe_cut = false;                         // Stream::maybe_cut()
     bool body_started = false;
     std::optional<Clock::time_point> end_by{}; // no read waits past it
     bool sent = false;                // the whole request was written: Error::sent of every failure
@@ -1700,6 +1702,10 @@ std::optional<std::uint64_t> Stream::content_length() const noexcept {
     return length ? std::optional<std::uint64_t>(*length) : std::nullopt;
 }
 
+bool Stream::maybe_cut() const noexcept {
+    return impl_->maybe_cut;
+}
+
 asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
     Impl& s = *impl_;
     if (s.error) {
@@ -1756,8 +1762,10 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
             co_return std::unexpected(
                 s.fail(make_error(Code::cancelled, "response read cancelled")));
         }
-        if (ec == asio::error::eof && n == 0) {
+        const bool unsaid = s.close_ends_body && ec == ssl::error::stream_truncated;
+        if ((ec == asio::error::eof || unsaid) && n == 0) {
             s.parser->put_eof(ec); // ends a close-delimited body; anything else is cut short
+            s.maybe_cut = unsaid;
         }
         if (ec) {
             co_return std::unexpected(s.fail(to_error(ec, "reading response body", Code::closed)));
@@ -1830,6 +1838,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         impl->url = std::format("{}{}", url.origin(), url.target);
         impl->idle_timeout = request.idle_timeout;
         impl->first_byte_timeout = std::max(request.idle_timeout, request.first_byte_timeout);
+        impl->close_ends_body = request.close_ends_body;
         Connection& c = *impl->conn;
         auto ec = co_await write_all(c, first, body.substr(joined), request.idle_timeout);
         sent = sent || !ec;

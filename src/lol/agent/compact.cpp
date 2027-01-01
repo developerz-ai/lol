@@ -1,5 +1,6 @@
 #include "lol/agent/compact.hpp"
 
+#include "lol/agent/batch.hpp"
 #include "lol/agent/commands.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
@@ -13,6 +14,7 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <deque>
@@ -21,6 +23,7 @@
 #include <map>
 #include <memory_resource>
 #include <ranges>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -502,7 +505,78 @@ constexpr std::string_view kSupersededTail = " shows it]";
 constexpr std::string_view kDroppedHead = "[dropped: ";
 constexpr std::string_view kDroppedTail = " was edited after this read; read it again if needed]";
 
+// Did the words of a file go with this result, which stands no longer as it was? Those of a stub
+// had gone before. What an edit or a write that went through had to say of it is in its arguments;
+// one that was refused brought the text in its result.
+bool held_words(const provider::ToolCall* call, const provider::ToolResult& result) {
+    const auto is_stub = [&result](std::string_view head) {
+        return result.content.starts_with(head);
+    };
+    const bool changed = call != nullptr && !result.is_error &&
+                         (same_word(call->name, "edit") || same_word(call->name, "write"));
+    return !changed &&
+           std::ranges::none_of(std::array{kElidedHead, kSupersededHead, kDroppedHead}, is_stub);
+}
+
 } // namespace
+
+std::vector<std::string> calls_gone(const provider::Messages& was, const provider::Messages& now) {
+    // An id that a provider used twice counts as gone when either of its calls is.
+    std::multimap<std::string_view, const provider::ToolCall*> calls;
+    std::multimap<std::string_view, std::string_view> results;
+    std::set<const provider::Message*> both; // shared by the two: nothing of it went
+    for (const auto& message : now) {
+        both.insert(&message);
+        for (const auto& part : message.parts) {
+            if (const auto* call = std::get_if<provider::ToolCall>(&part)) {
+                calls.emplace(call->id, call);
+            } else if (const auto* result = std::get_if<provider::ToolResult>(&part)) {
+                results.emplace(result->call_id, result->content);
+            }
+        }
+    }
+    const auto among = [](const auto& all, std::string_view id, auto&& same) {
+        const auto [from, to] = all.equal_range(id);
+        return std::any_of(from, to, [&](const auto& entry) { return same(entry.second); });
+    };
+    std::set<std::string> gone;
+    // With what `call` carried, which a later call of that id did not.
+    const auto goes = [&gone](std::string_view id, const provider::ToolCall* call) {
+        gone.emplace(id);
+        if (call == nullptr || !is_batch(call->name)) {
+            return;
+        }
+        if (auto opened = open_batch(*call)) {
+            for (auto& inner : *opened) {
+                gone.insert(std::move(inner.id));
+            }
+        }
+    };
+    std::map<std::string_view, const provider::ToolCall*> asked; // of `was`, as far as it was read
+    for (const auto& message : was) {
+        for (const auto& part : message.parts) {
+            if (const auto* call = std::get_if<provider::ToolCall>(&part)) {
+                asked.insert_or_assign(call->id, call);
+                if (!both.contains(&message) && !among(calls, call->id, [&](const auto* other) {
+                        return same_call(*call, *other);
+                    })) {
+                    goes(call->id, call);
+                }
+            } else if (const auto* result = std::get_if<provider::ToolResult>(&part);
+                       result != nullptr && !both.contains(&message)) {
+                const auto at = asked.find(result->call_id);
+                const auto* const answered = at == asked.end() ? nullptr : at->second;
+                if (held_words(answered, *result) &&
+                    !among(results, result->call_id, [&](std::string_view text) {
+                        return text == result->content || says_it_again(result->content, text);
+                    })) {
+                    goes(result->call_id, answered);
+                }
+            }
+        }
+    }
+    return {gone.begin(), gone.end()};
+}
 
 std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::int64_t min_tokens,

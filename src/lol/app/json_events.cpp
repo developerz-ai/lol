@@ -2,6 +2,7 @@
 
 #include "lol/app/run_board.hpp"
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
 #include "lol/ui/status.hpp"
@@ -235,6 +236,24 @@ void JsonEvents::wait(std::string_view provider,
 
 void JsonEvents::wait_over(std::string_view provider, bool answered) {
     emit({{"t", "wait_over"}, {"provider", clean(provider)}, {"answered", answered}});
+}
+
+void JsonEvents::queue(std::string_view agent,
+                       std::string_view command,
+                       const tools::HeavyWait& wait) {
+    json::object event{{"t", "queue"},
+                       {"agent", clean(agent)},
+                       {"command", clean(command)},
+                       {"ahead", wait.ahead}};
+    if (!wait.holder.empty()) {
+        event["holder"] = clean(wait.holder);
+        event["repo"] = clean(wait.repo);
+    }
+    emit(std::move(event));
+}
+
+void JsonEvents::queue_over(std::string_view agent, std::string_view command) {
+    emit({{"t", "queue_over"}, {"agent", clean(agent)}, {"command", clean(command)}});
 }
 
 void JsonEvents::restart(std::string_view agent) {

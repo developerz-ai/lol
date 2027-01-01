@@ -259,6 +259,9 @@ TEST_CASE("e2e: without one, a heavy command waits for a slot of lol's own queue
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output(R"("t":"tool",)", 30s));
     CHECK_FALSE(lol->wait_for_output(R"("t":"tool_result")", 1500ms));
+    // Failure first: for as long as it waited, nothing said so.
+    CHECK(lol->wait_for_output(R"("t":"queue",)", 30s));
+    CHECK(lol->wait_for_output(R"("holder":"gate")", 1s));
     held.clear();
     const bool ran = lol->wait_for_output(R"("summary":"exit=0)", 30s);
     INFO(lol->out());
@@ -373,7 +376,7 @@ TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[
         std::ifstream in(r.world.home() / ".lol" / name, std::ios::binary);
         stored.append(std::istreambuf_iterator<char>(in), {});
     }
-    CHECK(stored.contains(std::format(R"("{}":80000)", kModel)));
+    CHECK(stored.contains(std::format(R"("{}":{{"tokens":80000,"at":)", kModel)));
 }
 
 TEST_CASE("e2e: lol -p waits for a background command whose result the goal needs", "[e2e]") {

@@ -5,9 +5,11 @@
 #include <boost/json/error.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/parse_options.hpp>
+#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -54,6 +56,14 @@ std::expected<json::value, boost::system::error_code> parse_json(std::string_vie
 }
 
 std::optional<std::int64_t> id_of_deep(std::string_view message) {
+    constexpr std::string_view kBlank = " \t\r\n";
+    // Behind the string that starts at `i`.
+    const auto past_string = [&message](std::size_t i) {
+        for (++i; i < message.size() && message[i] != '"'; ++i) {
+            i += message[i] == '\\' ? 1U : 0U;
+        }
+        return std::min(i + 1, message.size());
+    };
     int depth = 0;
     for (std::size_t i = 0; i < message.size(); ++i) {
         const char c = message[i];
@@ -62,19 +72,22 @@ std::optional<std::int64_t> id_of_deep(std::string_view message) {
         } else if (c == '}' || c == ']') {
             --depth;
         } else if (c == '"') {
-            const auto from = i + 1;
-            for (++i; i < message.size() && message[i] != '"'; ++i) {
-                i += message[i] == '\\' ? 1U : 0U;
-            }
-            if (depth != 1 || i >= message.size() || message.substr(from, i - from) != "id") {
+            const auto from = i;
+            const auto end = past_string(i);
+            i = end - 1;
+            const auto colon = message.find_first_not_of(kBlank, end);
+            if (depth != 1 || message.substr(from, end - from) != R"("id")" ||
+                colon == std::string_view::npos || message[colon] != ':') {
                 continue;
             }
-            auto value = message.substr(i + 1);
-            value.remove_prefix(std::min(value.find_first_not_of(" \t:"), value.size()));
-            std::int64_t id = 0;
-            if (std::from_chars(value.data(), value.data() + value.size(), id).ec == std::errc{}) {
-                return id;
-            }
+            // All of its value, which is then read as in a reply that parses: `"7x"` is not 7.
+            const auto value =
+                std::min(message.find_first_not_of(kBlank, colon + 1), message.size());
+            const auto behind = message.substr(value).starts_with('"')
+                                    ? past_string(value)
+                                    : message.find_first_of(" \t\r\n,}", value);
+            const auto id = parse_json(message.substr(value, behind - value));
+            return id ? id_of(*id) : std::nullopt;
         }
     }
     return std::nullopt;
@@ -113,7 +126,35 @@ std::optional<std::int64_t> id_of(const json::value& id) {
     if (id.is_uint64()) {
         return static_cast<std::int64_t>(id.get_uint64());
     }
+    if (const auto* text = id.if_string()) {
+        std::int64_t n = 0;
+        const auto* end = text->data() + text->size();
+        const auto read = std::from_chars(text->data(), end, n);
+        return read.ec == std::errc{} && read.ptr == end ? std::optional(n) : std::nullopt;
+    }
+    if (const auto* number = id.if_double()) {
+        constexpr double kExact = 9'007'199'254'740'992.0; // 2^53: beyond it a double skips some
+        if (std::abs(*number) <= kExact && std::trunc(*number) == *number) {
+            return static_cast<std::int64_t>(*number);
+        }
+    }
     return std::nullopt;
+}
+
+std::string strange_answer(const json::value& id, std::int64_t last) {
+    const auto n = id_of(id);
+    if (id.is_null() || (n && *n >= 1 && *n <= last)) {
+        return {};
+    }
+    return std::format("; the server sent an answer with {}, which no request had",
+                       id.is_number() ? "id " + json::serialize(id) : "an id that is no number");
+}
+
+json::object reply_to(const Incoming& request) {
+    constexpr std::int64_t kNoSuchMethod = -32601;
+    return request.method == "ping"
+               ? make_result(request.id, json::object{})
+               : make_error(request.id, kNoSuchMethod, "method not supported by lol");
 }
 
 namespace {

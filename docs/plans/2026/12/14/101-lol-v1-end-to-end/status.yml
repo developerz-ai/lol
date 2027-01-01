@@ -4,21 +4,21 @@ status: done
 created_by: claude
 worked_by: "claude (coordinator + 12 slice agents)"
 owner: developerz-ai
-percent: 100
-current_focus: "shipped as v0.1.x; M7 eval moved to plans/2026/12/18/101-power-pass-close-gaps"
+percent: 98
+current_focus: "shipped as v0.1.0 on 2026-12-17; the comparison with Claude Code (M7) went to 2026/12/18/101-v1-production-ready, slice 15"
 slices:
   - { file: 01-build-and-deps.md, status: done, percent: 100 }
   - { file: 02-net.md, status: done, percent: 100 }
-  - { file: 03-config.md, status: in_progress, percent: 90 }
+  - { file: 03-config.md, status: done, percent: 100 }
   - { file: 04-store.md, status: done, percent: 100 }
-  - { file: 05-provider.md, status: in_progress, percent: 90 }
-  - { file: 06-tools.md, status: in_progress, percent: 90 }
-  - { file: 07-agent.md, status: in_progress, percent: 85 }
+  - { file: 05-provider.md, status: done, percent: 100 }
+  - { file: 06-tools.md, status: done, percent: 100 }
+  - { file: 07-agent.md, status: done, percent: 100 }
   - { file: 08-ui.md, status: done, percent: 100 }
-  - { file: 09-app.md, status: in_progress, percent: 70 }
-  - { file: 10-update-release.md, status: in_progress, percent: 60 }
+  - { file: 09-app.md, status: done, percent: 100 }
+  - { file: 10-update-release.md, status: done, percent: 100 }
   - { file: 11-site.md, status: done, percent: 90 }
-  - { file: 12-bench-eval.md, status: in_progress, percent: 50 }
+  - { file: 12-bench-eval.md, status: done, percent: 90 } # the budgets are graded in CI; the 20-task comparison was dropped by the owner (2026-12-19)
 evidence:
   - "PR #5 build: vcpkg stack, globbed sources/tests, embedded prompts, Catch2 — CI green GCC 14 + Clang 19"
   - "PR #10 gate: public-tree scan, ASan/UBSan/LSan, clang-tidy, TSan, sanitizer canaries, scoped gate (79) — warm CI 1–2 min"
@@ -42,5 +42,5 @@ deviations:
   - "release assets carry no version in the name, so releases/latest/download/<name> works without an API call (doc 11 updated in #20)"
   - "net: seeded property test instead of a libFuzzer target; no gzip yet"
   - "GCC 14 + TSan: Boost.Asio false positives (-Wnull-dereference, -Wmismatched-new-delete) get one central exemption (tools #18), replacing per-file pragmas"
-next_step: "merge #16 config, #19 provider, #18 tools, #21 agent, #25 GithubHttp; then #14 app; v0.1.0-rc.1 release dry run; cut v0.1.0; capped live eval"
-last_updated: 2026-12-15
+next_step: "none: #14, #16, #18, #19, #21 and #25 are merged, v0.1.0 is released; what was left went to 2026/12/18/101-v1-production-ready"
+last_updated: 2026-12-31

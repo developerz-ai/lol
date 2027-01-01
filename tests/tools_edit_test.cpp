@@ -564,7 +564,8 @@ TEST_CASE("edit paths: a file that changed since it was read is edited as it is 
     const json::object whole{{"path", p.string()}, {"content", "baz\n"}};
     const auto blind = h.call(lol::tools::write_tool(), whole);
     CHECK(blind.is_error);
-    CHECK(has(blind.content, "never read all of it as it is now. Nothing was written"));
+    CHECK(
+        has(blind.content, "you do not have all of it as it is now in view. Nothing was written"));
     CHECK(has(blind.content, "\n1: baz bar")); // the read it needs comes with the refusal
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
     CHECK_FALSE(h.call(lol::tools::write_tool(), whole).is_error);
@@ -1559,6 +1560,42 @@ TEST_CASE("edit: ownership is checked where a symlink lands", "[tools][edit]") {
     CHECK(r.is_error);
     CHECK(has(r.content, "owned by worker-2"));
     CHECK(slurp(h.dir, "theirs/a.txt") == "x\n");
+}
+
+TEST_CASE("edit: `..` in paths is the parent of what a link leads to", "[tools][edit]") {
+    // By its letters `alias/..` was the root, and the files there were rewritten.
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "real/sub");
+    std::filesystem::create_directory_symlink("real/sub", h.dir / "alias");
+
+    struct Case {
+        std::string_view paths;
+        std::string_view changed; // of a.txt, real/b.txt and real/sub/c.txt
+    };
+
+    for (const auto& c : {Case{.paths = "alias/../*.txt", .changed = "b"},
+                          Case{.paths = ".//alias/./../*.txt", .changed = "b"},
+                          Case{.paths = "{alias/../*.txt,none/*.txt}", .changed = "b"},
+                          Case{.paths = "alias/../b.txt", .changed = "b"},
+                          Case{.paths = "alias/..", .changed = "bc"},
+                          Case{.paths = "alias/../sub/*.txt", .changed = "c"},
+                          Case{.paths = "real/../*.txt", .changed = "a"},
+                          Case{.paths = "none/../*.txt", .changed = ""}}) {
+        CAPTURE(c.paths);
+        put(h.dir, "a.txt", "x\n");
+        put(h.dir, "real/b.txt", "x\n");
+        put(h.dir, "real/sub/c.txt", "x\n");
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   {{"paths", c.paths}, {"edits", json::array{{{"old", "x"}, {"new", "y"}}}}});
+        CAPTURE(r.content);
+        CHECK(r.is_error == c.changed.empty());
+        std::string changed;
+        changed += slurp(h.dir, "a.txt") == "y\n" ? "a" : "";
+        changed += slurp(h.dir, "real/b.txt") == "y\n" ? "b" : "";
+        changed += slurp(h.dir, "real/sub/c.txt") == "y\n" ? "c" : "";
+        CHECK(changed == c.changed);
+    }
 }
 
 TEST_CASE("edit: parallel edits to one file serialise and both land", "[tools][edit]") {

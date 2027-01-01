@@ -125,6 +125,9 @@ public:
                                                .message = std::format("{} got no answer", method)});
         }
         const auto id = next_id_++;
+        if (pending_.empty()) {
+            strange_.clear();
+        }
         Pending p{.timer = asio::steady_timer(ex_, deadline), .result = std::nullopt};
         pending_.emplace(id, &p);
         if (alive_) { // else it waits for the reason alone
@@ -162,8 +165,9 @@ public:
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::cancelled, .message = method});
         }
-        co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout,
-                                           .message = std::format("{} got no answer", method)});
+        co_return std::unexpected(
+            RpcError{.kind = RpcError::Kind::timeout,
+                     .message = std::format("{} got no answer{}", method, strange_)});
     }
 
     asio::awaitable<std::expected<void, RpcError>>
@@ -597,9 +601,7 @@ private:
             }
             break;
         case Incoming::Kind::request:
-            enqueue(json::serialize(
-                in->method == "ping" ? make_result(in->id, json::object{})
-                                     : make_error(in->id, -32601, "method not supported by lol")));
+            enqueue(json::serialize(reply_to(*in)));
             break;
         }
         return true;
@@ -617,6 +619,9 @@ private:
             it = pending_.begin();
         }
         if (it == pending_.end()) {
+            if (auto strange = strange_answer(id, next_id_ - 1); !strange.empty()) {
+                strange_ = std::move(strange); // the right one may follow yet
+            }
             return;
         }
         if (!answer) {
@@ -655,6 +660,7 @@ private:
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
+    std::string strange_; // strange_answer() since a call was last alone
     std::deque<Line> outbox_;
     std::optional<Line> in_flight_; // the line async_write is reading now
     bool writing_ = false;

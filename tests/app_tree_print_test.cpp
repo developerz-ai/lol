@@ -437,6 +437,45 @@ TEST_CASE("app tree: a git that hangs is given up on, and at once when lol is st
     }
 }
 
+TEST_CASE("app tree: an agent's loop guard hears of any file that changed, and of no commit",
+          "[app]") {
+    Repo r;
+    RunFacts facts{r.root};
+    CHECK(facts.files_now(r.root, {}, {}).empty()); // nobody reads them yet
+    facts.read_with(std::make_unique<GitTrees>(r.dir / "looks"));
+    const auto first = facts.files_now(r.root, {}, {});
+    REQUIRE_FALSE(first.empty());
+    r.write("tmp/notes.md", "the agent's own");
+    CHECK(facts.files_now(r.root / "tmp", first, {}) == first);
+    r.write("a.txt", "other\n"); // as `sed -i` does
+    const auto edited = facts.files_now(r.root, first, {});
+    CHECK(edited != first);
+    r.commit("edit"); // the same files, and the notes among them now: they are still no work
+    CHECK(facts.files_now(r.root, edited, {}) == edited);
+    r.write("new.txt", "a generator's\n");
+    CHECK(facts.files_now(r.root, edited, {}) != edited);
+    r.write("a.txt", "one\n");
+    fs::remove(r.root / "new.txt");
+    CHECK(facts.files_now(r.root, first, {}) == first);
+    const test::TempDir bare;
+    CHECK(facts.files_now(bare.path(), first, {}).empty()); // no git there: nobody can tell
+}
+
+TEST_CASE("app tree: what lol prints into a file of the checkout is no change for the loop guard",
+          "[app]") {
+    // Failure first: with `lol -p --json > run.jsonl` in the repo no call was ever a loop.
+    const Repo r;
+    RunFacts facts{r.root};
+    facts.read_with(std::make_unique<GitTrees>(r.dir / "looks"));
+    const lol::test::ScopedStderr redirected((r.root / "run.err").string());
+    REQUIRE(redirected.ok());
+    const auto first = facts.files_now(r.root, {}, {});
+    r.write("run.err", "lol: waiting for the provider\n"); // the same file, grown
+    CHECK(facts.files_now(r.root, first, {}) == first);
+    r.write("a.txt", "other\n");
+    CHECK(facts.files_now(r.root, first, {}) != first);
+}
+
 TEST_CASE("app tree: the bash tool's calls are looked at around a check, in the background too",
           "[app][concurrency]") {
     Repo r;

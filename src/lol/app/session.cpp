@@ -292,6 +292,23 @@ std::expected<std::unique_ptr<Session>, Error> Session::open(Launch launch, agen
     return s;
 }
 
+RunCommand Session::run_within(std::chrono::milliseconds limit) {
+    return
+        [owner = harness_owner(), limit](std::span<const std::string> argv, const fs::path& cwd) {
+            return run_command(argv, cwd, limit, owner);
+        };
+}
+
+void Session::say_opening(std::string_view line) const {
+    const auto said = scrubber_->scrub(line);
+    if (launch_.says) {
+        launch_.says(said);
+    }
+    if (launch_.link != nullptr) {
+        launch_.link->on_notice(said);
+    }
+}
+
 // A setup error can quote a failing command (a worktree setup script, git) that printed a key;
 // the callers print it to the terminal, so it is scrubbed once the keys are known.
 Error Session::scrubbed(Error error) const {
@@ -395,16 +412,10 @@ std::expected<void, Error> Session::open_config() {
         log::warn("{} stays open to other users: {}", paths_.lol_dir().string(), home_error_);
     }
 
-    // run_command as the worktree helpers take it.
-    const auto within = [owner = harness_owner()](std::chrono::milliseconds limit) {
-        return [owner, limit](std::span<const std::string> argv, const fs::path& cwd) {
-            return run_command(argv, cwd, limit, owner);
-        };
-    };
     if (auto root = config::repo_root(cwd_); root) {
         repo_root_ = *root;
         // First use in a repo: lol's scratch and worktrees stay invisible to git (09-hygiene).
-        if (auto hidden = exclude_lol_state(repo_root_, within(probe_limit())); !hidden) {
+        if (auto hidden = exclude_lol_state(repo_root_, run_within(probe_limit())); !hidden) {
             log::warn("info/exclude: {}", hidden.error().message);
         }
     }
@@ -416,21 +427,31 @@ std::expected<void, Error> Session::open_config() {
         if (auto ok = check_worktree_name(launch_.run.worktree, *scrubber_); !ok) {
             return std::unexpected(std::move(ok.error()));
         }
+        const RunCommand checkout = [this, inner = run_within(kSetupTimeout)](
+                                        std::span<const std::string> argv, const fs::path& dir) {
+            say_opening(std::format("making the worktree {}: git checks its files out",
+                                    launch_.run.worktree));
+            return inner(argv, dir);
+        };
         // The project's setup line is a build: it gets the setup's time and waits for a heavy
         // slot like any other, taken only when a setup runs.
         const RunCommand setup =
-            [this, inner = within(kSetupTimeout)](
+            [this, inner = run_within(kSetupTimeout)](
                 std::span<const std::string> argv,
                 const fs::path& dir) -> std::expected<CommandResult, std::string> {
+            const auto line = std::format("worktree setup {}", launch_.run.worktree);
             HeavyQueue queue(paths_.db(),
                              repo_root_.string(),
                              store::heavy::machine_slots(),
                              store::heavy::machine_small_slots());
             const auto slot =
-                block_on(queue.acquire(std::format("worktree setup {}", launch_.run.worktree)));
+                block_on(queue.acquire(line, [this, &line](const tools::HeavyWait& wait) {
+                    say_opening(queue_line(line, wait));
+                }));
             if (!slot) {
                 return std::unexpected(slot.error());
             }
+            say_opening(std::format("{}: {}", line, argv.back()));
             return inner(argv, dir);
         };
         // Held for the session: a maintenance prune in another lol never moves it while it
@@ -438,9 +459,10 @@ std::expected<void, Error> Session::open_config() {
         const auto ready = [&] {
             return ensure_worktree(repo_root_,
                                    launch_.run.worktree,
-                                   within(kCommandTimeout),
+                                   run_within(kCommandTimeout),
                                    setup,
-                                   scrubber_.operator->());
+                                   scrubber_.operator->(),
+                                   checkout);
         };
         auto wt = ready();
         for (int again = 0; wt && !worktree_hold_ && again < 2; ++again) {
@@ -656,7 +678,8 @@ std::expected<std::unique_ptr<tools::web::SearchBackend>, std::string> Session::
 }
 
 std::expected<void, Error> Session::open_tools() {
-    web_http_ = std::make_unique<NetWebHttp>(*http_client_);
+    web_http_ = std::make_unique<NetWebHttp>(*http_client_, /*pages=*/true);
+    mcp_http_ = std::make_unique<NetWebHttp>(*http_client_);
     auto backend = make_search();
     if (!backend) {
         return std::unexpected(setup_error(std::format("[search]: {}", backend.error())));
@@ -680,6 +703,10 @@ std::expected<void, Error> Session::open_tools() {
         .bash = {.external_heavy = !tools::find_program("heavy").empty()},
         .secret_env = secret_env_.names(),
         .heavy = heavy_.get(),
+        .on_heavy_wait = [this](std::string_view agent,
+                                std::string_view command,
+                                const tools::HeavyWait& wait,
+                                bool waits) { fanout_.on_queue(agent, command, wait, waits); },
         .skills = nullptr, // these two need the project and the session: open_agent()
         .summarizer = nullptr,
         .http = web_http_.get(),
@@ -730,7 +757,7 @@ std::expected<void, Error> Session::open_tools() {
         .on_exit = [this](std::uint64_t token) { on_exit(token); }};
     mcp_options.stdio.scrubber = [this] { return scrubber_.operator->(); };
     mcp_ = std::make_unique<tools::mcp::Manager>(
-        io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
+        io_.get_executor(), std::move(mcp_options), nullptr, mcp_http_.get());
     // Dials nothing: the first mcp call does.
     mcp_->start(std::move(mcp_config));
     code_index_ = std::make_unique<tools::CodeIndex>(
@@ -792,6 +819,12 @@ std::expected<void, Error> Session::open_tools() {
                         } else {
                             facts_->ended(agent, call, *result, stop);
                         }
+                    },
+                .files_now =
+                    [this](const fs::path& cwd,
+                           const std::string& since,
+                           const std::stop_token& stop) {
+                        return facts_->files_now(cwd, since, stop);
                     }});
     }
     // A server that comes up is news to main at its next step. The reminders, not the session:
@@ -899,10 +932,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!repo_root_.empty()) { // `task {worktree}` needs git
         worktrees_ = std::make_unique<GitWorktrees>(
             repo_root_,
-            // Owned by the session: an exit stops a git that hangs, and the guard reaps it.
-            [owner = harness_owner()](std::span<const std::string> argv, const fs::path& cwd) {
-                return run_command(argv, cwd, kCommandTimeout, owner);
-            },
+            run_within(kCommandTimeout),
             blocking_.get_executor(),
             heavy_.get(), // a worktree's setup waits for a heavy slot like any build
             &secret_env_, // no provider key in its setup
@@ -911,7 +941,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                 .on_spawn = [this](pid_t pgid,
                                    std::string_view cmd) { return on_spawn(pgid, cmd); },
                 .on_exit = [this](std::uint64_t token) { on_exit(token); }},
-            [this] { return scrubber_.operator->(); });
+            [this] { return scrubber_.operator->(); },
+            run_within(kSetupTimeout));
     }
     auto helpers = make_helpers();
     if (!helpers) {

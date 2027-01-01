@@ -124,14 +124,16 @@ std::expected<std::unique_ptr<ReplDesk::Next>, ui::Error>
 run_session(Window& w, Session& session, RunBoard& board, const std::string& prompt) {
     ui::Repl* editor = nullptr;
     const auto open = [&w, &session](std::optional<std::int64_t> id, cli::Run run) {
-        return Session::open(Launch{.run = std::move(run),
-                                    .cwd = w.cwd,
-                                    .pick = {},
-                                    .resume_id = id,
-                                    .terminal = w.terminal,
-                                    .link = w.link,
-                                    .own_typed = session.own_typed()},
-                             &w.out);
+        return Session::open(
+            Launch{.run = std::move(run),
+                   .cwd = w.cwd,
+                   .pick = {},
+                   .resume_id = id,
+                   .terminal = w.terminal,
+                   .link = w.link,
+                   .own_typed = session.own_typed(),
+                   .says = [&w](std::string_view line) { w.out.show_all({std::string{line}}); }},
+            &w.out);
     };
     ReplDesk desk(
         {.session = session,
@@ -284,7 +286,15 @@ int run_repl(const cli::Run& run,
                                         .pick = pick,
                                         .resume_id = {},
                                         .terminal = terminal,
-                                        .link = link.get()},
+                                        .link = link.get(),
+                                        .says =
+                                            [&](std::string_view line) {
+                                                if (opened) {
+                                                    out.show_all({std::string{line}});
+                                                } else { // the screen would keep it until then
+                                                    std::println(stderr, "lol: {}", line);
+                                                }
+                                            }},
                                  &out);
     if (const auto ok = open_screen(); !ok) {
         std::println(stderr, "lol: {}", ok.error().message);

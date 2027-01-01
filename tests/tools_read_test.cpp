@@ -4,6 +4,7 @@
 #include "support/der_key.hpp"
 #include "support/fake_key.hpp"
 #include "support/tools_fakes.hpp"
+#include "support/tools_small_fakes.hpp"
 
 #include <boost/asio/thread_pool.hpp>
 #include <boost/json.hpp>
@@ -562,7 +563,7 @@ struct KeyRig {
     lol::config::Scrubber scrubber{secrets};
     std::size_t padding = 0;
 
-    explicit KeyRig(std::size_t behind = 0) : padding(behind) {
+    explicit KeyRig(std::size_t padded = 0) : padding(padded) {
         h.services.scrubber = [this] { return &scrubber; };
     }
 
@@ -572,9 +573,18 @@ struct KeyRig {
     KeyRig& operator=(KeyRig&&) = delete;
     ~KeyRig() = default;
 
+    // The padding, in lines so long that a file with it is read to its end in few pages.
+    [[nodiscard]] std::string behind() const {
+        std::string out;
+        while (out.size() < padding) {
+            out += std::string(1000, '.') + "\n";
+        }
+        return out;
+    }
+
     // The lines [offset, offset + limit) of a file with this text, as the page has them.
     std::string page(const std::string& text, std::int64_t offset, std::int64_t limit) {
-        put(h.dir, "f.txt", text + std::string(padding, '\n'));
+        put(h.dir, "f.txt", text + behind());
         auto shown = read(h, "f.txt", offset, limit).content;
         return shown.substr(0, shown.find("\n… more lines follow; "));
     }
@@ -659,6 +669,7 @@ TEST_CASE("read: a key whose value ends in a line break is one within its line",
     rig.secrets = {"alpha-9876\n"};
     rig.scrubber = lol::config::Scrubber{rig.secrets};
     CHECK(rig.page("key = alpha-9876\nb = 2\n", 1, 2) == "1: key = alpha-9876\n2: b = 2");
+    lol::test::read_to_end(rig.h, "f.txt"); // a write needs all of it, the padding too
     const auto r =
         rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", "b = 2\n"}});
     INFO(r.content);
@@ -775,6 +786,7 @@ TEST_CASE("read: a source that defines the header and the END line is shown and 
           std::format(
               "1: PEM_BEGIN = \"{}\"\n2: PEM_END = \"-----END PRIVATE KEY-----\"\n3: port = 1",
               lol::test::kPemBegin));
+    lol::test::read_to_end(rig.h, "f.txt"); // the write below needs all of it, the padding too
     const boost::json::object edit{
         {"path", "f.txt"},
         {"edits", boost::json::array{{{"old", "PEM_END = \""}, {"new", "PEM_LAST = \""}}}}};
@@ -864,8 +876,7 @@ TEST_CASE("read: a file whose page lacks a key counts as read for edits, not for
           "[tools][read][write]") {
     // Or the model writes the page back as it has it, and the user's key is gone.
     KeyRig rig(GENERATE(0UZ, kMapped));
-    const auto text =
-        std::format("a = 1\nkey = \"{}\"\nb = 2\n{}", kThreeLines, std::string(rig.padding, '\n'));
+    const auto text = std::format("a = 1\nkey = \"{}\"\nb = 2\n{}", kThreeLines, rig.behind());
     const auto path = put(rig.h.dir, "f.txt", text);
     const auto write = [&](std::string_view key) {
         const auto r =
@@ -911,8 +922,8 @@ TEST_CASE("write: a key that read does not show is not lost, whatever came befor
         }
         return out;
     };
-    const auto text = with_ends(std::format(
-        "a = 1\nkey = \"{}\"\nb = 2\nc = 3\n{}", kThreeLines, std::string(rig.padding, '\n')));
+    const auto text =
+        with_ends(std::format("a = 1\nkey = \"{}\"\nb = 2\nc = 3\n{}", kThreeLines, rig.behind()));
     const auto path = put(rig.h.dir, "f.txt", text);
     const auto on_disk = [&] {
         std::ifstream f(path, std::ios::binary);
@@ -948,8 +959,9 @@ TEST_CASE("write: a key that read does not show is not lost, whatever came befor
     rig.h.agent.files.forget(path); // the page was spilled
     (void)read(rig.h, "f.txt", 6, 1);
     refused("a = 1\nb = 3\nc = 3\n");
-    // With the key in it, it is a write as any other, whatever its line ends are.
-    (void)read(rig.h, "f.txt");
+    // With the key in it, it is a write as any other, whatever its line ends are. The lines whose
+    // key read does not show count as shown.
+    lol::test::read_to_end(rig.h, "f.txt");
     const auto whole = std::format("key = \"{}\"\nb = 4\n", kThreeLines);
     const auto r = rig.h.call(lol::tools::write_tool(), {{"path", "f.txt"}, {"content", whole}});
     INFO(r.content);

@@ -37,6 +37,9 @@ git(const RunCommand& run, const std::filesystem::path& dir, const std::vector<s
 git_ok(const RunCommand& run,
        const std::filesystem::path& dir,
        std::initializer_list<std::string_view> args);
+[[nodiscard]] std::expected<std::string, Error> git_ok(const RunCommand& run,
+                                                       const std::filesystem::path& dir,
+                                                       const std::vector<std::string>& args);
 // `git rev-parse --path-format=absolute <what>` in `dir`; nullopt when `dir` is not in a repo.
 [[nodiscard]] std::expected<std::optional<std::filesystem::path>, Error>
 rev_parse_path(const RunCommand& run, const std::filesystem::path& dir, std::string_view what);

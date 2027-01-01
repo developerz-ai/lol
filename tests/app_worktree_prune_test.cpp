@@ -965,7 +965,7 @@ public:
     std::vector<std::string> labels;
 
     boost::asio::awaitable<std::expected<std::unique_ptr<lol::tools::HeavyLease>, std::string>>
-    acquire(std::string label) override {
+    acquire(std::string label, lol::tools::OnHeavyWait /*waits*/) override {
         labels.push_back(std::move(label));
         co_return std::make_unique<lol::tools::HeavyLease>();
     }

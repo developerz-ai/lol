@@ -5,6 +5,7 @@
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
+#include "support/temp_dir.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -50,6 +51,61 @@ TEST_CASE("app: web http stops reading once the body passes the request's max_bo
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error() == "response body over 16 bytes");
     CHECK(std::chrono::steady_clock::now() - start < 5s);
+}
+
+TEST_CASE(
+    "app: a page ends where its server closes TLS without a word, a protocol's reply does not",
+    "[app]") {
+    const auto ca = lol::test::net::TestCa::generate();
+    const FakeServer server(
+        [](const Received&) {
+            return Script{Send{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>all of it"},
+                          lol::test::net::Close{}};
+        },
+        &ca);
+    const lol::test::TempDir dir;
+    boost::asio::io_context ioc;
+    HttpsClient client({.ca_file = ca.write_ca(dir.path())});
+    const auto ask = [&](NetWebHttp http) {
+        return run(ioc,
+                   http.request({.method = "GET",
+                                 .url = server.url(),
+                                 .headers = {},
+                                 .body = {},
+                                 .idle_timeout = 10s,
+                                 .max_body = 1024}));
+    };
+    const auto page = ask(NetWebHttp(client, /*pages=*/true));
+    REQUIRE(page.has_value());
+    CHECK(page->body == "<p>all of it");
+    CHECK(page->maybe_cut); // for a file to keep it would not do: whoever asked has to know
+    CHECK_FALSE(ask(NetWebHttp(client)).has_value());
+}
+
+TEST_CASE("app: a body whose end was said is not one that may have been cut", "[app]") {
+    const auto ca = lol::test::net::TestCa::generate();
+    const auto* const head = GENERATE("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",
+                                      "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+    const bool tls = std::string_view(head).contains("Length"); // without TLS a close says it
+    const FakeServer server(
+        [head](const Received&) {
+            return Script{Send{head + std::string("all")}, lol::test::net::Close{}};
+        },
+        tls ? &ca : nullptr);
+    const lol::test::TempDir dir;
+    boost::asio::io_context ioc;
+    HttpsClient client({.ca_file = ca.write_ca(dir.path())});
+    NetWebHttp http(client, /*pages=*/true);
+    const auto page = run(ioc,
+                          http.request({.method = "GET",
+                                        .url = server.url(),
+                                        .headers = {},
+                                        .body = {},
+                                        .idle_timeout = 10s,
+                                        .max_body = 1024}));
+    REQUIRE(page.has_value());
+    CHECK(page->body == "all");
+    CHECK_FALSE(page->maybe_cut);
 }
 
 TEST_CASE("app: web http refuses a declared length over max_body before reading it", "[app]") {

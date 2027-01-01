@@ -3,6 +3,7 @@
 #include "lol/agent/evidence.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/simd/utf8.hpp"
 
 #include <boost/json.hpp>
 
@@ -42,12 +43,45 @@ std::optional<bool> verdict_in(const boost::json::value& v) {
     return word == "notmet" || word == "unmet" ? std::optional(false) : std::nullopt;
 }
 
+// A comma behind the last item is what models leave there most, and says nothing.
+boost::json::parse_options lenient() {
+    boost::json::parse_options options;
+    options.allow_trailing_commas = true;
+    return options;
+}
+
+// Why the object that holds the verdict in `text` is no JSON: what the parser says, and where it
+// gave up. Empty: there is none that looks like one.
+std::string broken_verdict(std::string_view text) {
+    const auto key = text.find("\"verdict\"");
+    std::string why;
+    std::size_t furthest = 0; // braces in the prose before it are given up at once
+    for (auto open = text.substr(0, key).find('{'); key != text.npos && open < key;) {
+        boost::json::stream_parser p({}, lenient());
+        boost::system::error_code ec;
+        const auto end = open + p.write_some(text.data() + open, text.size() - open, ec);
+        if (!ec && p.done()) {
+            open = text.find('{', end);
+            continue;
+        }
+        if (end >= furthest) {
+            furthest = end;
+            const auto rest = first_line(text.substr(simd::utf8_floor(text, end)), 60);
+            why = !ec            ? "it is not closed"
+                  : rest.empty() ? ec.message()
+                                 : std::format("{} at `{}`", ec.message(), rest);
+        }
+        open = text.find('{', open + 1);
+    }
+    return why;
+}
+
 } // namespace
 
 std::vector<boost::json::value> json_in(std::string_view text) {
     std::vector<boost::json::value> out;
     for (auto open = text.find_first_of("{["); open != std::string_view::npos;) {
-        boost::json::stream_parser p;
+        boost::json::stream_parser p({}, lenient());
         boost::system::error_code ec;
         const auto used = p.write_some(text.data() + open, text.size() - open, ec);
         if (ec || !p.done()) {
@@ -76,6 +110,9 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         }
     }
     if (!found) {
+        if (const auto why = broken_verdict(text); !why.empty()) {
+            return std::unexpected("the judge's JSON is broken: " + why);
+        }
         if (!any_json) {
             return std::unexpected(std::format("no JSON object in the judge's answer: \"{}\"",
                                                first_line(trim(text))));

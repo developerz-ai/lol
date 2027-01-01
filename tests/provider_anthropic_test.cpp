@@ -8,9 +8,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <format>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace lol::provider;
 using lol::provider::testing::RecordingSink;
+namespace strict = lol::test::strict;
 
 namespace {
 
@@ -113,6 +120,127 @@ TEST_CASE("anthropic encoder drops another provider's thinking", "[provider][ant
     const auto& assistant = messages[1].at("content").as_array();
     REQUIRE(assistant.size() == 1);
     CHECK(assistant[0].at("type") == "tool_use");
+}
+
+namespace {
+
+// A turn of `model` that calls `read` once per id, and its results: `<turn>.<call>`.
+void add_turn(Request& req, std::string_view model, const std::vector<std::string>& ids) {
+    Message calls{.role = Role::assistant, .model = std::string{model}, .provider = "anthropic"};
+    Message results{.role = Role::tool};
+    for (const auto& id : ids) {
+        calls.parts.emplace_back(ToolCall{.id = id, .name = "read"});
+        results.parts.emplace_back(
+            ToolResult{.call_id = id,
+                       .content = std::format("{}.{}", req.messages.size(), results.parts.size())});
+    }
+    req.messages.push_back(std::move(calls));
+    req.messages.push_back(std::move(results));
+}
+
+// The ids of the calls as they are sent; each result has to have that of its own call.
+std::vector<std::string> sent_ids(const Request& req) {
+    std::vector<std::string> out;
+    const auto body = body_of(encode_anthropic(anthropic_endpoint(), req));
+    const auto& messages = body.at("messages").as_array();
+    for (std::size_t i = 1; i + 1 < messages.size(); i += 2) {
+        const auto& calls = messages[i].at("content").as_array();
+        const auto& results = messages[i + 1].at("content").as_array();
+        REQUIRE(calls.size() == results.size());
+        for (std::size_t k = 0; k < calls.size(); ++k) {
+            out.emplace_back(calls[k].at("id").as_string());
+            CHECK(results[k].at("tool_use_id") == calls[k].at("id"));
+            CHECK(results[k].at("content").as_string().ends_with(std::format(".{}", k)));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("anthropic encoder: Claude gets the call ids of another model as it takes them",
+          "[provider][anthropic]") {
+    // Failure first: after a switch from Kimi, or from a server that numbers each reply's calls
+    // from 0, "String should match pattern" or "`tool_use` ids must be unique" for ever.
+    Request req{.model = "claude-opus-4-6",
+                .messages = {Message{.role = Role::user, .parts = {Text{"go"}}}},
+                .cache = false};
+    std::string before;
+    const std::vector<std::vector<std::string>> turns{{"functions.glob:0", "functions.read:1"},
+                                                      {"call_0"},
+                                                      {"call_0", "call_0"},
+                                                      {"functions_glob_0"},
+                                                      {""},
+                                                      {"toolu_01A"}};
+    for (const auto& ids : turns) {
+        add_turn(req, "another", ids);
+        const auto body = encode_anthropic(anthropic_endpoint(), req).body;
+        const auto refusal = strict::check(strict::Wire::anthropic, body);
+        INFO(refusal.value_or(strict::Refusal{}).body);
+        CHECK_FALSE(refusal.has_value());
+        // The next request repeats this one to the byte, or its cache is written anew.
+        CHECK(body.starts_with(before));
+        REQUIRE(body.ends_with("]}"));
+        before = body.substr(0, body.size() - 2);
+    }
+    CHECK(sent_ids(req) == std::vector<std::string>{"functions_glob_0",
+                                                    "functions_read_1",
+                                                    "call_0",
+                                                    "call_0_2",
+                                                    "call_0_3",
+                                                    "functions_glob_0_2",
+                                                    "call",
+                                                    "toolu_01A"});
+}
+
+TEST_CASE("anthropic encoder: a model that is no Claude gets its own call ids back",
+          "[provider][anthropic]") {
+    // Kimi counts on from them, and stops calling tools once they were renamed.
+    const std::vector<std::string> ids{"functions.glob:0", "functions.read:0"};
+    Request req{.model = "kimi-k3",
+                .messages = {Message{.role = Role::user, .parts = {Text{"go"}}}}};
+    add_turn(req, "kimi-k3", ids);
+    CHECK(sent_ids(req) == ids);
+    add_turn(req, "another", {"functions.glob:0"});
+    CHECK(sent_ids(req).back() == "functions_glob_0");
+    // Behind a gateway's alias it may be Claude that reads them.
+    req.model = "fast";
+    req.stands_for = "claude-opus-4-6";
+    auto endpoint = anthropic_endpoint();
+    endpoint.stands_for = req.stands_for;
+    const auto body = body_of(encode_anthropic(endpoint, req));
+    CHECK(body.at("messages").at(1).at("content").at(0).at("id") == "functions_glob_0");
+}
+
+TEST_CASE("anthropic decoder: blocks of one reply that share an id, or have none, are two calls",
+          "[provider][anthropic]") {
+    for (const std::string_view id : {"call_0", ""}) {
+        CAPTURE(id);
+        auto decoder = make_decoder(Dialect::anthropic);
+        Assembler assembler;
+        for (const int index : {0, 1}) {
+            decoder->on_event(
+                "content_block_start",
+                std::format(
+                    R"({{"type":"content_block_start","index":{},"content_block":{{"type":"tool_use","id":"{}","name":"read","input":{{}}}}}})",
+                    index,
+                    id),
+                assembler);
+            decoder->on_event(
+                "content_block_delta",
+                std::format(
+                    R"({{"type":"content_block_delta","index":{0},"delta":{{"type":"input_json_delta","partial_json":"{{\"n\":{0}}}"}}}})",
+                    index),
+                assembler);
+        }
+        const auto message = assembler.take();
+        REQUIRE(message.parts.size() == 2);
+        const auto& first = std::get<ToolCall>(message.parts[0]);
+        const auto& second = std::get<ToolCall>(message.parts[1]);
+        CHECK(first.id != second.id);
+        CHECK(first.args == boost::json::parse(R"({"n":0})"));
+        CHECK(second.args == boost::json::parse(R"({"n":1})"));
+    }
 }
 
 TEST_CASE("anthropic encoder: redacted thinking replays as redacted_thinking",

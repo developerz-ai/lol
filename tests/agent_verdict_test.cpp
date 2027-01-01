@@ -52,6 +52,26 @@ TEST_CASE("verdict: garbage, missing verdict, bad JSON are errors", "[agent][jud
     CHECK_FALSE(parse_verdict("{\"verdict\": \"met\""));
 }
 
+TEST_CASE("verdict: a comma behind the last item is read past, a broken one says what is wrong",
+          "[agent][judge]") {
+    // Failure first: five times the same question, five times the same comma, and a finished run
+    // ended without a verdict.
+    const auto v = parse_verdict("{\"verdict\": \"not_met\", \"gaps\": [\"a\", \"b\",],}");
+    REQUIRE(v);
+    CHECK(v->gaps == std::vector<std::string>{"a", "b"});
+
+    const auto said = [](std::string_view text) {
+        const auto broken = parse_verdict(text);
+        REQUIRE_FALSE(broken);
+        return broken.error();
+    };
+    CHECK(
+        said("Checked {config}: {\"verdict\": \"met\" \"gaps\": []}").ends_with("`\"gaps\": []}`"));
+    CHECK(said("{\"verdict\": \"met\", \"gaps\": [").contains("it is not closed"));
+    CHECK(said("looks good to me").starts_with("no JSON object"));
+    CHECK(said("{\"verdict\": \"maybe\"}").contains("has no \"verdict\""));
+}
+
 TEST_CASE("verdict: only a goal that is not met can wait", "[agent][judge]") {
     CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":true})")->wait == true);
     CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":false})")->wait == false);

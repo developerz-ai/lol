@@ -5,6 +5,7 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/web/host.hpp"
 
 #include <openssl/evp.h>
 #include <unistd.h>
@@ -142,7 +143,7 @@ struct Events {
 
     void add(std::vector<std::string>& list, std::string_view line) const {
         if (list.size() < kMaxListed) {
-            list.push_back(cut(line, kMaxLine, known));
+            list.push_back(cut(without_login(line), kMaxLine, known));
         } else if (list.size() == kMaxListed) {
             list.emplace_back("… more not shown");
         }
@@ -714,6 +715,16 @@ std::string too_slow(std::string_view url, std::chrono::milliseconds limit) {
                        std::chrono::duration_cast<std::chrono::seconds>(limit).count());
 }
 
+// What a page gave, or why there is none, without the login that its URL was opened with.
+template <typename Page>
+std::expected<Page, std::string> shown_of(std::expected<Page, std::string> got) {
+    if (!got) {
+        return std::unexpected(without_login(got.error()));
+    }
+    got->final_url = without_login(got->final_url);
+    return got;
+}
+
 } // namespace
 
 asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::launch(Spec spec) {
@@ -785,9 +796,9 @@ Browser::look(std::string url, Viewport viewport, std::chrono::steady_clock::tim
                          limit.async_wait(asio::use_awaitable));
     co_await close_tab(*impl_->wire, opened);
     if (got.index() == 1) {
-        co_return std::unexpected(too_slow(url, impl_->spec.page_limit));
+        co_return std::unexpected(too_slow(without_login(url), impl_->spec.page_limit));
     }
-    co_return std::get<0>(std::move(got));
+    co_return shown_of(std::get<0>(std::move(got)));
 }
 
 asio::awaitable<std::expected<Rendered, std::string>> Browser::render(std::string url) {
@@ -799,9 +810,9 @@ asio::awaitable<std::expected<Rendered, std::string>> Browser::render(std::strin
         co_await (render_in(*impl_->wire, opened, url) || limit.async_wait(asio::use_awaitable));
     co_await close_tab(*impl_->wire, opened);
     if (got.index() == 1) {
-        co_return std::unexpected(too_slow(url, impl_->spec.page_limit));
+        co_return std::unexpected(too_slow(without_login(url), impl_->spec.page_limit));
     }
-    co_return std::get<0>(std::move(got));
+    co_return shown_of(std::get<0>(std::move(got)));
 }
 
 asio::awaitable<void> Browser::close() {
@@ -1005,7 +1016,7 @@ Seen describe(const LookAt& page,
               const std::filesystem::path& png,
               std::size_t room) {
     if (!got) {
-        return {.text = std::format("## {}\nerror: {}", page.url, got.error())};
+        return {.text = std::format("## {}\nerror: {}", without_login(page.url), got.error())};
     }
     auto outline = std::move(got->outline);
     if (outline.size() > room) {
@@ -1014,7 +1025,7 @@ Seen describe(const LookAt& page,
     }
     Seen seen{.text = std::format(
                   "## {}\ntitle: {}\nviewport: {}×{}{}\n\noutline:\n{}",
-                  got->final_url.empty() ? page.url : got->final_url,
+                  got->final_url.empty() ? without_login(page.url) : got->final_url,
                   got->title,
                   page.viewport.width,
                   page.viewport.height,
@@ -1058,7 +1069,8 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
          .secret_env = ctx.services.secret_env,
          .known = ctx.services.known()});
     if (!browser) {
-        co_return fail(std::format("## {}\nerror: {}", pages.front().url, browser.error()));
+        co_return fail(
+            std::format("## {}\nerror: {}", without_login(pages.front().url), browser.error()));
     }
     // The pages side by side, as many as there are tabs; those that wait for one get their own 20
     // s.

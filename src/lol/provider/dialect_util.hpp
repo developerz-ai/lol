@@ -33,19 +33,17 @@ namespace lol::provider::detail {
 // everything it allocated is gone when the event has been handled. So is a signature that is JSON.
 class EventJson {
 public:
-    // The buffer is not cleared: that would cost more than most payloads do to parse.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    explicit EventJson(std::string_view data) {
-        boost::system::error_code ec{};
-        value_ = boost::json::parse(data, ec, &arena_);
-        ok_ = !ec;
-    }
+    // The buffer is not cleared: that would cost more than most payloads do to parse. Half a
+    // character at either end of a string is no error: join_halves() has to see it.
+    explicit EventJson(std::string_view data);
 
     EventJson(const EventJson&) = delete;
     EventJson& operator=(const EventJson&) = delete;
     EventJson(EventJson&&) = delete;
     EventJson& operator=(EventJson&&) = delete;
     ~EventJson() = default;
+
+    [[nodiscard]] bool valid() const { return ok_; }
 
     // The payload's top-level object, or nullptr when it is not valid JSON or not an object.
     [[nodiscard]] const boost::json::object* object() const {
@@ -65,6 +63,21 @@ private:
     bool ok_ = false;
 };
 
+// What a text, a thought or a call's arguments keep from one piece to the next: the first half of a
+// character, where the last piece ended in one. `text`: of which one it was.
+struct Cut {
+    unsigned half = 0;
+    std::uint64_t text = 0;
+};
+
+// Puts a character back together that a server cut in two: JavaScript counts an emoji as two
+// halves, and a server written in it that cuts a text by length sends one as `\ud83d` at the end of
+// an event and the other, `\ude00`, at the start of the next. Neither is JSON that a parser takes,
+// and the reply was lost over it. A first half that no second follows in the same text is dropped,
+// a second one alone is U+FFFD. What comes back is `piece`, or in `spare`.
+[[nodiscard]] std::string_view
+join_halves(Cut& cut, std::string_view piece, std::string& spare, std::uint64_t text = 0);
+
 // Token counts are untrusted: a negative one counts as zero, so no sum or difference of them can
 // overflow or go below it.
 [[nodiscard]] inline std::int64_t count_at(const boost::json::object& o, std::string_view key) {
@@ -73,6 +86,15 @@ private:
 
 inline void malformed(std::string_view data, EventSink& out) {
     out.on_event(ProviderError{0, data});
+}
+
+// A payload that is no JSON object: a broken stream, or a server's `event: error` in plain text.
+inline void no_object(std::string_view event, std::string_view data, EventSink& out) {
+    if (event == "error") {
+        out.on_event(ProviderError{500, data});
+    } else {
+        malformed(data, out);
+    }
 }
 
 [[nodiscard]] inline std::string_view effort(Reasoning reasoning) {
@@ -126,17 +148,60 @@ inline json::Writer& write_image(json::Writer& out, std::string_view key, const 
         .end_string();
 }
 
-// An id for a tool call the server sent without one: unique in the process, so two such calls in
-// one history (another turn's, another index's) are never taken for each other.
+// An id for a tool call the server sent without one, or with that of another call of the reply:
+// unique in the process, so two such calls in one history (another turn's, another index's) are
+// never taken for each other.
 [[nodiscard]] inline std::string synthetic_call_id() {
     static std::atomic<std::uint64_t> next{0};
     return "call_lol_" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
 }
 
-// The args exactly as the model sent them when they never parsed; else re-serialised.
+// What OpenAI and Anthropic take in the name of a call, and Anthropic in its id.
+[[nodiscard]] inline bool is_plain(std::string_view name) {
+    return !name.empty() && std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '-';
+    });
+}
+
+// `name` with every other character as `_`: the same each time, as the prompt cache wants it.
+[[nodiscard]] inline std::string made_plain(std::string_view name) {
+    std::string out{name};
+    std::ranges::replace_if(out, [](char c) { return !is_plain({&c, 1}); }, '_');
+    return out;
+}
+
+// The name of a call as a history may hold it. A model makes some up, and a call stays in the
+// history whether it ran or not: sent back as it was, one such name ("Invalid
+// 'messages[2].tool_calls[0].function.name': string does not match pattern") has every later
+// request refused. GPT's are the ones it was trained on: `multi_tool_use.parallel`, which is lol's
+// `batch` down to its arguments, and `functions.read`. `spare` holds a name that had to change.
+[[nodiscard]] inline std::string_view tool_name(std::string_view name, std::string& spare) {
+    constexpr std::size_t kMost = 64;
+    if (name.size() <= kMost && is_plain(name)) {
+        return name;
+    }
+    if (name == "multi_tool_use.parallel") {
+        return "batch";
+    }
+    constexpr std::string_view kNamespace = "functions.";
+    if (name.starts_with(kNamespace)) {
+        name.remove_prefix(kNamespace.size());
+    }
+    spare = name.empty() ? "unnamed" : made_plain(name.substr(0, kMost));
+    return spare;
+}
+
+// A call's arguments as the string OpenAI's formats have for them: always the JSON of an object.
+// What a model sent that is none goes inside one, under the key Anthropic's docs give it
+// (fine-grained tool streaming, 2026-12-31). As it was, llama.cpp and older vLLM, which read the
+// string, refuse the conversation for ever.
 inline json::Writer& write_arguments(json::Writer& out, const ToolCall& call) {
     out.key("arguments");
-    return call.raw_args.empty() ? out.string_of(call.args) : out.string(call.raw_args);
+    if (call.raw_args.empty()) {
+        return out.string_of(call.args);
+    }
+    return out.string_of({{"INVALID_JSON", call.raw_args}});
 }
 
 // How long a model call waits for its first byte (contracts § 2; 16 § Sockets): a local model
@@ -262,7 +327,7 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
     };
 
     // First match wins: "insufficient_quota" is about money, not a rate limit.
-    static constexpr std::array<Kind, 18> kKinds{{
+    static constexpr std::array<Kind, 19> kKinds{{
         {.word = "overloaded", .status = 529},
         {.word = "billing", .status = 402},
         {.word = "credit", .status = 402},
@@ -280,7 +345,8 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
         {.word = "api_error", .status = 500},
         {.word = "server", .status = 500},
         {.word = "internal", .status = 500},
-        {.word = "unmapped", .status = 500}, // OpenRouter: an upstream error it has no word for
+        {.word = "unmapped", .status = 500},   // OpenRouter: an upstream error it has no word for
+        {.word = "generation", .status = 500}, // Hugging Face's TGI: it failed at its work
     }};
     for (const auto& kind : kKinds) {
         if (type.find(kind.word) != std::string_view::npos) {
@@ -291,14 +357,14 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
 }
 
 // The status an error object stands for, in a stream or in a 200 that is none: an HTTP status as
-// its code (OpenRouter's Chat), else OpenRouter's `error_type`, else the code word, which is the
-// more precise ("context_length_exceeded" beside "invalid_request_error"), else the type.
-// `error_type` is there because the other two lie: in the Responses format a refused key and an
-// empty balance are both `server_error`, which would be waited out like an outage. That format
-// says it beside the error (`beside`), the others in it.
+// its code (OpenRouter's Chat; in a string: LiteLLM), else OpenRouter's `error_type`, else the code
+// word, which is the more precise ("context_length_exceeded" beside "invalid_request_error"), else
+// the type. `error_type` is there because the other two lie: in the Responses format a refused key
+// and an empty balance are both `server_error`, which would be waited out like an outage. That
+// format says it beside the error (`beside`), the others in it.
 [[nodiscard]] inline int status_of_error(const boost::json::object& error,
                                          const boost::json::object* beside = nullptr) {
-    const auto code = json::int_at(error, "code");
+    const auto code = json::number_at(error, "code");
     if (code && *code >= 400 && *code < 600) {
         return static_cast<int>(*code);
     }
@@ -310,6 +376,36 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
     }
     const auto status = status_for_error_type(json::string_at(error, "code"));
     return status != 400 ? status : status_for_error_type(json::string_at(error, "type"));
+}
+
+// The same inside a stream, where words alone, with no code or type beside them, are a 500: the
+// server had begun to answer, and a request that never works is found out (contracts § 2).
+[[nodiscard]] inline int status_in_stream(const boost::json::object& error,
+                                          const boost::json::object* beside = nullptr) {
+    const auto* code = error.if_contains("code");
+    const auto type = json::string_at(error, "type");
+    bool alone = (code == nullptr || code->is_null()) && (type.empty() || type == "error");
+    for (const auto* o : {beside, &error, json::object_at(error, "metadata")}) {
+        alone = alone && (o == nullptr || json::string_at(*o, "error_type").empty());
+    }
+    return alone ? 500 : status_of_error(error, beside);
+}
+
+// The status of the error that an event of a stream is, in every shape a server has for one;
+// nullopt: it is none. `{"error": {…}}`, `{"error": "text"}` (LM Studio, TGI), the error itself
+// (`"object": "error"`: SGLang, Mistral; `"type": "error"`: OpenAI's Responses), or whatever comes
+// as `event: error`. One dropped here left "stream ended before the model stopped", asked again and
+// again, where the server had said why. A `"error": null` in each chunk says there is none.
+[[nodiscard]] inline std::optional<int> status_of_event(std::string_view event,
+                                                        const boost::json::object& o) {
+    if (const auto* error = json::object_at(o, "error")) {
+        return status_in_stream(*error, &o);
+    }
+    if (json::string_at(o, "error").empty() && event != "error" &&
+        json::string_at(o, "type") != "error" && json::string_at(o, "object") != "error") {
+        return std::nullopt;
+    }
+    return status_in_stream(o);
 }
 
 // What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field

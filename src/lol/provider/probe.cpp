@@ -96,12 +96,64 @@ bool is_message(std::string_view body) {
     return o != nullptr && json::string_at(*o, "type") == "message";
 }
 
+// An Anthropic error: {"type": "error", "error": {"type": …}}. No other format has the outer type.
+bool is_anthropic_error(std::string_view body) {
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(body, ec);
+    const auto* o = ec ? nullptr : v.if_object();
+    const auto* error = o != nullptr ? json::object_at(*o, "error") : nullptr;
+    return error != nullptr && json::string_at(*o, "type") == "error" &&
+           !json::string_at(*error, "type").empty();
+}
+
+bool is_2xx(const net::Response& response) {
+    return response.status >= 200 && response.status < 300;
+}
+
+bool refuses_key(const net::Response& response) {
+    return response.status == 401 || response.status == 403;
+}
+
+// One token of `model`: the same body in Anthropic's format and in Chat's.
+net::Request one_token(const Endpoint& endpoint, Dialect dialect, std::string_view model) {
+    const boost::json::object body{
+        {"model", model},
+        {"max_tokens", 1},
+        {"messages", boost::json::array{{{"role", "user"}, {"content", "hi"}}}}};
+    const bool anthropic = dialect == Dialect::anthropic;
+    auto headers = auth_headers(dialect, endpoint.key, anthropic && endpoint.bearer);
+    headers.push_back({"content-type", "application/json"});
+    return net::Request{
+        .method = net::Method::post,
+        .url = api_url(endpoint.base_url, anthropic ? "/messages" : "/chat/completions"),
+        .headers = std::move(headers),
+        .body = boost::json::serialize(body)};
+}
+
+// Whether a host has the path one_token() went to, by its answer: somebody who finds the request
+// wrong, or the model unknown, has read it. nullopt: it does not say. A refused key is no word on
+// it, as that may be looked at before the path.
+std::optional<bool> has_path(const net::Response& answer) {
+    constexpr std::array<unsigned, 4> kRead{400, 402, 413, 422};
+    if (std::ranges::contains(kRead, answer.status)) {
+        return true;
+    }
+    if (answer.status != 404 && answer.status != 405) {
+        return std::nullopt;
+    }
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(answer.body, ec);
+    const auto* o = ec ? nullptr : v.if_object();
+    return o != nullptr && o->contains("error") && answer.body.contains("model");
+}
+
 } // namespace
 
 std::string probe_cache_key(std::string_view name, std::string_view base_url) {
-    // v2: a v1 answer may come from a router's Anthropic view of its list (see probe), so it is
-    // simply not read and the provider is asked once more.
-    return std::format("probe:v2:{}:{}", name, endpoint_identity(base_url));
+    // v3: a v2 answer took every host without a model list for OpenAI's format, a v1 one may come
+    // from a router's Anthropic view of its list (see probe): they are simply not read, and the
+    // provider is asked once more.
+    return std::format("probe:v3:{}:{}", name, endpoint_identity(base_url));
 }
 
 boost::asio::awaitable<std::expected<Capabilities, Error>>
@@ -141,7 +193,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
             list = std::move(other);
         }
     }
-    if (list->status == 401 || list->status == 403) {
+    if (refuses_key(*list)) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
                                         .message = "the key was refused",
@@ -149,9 +201,9 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                                         .provider = endpoint.name});
     }
 
-    // No list endpoint (404/405) is an answer: assume Chat. Anything else non-2xx (429, 5xx)
-    // says nothing about the endpoint and must not be cached as if it did.
-    const bool listed = list->status >= 200 && list->status < 300;
+    // No list endpoint (404/405) is an answer. Anything else non-2xx (429, 5xx) says nothing about
+    // the endpoint and must not be cached as if it did.
+    const bool listed = is_2xx(*list);
     if (!listed && list->status != 404 && list->status != 405) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
@@ -160,10 +212,50 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                                         .provider = endpoint.name});
     }
     Capabilities caps{};
-    const auto shape = listed ? model_list_shape(list->body) : ListShape::unknown;
+    if (!listed) {
+        // Many gateways made for Claude Code (ANTHROPIC_BASE_URL) have the Messages API and no
+        // list; asked in Chat's format, all they ever said was 404. The model is no real one, as
+        // none is known: it need not answer, only be read. Whoever has Messages may have Chat too,
+        // for the models that are no Claude.
+        constexpr std::string_view kAny = "claude";
+        auto one = co_await transport.request(one_token(endpoint, Dialect::anthropic, kAny));
+        if (!one) {
+            co_return std::unexpected(from_net(one.error(), endpoint.name));
+        }
+        const auto messages = is_message(one->body) || is_anthropic_error(one->body)
+                                  ? std::optional{true}
+                                  : has_path(*one);
+        caps.anthropic = messages.value_or(false);
+        caps.openai_chat = !caps.anthropic;
+        bool conclusive = messages.has_value();
+        if (caps.anthropic) {
+            auto other =
+                co_await transport.request(one_token(endpoint, Dialect::openai_chat, kAny));
+            if (!other && other.error().code == net::Code::cancelled) {
+                co_return std::unexpected(from_net(other.error(), endpoint.name));
+            }
+            // A 429, a 5xx, a page or nothing at all does not say, nor does a refused key: another
+            // one may be let in, and what is kept is the endpoint's. Messages serves this run, and
+            // whether there is Chat for the models that are no Claude is asked again next time.
+            std::optional<bool> chat{};
+            if (other && is_2xx(*other) && other->body.contains("\"choices\"")) {
+                chat = true;
+            } else if (other) {
+                chat = has_path(*other);
+            }
+            conclusive = chat.has_value();
+            caps.openai_chat = chat.value_or(false);
+        }
+        caps.openai_responses = caps.openai_chat && host_of(endpoint.base_url) == "api.openai.com";
+        if (conclusive) {
+            cache.put(key, boost::json::serialize(to_json(caps)));
+        }
+        co_return caps;
+    }
+    const auto shape = model_list_shape(list->body);
     // A 200 that is no model list (a maintenance page) says nothing: assume Chat for now, but
-    // ask again next time. Only a missing list endpoint (404/405) is an answer.
-    bool conclusive = !listed || shape != ListShape::unknown;
+    // ask again next time.
+    bool conclusive = shape != ListShape::unknown;
     if (shape == ListShape::anthropic) {
         caps.anthropic = true;
     } else {
@@ -172,26 +264,15 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         // A router listing Claude models may also speak the Anthropic format: one token to see.
         // One that says how it bills a model (multi-ai-router) speaks it, whatever it lists today
         // and also while its Claude accounts are spent.
-        if (listed && list->body.contains("\"billing_class\"")) {
+        if (list->body.contains("\"billing_class\"")) {
             caps.anthropic = true;
-        } else if (const auto claude = listed ? first_claude_id(list->body) : std::string{};
-                   !claude.empty()) {
-            const boost::json::object body{
-                {"model", claude},
-                {"max_tokens", 1},
-                {"messages", boost::json::array{{{"role", "user"}, {"content", "hi"}}}}};
-            auto h = auth_headers(Dialect::anthropic, endpoint.key, endpoint.bearer);
-            h.push_back({"content-type", "application/json"});
-            auto one = co_await transport.request(
-                net::Request{.method = net::Method::post,
-                             .url = api_url(endpoint.base_url, "/messages"),
-                             .headers = std::move(h),
-                             .body = boost::json::serialize(body)});
+        } else if (const auto claude = first_claude_id(list->body); !claude.empty()) {
+            auto one = co_await transport.request(one_token(endpoint, Dialect::anthropic, claude));
             if (!one) {
                 co_return std::unexpected(from_net(one.error(), endpoint.name));
             }
             // Support needs a real Messages answer, not just a 200 (a router's HTML fallback).
-            caps.anthropic = one->status >= 200 && one->status < 300 && is_message(one->body);
+            caps.anthropic = is_2xx(*one) && is_message(one->body);
             // 400/401/403/404/405: the Messages API is refused. 429, 5xx or a 200 that is no
             // message: no answer yet, so use the result for now and probe again next time.
             constexpr std::array<unsigned, 6> kRefused{400, 401, 403, 404, 405, 422};

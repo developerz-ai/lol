@@ -686,9 +686,14 @@ TEST_CASE("bash: a quiet command that listens on a port is a server, left runnin
     if (find_program("python3").empty()) {
         SKIP("python3 is not on PATH");
     }
+    const auto* const server =
+        GENERATE("python3 -m http.server 0 --bind 127.0.0.1 2>&1",
+                 // in a process group of its own
+                 "timeout 600 python3 -m http.server 0 --bind 127.0.0.1 2>&1; true");
+    CAPTURE(server);
     lol::test::ToolHarness h;
     h.services.bash.server_check = milliseconds(50);
-    const auto r = h.call(bash_tool(), cmd("python3 -m http.server 0 --bind 127.0.0.1 2>&1"));
+    const auto r = h.call(bash_tool(), cmd(server));
     INFO(r.content);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.starts_with("listening on 127.0.0.1:"));
@@ -980,7 +985,7 @@ TEST_CASE("a line the user types ends the wait for a slot of the heavy queue",
         int standing = 0;
 
         boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
-        acquire(std::string) override {
+        acquire(std::string, OnHeavyWait) override {
             struct Place {
                 int& n;
 
@@ -1068,6 +1073,358 @@ TEST_CASE("a line the user types ends the wait for a slot of the heavy queue",
         REQUIRE(over(call));
         CHECK_THROWS_AS(call.get(), std::runtime_error);
     }
+}
+
+namespace {
+
+// One slot, as on a small machine. Who waits is told of the command that has it.
+struct OneSlot final : HeavyGate {
+    struct Lease final : HeavyLease {
+        OneSlot& gate;
+
+        explicit Lease(OneSlot& of) : gate(of) {}
+
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&&) = delete;
+        Lease& operator=(Lease&&) = delete;
+
+        ~Lease() override { gate.holder.clear(); }
+    };
+
+    std::string holder; // empty: it is free
+    bool broken = false;
+
+    asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+    acquire(std::string label, OnHeavyWait waits) override {
+        if (!holder.empty() && waits) {
+            waits({.holder = holder, .repo = "/src/other", .ahead = 1});
+        }
+        while (!holder.empty()) {
+            if (broken) {
+                throw std::runtime_error("the ledger is gone");
+            }
+            asio::steady_timer again(co_await asio::this_coro::executor, milliseconds(1));
+            co_await again.async_wait(asio::use_awaitable);
+        }
+        holder = std::move(label);
+        co_return std::make_unique<Lease>(*this);
+    }
+};
+
+// What Services::on_heavy_wait is told, a line each.
+struct Told {
+    std::vector<std::string> lines;
+
+    explicit Told(Services& services) {
+        services.on_heavy_wait = [this](std::string_view agent,
+                                        std::string_view command,
+                                        const HeavyWait& wait,
+                                        bool waits) {
+            lines.push_back(std::format(
+                "{} {} {}{}",
+                agent,
+                waits ? "waits:" : "is through:",
+                command,
+                wait.holder.empty()
+                    ? ""
+                    : std::format(" ({} of {}, {} ahead)", wait.holder, wait.repo, wait.ahead)));
+        };
+    }
+};
+
+void put_script(const lol::test::TempDir& dir, std::string_view name, std::string_view text) {
+    std::filesystem::permissions(put(dir, name, std::format("#!/bin/sh\n{}\n", text)),
+                                 std::filesystem::perms::owner_all);
+}
+
+} // namespace
+
+TEST_CASE("the user is told which command waits for a heavy slot, and when that is over",
+          "[tools][bash][concurrency]") {
+    // It said nothing for as long as the queue was full: lol seemed to hang.
+    OneSlot gate;
+    lol::test::ToolHarness h;
+    put_script(h.dir, "build.sh", "echo built");
+    h.services.heavy = &gate;
+    h.agent.name = "main";
+    Told told(h.services);
+    Typist user;
+    h.user = user.lines();
+    const auto tool = bash_tool();
+    auto ctx = h.ctx();
+    const auto args = cmd("./build.sh sk-abcdefghij0123456789 # all of it\ntrue");
+    const std::string line = "./build.sh «redacted» # all of it";
+    asio::cancellation_signal esc;
+    const auto start = [&] {
+        return asio::co_spawn(
+            h.io, tool.run(args, ctx), asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    };
+    const auto over = [&h](std::future<ToolResult>& call) {
+        return lol::test::run_until(h.io, [&call] {
+            return call.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+    };
+    SECTION("a free slot is no wait") {
+        auto call = start();
+        REQUIRE(over(call));
+        CHECK(call.get().content.starts_with("exit=0"));
+        CHECK(told.lines.empty());
+        return;
+    }
+    gate.holder = "make all";
+    auto call = start();
+    REQUIRE(lol::test::run_until(h.io, [&] { return !told.lines.empty(); }));
+    CHECK(told.lines.back() ==
+          std::format("main waits: {} (make all of /src/other, 1 ahead)", line));
+    CHECK_FALSE(
+        lol::test::run_until(h.io, [&] { return told.lines.size() > 1; }, milliseconds(20)));
+    SECTION("it gets the slot") {
+        gate.holder.clear();
+        REQUIRE(over(call));
+        CHECK(call.get().content.starts_with("exit=0"));
+    }
+    SECTION("it gives up its place for a line of the user's") {
+        user.type();
+        REQUIRE(over(call));
+        CHECK(call.get().content.starts_with("not started: the user wrote to you"));
+    }
+    SECTION("an Esc") {
+        esc.emit(asio::cancellation_type::terminal);
+        REQUIRE(over(call));
+        CHECK_THROWS_AS(call.get(), boost::system::system_error);
+    }
+    SECTION("the queue fails") {
+        gate.broken = true;
+        REQUIRE(over(call));
+        CHECK_THROWS_AS(call.get(), std::runtime_error);
+    }
+    REQUIRE(told.lines.size() == 2);
+    CHECK(told.lines.back() == std::format("main is through: {}", line));
+}
+
+TEST_CASE("a server behind a build gives its heavy slot to the next build",
+          "[tools][bash][concurrency]") {
+    // `make dev` in the background held it until somebody stopped it: with one slot no build of
+    // the machine ran again, and the agent waited for its own server.
+    lol::test::FakeSteadyClock clock;
+    OneSlot gate;
+    lol::test::ToolHarness h;
+    h.services.bash.clock = clock.fn();
+    h.services.bash.fast_fail_window = milliseconds(1);
+    h.services.bash.slot_idle = milliseconds(100);
+    put_script(h.dir, "build-and-serve.sh", "echo built; echo ready; exec sleep 600");
+    put_script(h.dir, "build.sh", "echo built");
+    h.services.heavy = &gate;
+    auto args = cmd("./build-and-serve.sh");
+    args["background"] = true;
+    const bool until = GENERATE(true, false);
+    if (until) {
+        args["until"] = "ready";
+    }
+    const auto r = h.call(bash_tool(), args);
+    INFO(r.content);
+    REQUIRE(r.content.starts_with("task bg_1 started"));
+    CHECK(r.content.contains("it holds a slot of the heavy queue") != until);
+    CHECK(gate.holder == "./build-and-serve.sh");
+    const auto next = h.start(bash_tool(), cmd("./build.sh"));
+    const auto done = [&] {
+        clock.advance(milliseconds(5));
+        return next->done();
+    };
+    if (until) {
+        REQUIRE(lol::test::run_until(h.io, done));
+        CHECK(next->result.get().content.ends_with("\nbuilt"));
+        CHECK(h.tasks.running() == 1);
+    } else { // nobody can tell it from a build that waits
+        CHECK_FALSE(lol::test::run_until(h.io, done, milliseconds(500)));
+        h.tasks.kill_all();
+        REQUIRE(lol::test::run_until(h.io, done));
+    }
+}
+
+TEST_CASE("a command in the queue of an external heavy is not taken for stuck",
+          "[tools][bash][concurrency]") {
+    // It says nothing and does nothing there: after two minutes it was killed before it had begun.
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    // One that knows nothing of a second place: a call from within would wait for the first.
+    put_script(
+        bin,
+        "heavy",
+        std::format("[ \"$1\" = --label ] && shift 2\nread -r _ < '{}'\nexec \"$@\"", gate.path()));
+    put_script(h.dir, "build.sh", "echo begun; touch up; exec sleep 600");
+    put_script(h.dir, "job.sh", "echo begun; touch up; exec sleep 600");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.clock = clock.fn();
+    h.services.bash.default_silence = kQuiet;
+    h.agent.name = "main";
+    Told told(h.services);
+    // The second is light, but for what the line itself says.
+    const std::string command = GENERATE("./build.sh", "heavy --label x ./job.sh");
+    CAPTURE(command);
+    const auto marks = [&h] {
+        return std::ranges::count_if(
+            std::filesystem::directory_iterator(h.pad.path()), [](const auto& entry) {
+                return entry.path().filename().string().starts_with("begin");
+            });
+    };
+    SECTION("its own silence counts once it has begun") {
+        const auto call = h.start(bash_tool(), cmd(command));
+        REQUIRE(lol::test::run_until(h.io, [&] {
+            clock.advance(kQuiet);
+            return !told.lines.empty();
+        }));
+        CHECK(told.lines.back() == std::format("main waits: {}", command));
+        long_silence(h, clock);
+        REQUIRE_FALSE(call->done());
+        CHECK(marks() == 1);
+        REQUIRE(gate.say("\n"));
+        REQUIRE(lol::test::run_until(h.io, [&] { return told.lines.size() == 2; }));
+        CHECK(told.lines.back() == std::format("main is through: {}", command));
+        REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+        REQUIRE_FALSE(call->done());
+        REQUIRE(lol::test::run_until(h.io, [&] {
+            clock.advance(kQuiet);
+            return call->done();
+        }));
+        const auto r = call->result.get();
+        INFO(r.content);
+        CHECK(r.content.contains("\nbegun\n[killed by lol: silence"));
+        CHECK(r.waited >= std::chrono::seconds(2)); // no work of the command's
+        CHECK(marks() == 0);
+    }
+    SECTION("the window ends before it has begun") {
+        h.services.bash.foreground_window = milliseconds(20);
+        const auto r = h.call(bash_tool(), cmd(command));
+        INFO(r.content);
+        CHECK(r.content.starts_with("still waiting in the queue of `heavy` after "));
+        CHECK(h.tasks.running() == 1);
+    }
+}
+
+TEST_CASE("a line that calls an external heavy stands there as it asked", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const lol::test::TempDir bin;
+    put_script(
+        bin,
+        "heavy",
+        "while [ \"${1#--}\" != \"$1\" ]; do printf '%s %s ' \"$1\" \"$2\" >>asked; shift 2; done\n"
+        "exec \"$@\"");
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+
+    struct Case {
+        std::string_view line, stands, says;
+    };
+
+    const auto c = GENERATE(
+        Case{"./build.sh", "--label lol ", "exit=0"},
+        Case{"heavy ./build.sh", "--label lol ", "exit=0"},
+        Case{"heavy --mb 16000 --label gate ./build.sh", "--label gate --mb 16000 ", "exit=0"},
+        // One place for the whole line: it has to do for each of them.
+        Case{"heavy --mb 500 ./build.sh && heavy --label b --mb 900 ./build.sh",
+             "--label b --mb 900 ",
+             "built\nbuilt"},
+        Case{"heavy --mb", "--label lol ", "heavy: --mb needs a value"});
+    CAPTURE(c.line);
+    const auto r = h.call(bash_tool(), cmd(std::string(c.line)));
+    INFO(r.content);
+    CHECK(r.content.contains(c.says));
+    CHECK(slurp(h.dir, "asked") == c.stands);
+}
+
+TEST_CASE("a reservation that only the shell knows is asked for as a number", "[tools][bash]") {
+    // It was dropped, and the build ran beside others that left no room for it.
+    lol::test::ToolHarness h;
+    h.services.bash.external_heavy = true;
+    // Nor one of more digits than any memory has: it counted as none.
+    const std::string mb = GENERATE("$mb", "4294967296", "16g");
+    const auto r =
+        h.call(bash_tool(), cmd(std::format("mb=16000; heavy --mb \"{}\" touch ran", mb)));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with(
+        std::format("not run: in `heavy --mb {}` write the number itself.", mb)));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
+}
+
+TEST_CASE("a command that is done before anybody looked ran for its own time alone",
+          "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    put_script(bin,
+               "heavy",
+               std::format("shift 2\nread -r _ < '{}'\n\"$@\"\nprintf %s \"$__LOL_BEGIN\" >began\n"
+                           "touch over",
+                           gate.path()));
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.clock = clock.fn();
+    const auto call = h.start(bash_tool(), cmd("./build.sh"));
+    REQUIRE_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(50)));
+    clock.advance(std::chrono::minutes(3));
+    REQUIRE(gate.say("\n"));
+    // Nobody looks meanwhile: lol's own loop stands still.
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "over"); }));
+    // As if it had begun 40 s before its end: so the times are known, whoever looks first now.
+    std::filesystem::last_write_time(slurp(h.dir, "began"),
+                                     std::filesystem::file_time_type::clock::now() -
+                                         std::chrono::seconds(40));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.contains("\nbuilt"));
+    // 180 s in all, less than one of them this machine's own since that line.
+    CHECK(r.content.starts_with("exit=0 (40"));
+    CHECK(r.waited > std::chrono::seconds(139));
+    CHECK(r.waited <= std::chrono::seconds(140));
+}
+
+TEST_CASE("what an external heavy never started has not run for the time it waited",
+          "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    put_script(bin, "heavy", std::format("read -r _ < '{}'\necho no room; exit 75", gate.path()));
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.clock = clock.fn();
+    const auto call = h.start(bash_tool(), cmd("./build.sh"));
+    REQUIRE_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(50)));
+    clock.advance(std::chrono::minutes(3));
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.starts_with("exit=75 (0 ms)"));
+    CHECK(r.waited == std::chrono::minutes(3));
+}
+
+TEST_CASE("a command too long for the system to start says how to run it", "[tools][bash]") {
+    // `bash: Argument list too long`, and the agent cut the file it wrote into pieces.
+    lol::test::ToolHarness h;
+    const auto r =
+        h.call(bash_tool(),
+               cmd(std::format("cat > page.html <<'EOF'\n{}\nEOF", std::string(1'200'000, 'x'))));
+    CHECK(r.is_error);
+    CHECK(r.content.size() < 500);
+    CHECK(r.content.contains("The command has 1200 KB, more than the system takes in one: put the "
+                             "long text in a file with `write`"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "page.html"));
 }
 
 TEST_CASE("a quiet background server outlives the silence window", "[tools][bash][concurrency]") {
@@ -2219,13 +2576,13 @@ TEST_CASE("`grep -r test` runs at once, a single-file test takes the small pool"
         std::vector<std::string> asked;
 
         boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
-        acquire(std::string) override {
+        acquire(std::string, OnHeavyWait) override {
             asked.emplace_back("heavy");
             co_return std::make_unique<HeavyLease>();
         }
 
         boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
-        acquire_small(std::string) override {
+        acquire_small(std::string, OnHeavyWait) override {
             asked.emplace_back("small");
             co_return std::make_unique<HeavyLease>();
         }
@@ -2246,15 +2603,15 @@ TEST_CASE("bash: the time in the heavy queue is told apart from the command's", 
     // AL9: the run's watchdog took a wait for a heavy slot for work that went nowhere.
     struct Queue final : HeavyGate {
         boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
-        acquire(std::string) override {
+        acquire(std::string, OnHeavyWait) override {
             asio::steady_timer turn(co_await asio::this_coro::executor, milliseconds(20));
             co_await turn.async_wait(asio::use_awaitable);
             co_return std::make_unique<HeavyLease>();
         }
 
         boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
-        acquire_small(std::string label) override {
-            return acquire(std::move(label));
+        acquire_small(std::string label, OnHeavyWait waits) override {
+            return acquire(std::move(label), std::move(waits));
         }
     } gate;
 

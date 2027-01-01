@@ -44,7 +44,7 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
 
 ## During a run
-**It waits.** `⏸ waiting for work since 14:05` means the provider is down: lol asks again every few minutes and goes on by itself, also overnight. Esc ends the wait. `⏸ work answers other requests, but not this one (500)` is another matter: lol asks for half an hour, then the run ends. When a run waits and when it ends instead: [When you walk away](long-runs.md#the-provider-is-down).
+**It waits.** ``⏸ `make test` waits for a heavy slot: `bin/check` in api has it`` means that another build or test suite runs on this machine, of this lol or another one: lol runs only as many at once as it has room for, and yours starts by itself. `⏸ waiting for work since 14:05` means the provider is down: lol asks again every few minutes and goes on by itself, also overnight. Esc ends the wait. `work/glm-5.4: nothing but keep-alives for 17 min, so lol asks once more` means that the server holds the line open and says nothing. lol gives it twice as long the second time, then waits as above; a [fallback](models-and-cost.md) is asked at once instead. `⏸ work answers other requests, but not this one (500)` is another matter: lol asks for half an hour, then the run ends. When a run waits and when it ends instead: [When you walk away](long-runs.md#the-provider-is-down).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 

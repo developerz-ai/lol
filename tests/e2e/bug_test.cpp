@@ -2,6 +2,7 @@
 // link, a broken setup still gives a report, and nothing goes over the network.
 #include "lol/app/unfinished.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/provider/probe.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
@@ -153,7 +154,7 @@ void seed_session(const Bench& b, std::string_view status) {
     REQUIRE(store::sessions::set_run(*db, made->id, unfinished("wrap the gift")).has_value());
     REQUIRE(store::sessions::set_status(*db, made->id, status).has_value());
     REQUIRE(store::kv::set(*db,
-                           "probe:v2:acme-router:https://intern.test",
+                           provider::probe_cache_key("acme-router", "https://intern.test"),
                            R"({"anthropic":true,"openai_chat":true,"openai_responses":false})")
                 .has_value());
 }

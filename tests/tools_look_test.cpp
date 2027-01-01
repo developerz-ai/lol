@@ -578,3 +578,55 @@ TEST_CASE("look: a request that redirects and then fails names where it went",
     REQUIRE_FALSE(got->failed.empty());
     CHECK(got->failed.front() == "net::ERR_CONNECTION_REFUSED http://127.0.0.1:1/moved.js");
 }
+
+TEST_CASE("look: a login in a URL is told to Chrome and is in nothing that is said of it",
+          "[tools][web][look]") {
+    lol::test::TempDir bin;
+    FakeDevTools devtools({.redirect_to = "http://ci:letmein@127.0.0.1:1/moved.js"});
+    (void)devtools.browser(bin.path(), "chromium");
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        {{"urls", boost::json::array{"http://ci:letmein@127.0.0.1:1/"}}, {"look", "desktop"}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK_FALSE(r.content.contains("letmein"));
+    CHECK(r.content.starts_with("## http://127.0.0.1:1/cart\n"));
+    CHECK(r.content.contains("- net::ERR_CONNECTION_REFUSED http://127.0.0.1:1/moved.js\n"));
+    CHECK(r.content.contains("- 404 http://127.0.0.1:1/a.css\n"));
+    const auto calls = devtools.calls();
+    CHECK(std::ranges::any_of(calls, [](const auto& c) {
+        return c.at("method") == "Page.navigate" &&
+               c.at("params").at("url") == "http://ci:letmein@127.0.0.1:1/";
+    }));
+}
+
+TEST_CASE("look: a page that never loads is named without its login", "[tools][web][look]") {
+    lol::test::TempDir dir;
+    FakeDevTools devtools({.answer_navigate = false});
+    boost::asio::io_context ioc;
+    auto got = lol::test::net::run(ioc,
+                                   look_once({.exe = devtools.browser(dir.path()),
+                                              .profile_dir = dir.path() / "profile",
+                                              .page_limit = 1s},
+                                             "http://ci:letmein@127.0.0.1:1/",
+                                             tools::web::kDesktop));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 1 s");
+}
+
+TEST_CASE("look: a browser that does not start names its page without the login",
+          "[tools][web][look]") {
+    lol::test::TempDir bin;
+    const FakeDevTools devtools;
+    (void)devtools.browser(bin.path(), "chromium", true);
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        {{"urls", boost::json::array{"http://ci:letmein@127.0.0.1:1/"}}, {"look", "desktop"}});
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("## http://127.0.0.1:1/\nerror: chrome"));
+    CHECK_FALSE(r.content.contains("letmein"));
+}

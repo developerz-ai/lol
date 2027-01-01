@@ -1,24 +1,47 @@
 #pragma once
 
 // Doubles for the tools' small seams: the skill tool's collaborator, the clock silence is measured
-// with, and the flush of a whole file system.
+// with, and the flush of a whole file system. And a file read to its end, as a model does it.
 
+#include "lol/tools/builtin.hpp"
 #include "lol/tools/skill.hpp"
 
+#include "support/tools_fakes.hpp"
 #include <sys/stat.h>
 
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace lol::test {
+
+// Reads a file page by page, each from where the last one said to go on. How many pages it took.
+inline int read_to_end(ToolHarness& h, std::string_view path) {
+    constexpr std::string_view kMore = "\n… more lines follow; continue with offset=";
+    constexpr std::int64_t kAny = 1'000'000'000; // as many lines as a page has room for
+    int pages = 0;
+    for (std::int64_t offset = 1; offset != 0; ++pages) {
+        const auto page =
+            h.call(tools::read_tool(), {{"path", path}, {"offset", offset}, {"limit", kAny}});
+        if (page.is_error) {
+            throw std::runtime_error(page.content);
+        }
+        const auto more = page.content.rfind(kMore);
+        offset =
+            more == std::string::npos ? 0 : std::stoll(page.content.substr(more + kMore.size()));
+    }
+    return pages;
+}
 
 // The clock a job measures silence with (JobSpec::clock, BashOptions::clock): it stands still
 // until the test moves it, so a command that starts slowly is never silent and no window is waited

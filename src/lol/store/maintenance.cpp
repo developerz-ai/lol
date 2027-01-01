@@ -19,6 +19,7 @@
 #include <charconv>
 #include <format>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -38,13 +39,15 @@ constexpr std::string_view kStampKey = "maintenance_at";
 
 constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
-// mtime without following a symlink: a link in scratch is judged (and removed) itself.
-std::optional<TimePoint> modified(const fs::path& path) {
+// When `path` was last written or put there, the later one: what an archive is unpacked to has the
+// times it was packed with, years ago. A symlink is not followed: a link in scratch is judged (and
+// removed) itself.
+std::optional<TimePoint> touched(const fs::path& path) {
     struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) {
         return std::nullopt;
     }
-    return TimePoint{std::chrono::seconds{st.st_mtim.tv_sec}};
+    return TimePoint{std::chrono::seconds{std::max(st.st_mtim.tv_sec, st.st_ctim.tv_sec)}};
 }
 
 bool exists(const fs::path& path) {
@@ -64,17 +67,39 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
-// Every path under one of `dirs` that `text` names, as written: the dir (whatever it holds, a
-// space included), then up to the first character no spill name holds (a quote, a space, a
-// bracket, JSON's escape).
-void paths_named(std::string_view text,
-                 const std::vector<std::string>& dirs,
-                 std::set<std::string, std::less<>>& out) {
-    constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;";
-    for (const std::string& dir : dirs) {
-        for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-            const auto end = text.find_first_of(kEnds, at + dir.size());
-            out.emplace(text.substr(at, end == std::string_view::npos ? end : end - at));
+constexpr std::string_view kQuoting = "'\"\\";
+
+// The files that a sweep found, by their path without quotes and backslashes: however a shell line
+// or a JSON in a JSON spells a name, what is left of it is the same.
+using OldFiles = std::multimap<std::string, fs::path, std::less<>>;
+
+std::string unquoted(std::string path) {
+    std::erase_if(path, [](char c) { return kQuoting.contains(c); });
+    return path;
+}
+
+// Takes each file out of `old` that `text`, a message as JSON, names behind `dir`; on disk `in`
+// stands in front of that. Where a name ends nobody can tell from a text, as it may hold blanks,
+// quotes and colons. So the text is asked whether it goes on with the whole name of a file that is
+// there. One that another name begins with stays as well, which costs a file, not its loss.
+void spare_named(std::string_view text, std::string_view dir, std::string_view in, OldFiles& old) {
+    for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
+        auto path = unquoted(std::format("{}{}", in, dir));
+        for (auto i = at + dir.size(); i < text.size() && text[i] != '"'; ++i) {
+            auto c = text[i];
+            if (c == '\\') { // JSON's
+                c = ++i < text.size() ? text[i] : '\0';
+                c = c == 'n' ? '\n' : c == 't' ? '\t' : c;
+            }
+            if (kQuoting.contains(c)) {
+                continue;
+            }
+            path += c;
+            const auto it = old.lower_bound(path);
+            if (it == old.end() || !it->first.starts_with(path)) {
+                break; // no file goes on like this
+            }
+            old.erase(path);
         }
     }
 }
@@ -91,31 +116,27 @@ struct Swept {
     std::string why{}; // of the first of them
 };
 
-// Deletes entries older than `cutoff` under `root`, except `exempt` files, then the empty dirs that
-// are as old or that this emptied: a fresh one is a running lol's, which writes into it next. Never
-// follows a directory symlink nor enters a mount, so nothing outside `root` is reachable. A file
-// that cannot go (a container's, written as root) stops nothing. A stop request ends the walk
-// before anything is deleted.
-Result<void> sweep_old(const fs::path& root,
-                       TimePoint cutoff,
-                       const std::set<std::string, std::less<>>& exempt,
-                       const std::stop_token& stop,
-                       Swept& swept) {
+// What a sweep found.
+struct Old {
+    struct Dir {
+        fs::path path;
+        bool old = false;
+    };
+
+    OldFiles files{};
+    std::vector<Dir> dirs{}; // all of them
+};
+
+// Adds the entries older than `cutoff` under `root`. Never follows a directory symlink nor enters a
+// mount, so nothing outside `root` is reachable.
+Result<void>
+find_old(const fs::path& root, TimePoint cutoff, const std::stop_token& stop, Old& old) {
     std::error_code ec;
     if (!fs::is_directory(fs::symlink_status(root, ec))) {
         return {};
     }
     const config::Fd top{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     const auto mount = top ? config::mount_id(top.get()) : config::MountId{};
-
-    struct Dir {
-        fs::path path;
-        bool old = false;
-    };
-
-    std::vector<fs::path> files;
-    std::vector<Dir> dirs;
-    std::set<fs::path> emptied; // something in it went
     // An unreadable directory below (EACCES) is skipped: one of them must not stop the cleaning of
     // everything else for good.
     for (fs::recursive_directory_iterator
@@ -136,17 +157,29 @@ Result<void> sweep_old(const fs::path& root,
                 it.disable_recursion_pending(); // mounted here from elsewhere: not lol's scratch
                 continue;
             }
-            const auto at = modified(it->path());
-            dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
-        } else if (const auto at = modified(it->path());
-                   at && *at < cutoff && !exempt.contains(it->path().string())) {
-            files.push_back(it->path());
+            const auto at = touched(it->path());
+            old.dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
+        } else if (const auto at = touched(it->path()); at && *at < cutoff) {
+            old.files.emplace(unquoted(it->path().string()), it->path());
         }
     }
     if (ec) {
         return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
     }
-    for (const fs::path& file : files) {
+    return {};
+}
+
+// Deletes the files, then the empty dirs that are as old or that this emptied: a fresh one is a
+// running lol's, which writes into it next. So is a file that was written since it was found. One
+// that cannot go (a container's, written as root) stops nothing.
+Swept remove_old(Old old, TimePoint cutoff) {
+    Swept swept;
+    std::error_code ec;
+    std::set<fs::path> emptied; // something in it went
+    for (const auto& [name, file] : old.files) {
+        if (const auto at = touched(file); at && *at >= cutoff) {
+            continue;
+        }
         fs::remove(file, ec); // gone since the walk is as good
         if (!ec) {
             ++swept.removed;
@@ -156,17 +189,17 @@ Result<void> sweep_old(const fs::path& root,
         }
     }
     // Deepest first, so a dir emptied by its children's removal goes too.
-    std::ranges::sort(dirs, std::ranges::greater{}, [](const Dir& d) {
+    std::ranges::sort(old.dirs, std::ranges::greater{}, [](const Old::Dir& d) {
         return std::ranges::distance(d.path.begin(), d.path.end());
     });
-    for (const Dir& dir : dirs) {
+    for (const auto& dir : old.dirs) {
         if ((dir.old || emptied.contains(dir.path)) && fs::is_empty(dir.path, ec) && !ec &&
             fs::remove(dir.path, ec)) {
             emptied.insert(dir.path.parent_path());
         }
         ec.clear();
     }
-    return {};
+    return swept;
 }
 
 // SQLite's temporary storage on disk while it lives, back in RAM after (a VACUUM that is
@@ -385,16 +418,25 @@ Result<std::string> Maintenance::scratch() {
         }
     }
     dirs.push_back(paths_.cache);
-    const auto keep = referenced(dirs);
-    if (!keep) {
-        return std::unexpected(keep.error());
-    }
     const TimePoint cutoff = now_() - kScratchAge;
-    Swept swept;
+    Old old;
+    Result<void> walked{}; // what one of them is ill with keeps the others from nothing
     for (const fs::path& dir : dirs) {
-        if (auto done = sweep_old(dir, cutoff, *keep, stop_, swept); !done) {
-            return std::unexpected(done.error());
+        if (auto found = find_old(dir, cutoff, stop_, old); !found) {
+            if (stop_.stop_requested()) {
+                return std::unexpected(found.error()); // before anything is deleted
+            }
+            if (walked) {
+                walked = std::unexpected(found.error());
+            }
         }
+    }
+    if (auto asked = spare_referenced(dirs, old.files); !asked) {
+        return std::unexpected(asked.error());
+    }
+    const auto swept = remove_old(std::move(old), cutoff);
+    if (!walked) {
+        return std::unexpected(walked.error());
     }
     auto report = std::format("removed {} scratch files", swept.removed);
     if (swept.left > 0) {
@@ -480,11 +522,10 @@ Result<std::string> Maintenance::scratchpads() {
     return std::format("removed {} scratchpads{}", removed, stayed);
 }
 
-Result<std::set<std::string, std::less<>>>
-Maintenance::referenced(const std::vector<fs::path>& dirs) {
-    std::vector<std::string> roots;
-    for (const fs::path& dir : dirs) {
-        roots.push_back(dir.string() + "/");
+Result<void> Maintenance::spare_referenced(const std::vector<fs::path>& dirs,
+                                           std::multimap<std::string, fs::path, std::less<>>& old) {
+    if (old.empty()) {
+        return {};
     }
     // Its subagents' messages count with it.
     auto live = sessions::held(*db_, paths_.locks());
@@ -492,19 +533,23 @@ Maintenance::referenced(const std::vector<fs::path>& dirs) {
         return std::unexpected(live.error());
     }
     return detail::guard([&] {
-        std::set<std::string, std::less<>> named;
         auto q = db_->stmt("WITH RECURSIVE tree(id) AS (SELECT ?1"
                            " UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_id = tree.id)"
                            " SELECT content_json FROM messages WHERE session_id IN tree");
         for (const Session& session : *live) {
             q->reset();
             q->bind(1, session.id);
+            const auto own = session.repo_root.empty() ? std::string{} : session.repo_root + "/";
             while (q->executeStep()) {
-                const auto* text = q->getColumn(0).getText();
-                paths_named(text, roots, named);
+                const std::string_view text = q->getColumn(0).getText();
+                for (const fs::path& dir : dirs) {
+                    spare_named(text, dir.string(), {}, old);
+                }
+                if (!own.empty()) { // as the model writes them: `cat tmp/lol/notes.md`
+                    spare_named(text, "tmp/lol", own, old);
+                }
             }
         }
-        return named;
     });
 }
 

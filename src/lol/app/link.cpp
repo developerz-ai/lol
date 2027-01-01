@@ -417,6 +417,16 @@ void Link::on_wait_over(std::string_view provider, bool answered) {
     after_all([&] { json_.on_wait_over(provider, answered); });
 }
 
+// In the words of the screen, which an older reader shows too.
+void Link::on_queue(std::string_view agent,
+                    std::string_view command,
+                    const tools::HeavyWait& wait,
+                    bool waits) {
+    if (agent == "main" && waits) {
+        on_notice(queue_line(command, wait));
+    }
+}
+
 void Link::on_restart(std::string_view agent) {
     after_text_of(agent, [&] { json_.on_restart(agent); });
 }

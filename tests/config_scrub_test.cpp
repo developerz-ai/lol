@@ -1,3 +1,4 @@
+#include "lol/config/said.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 

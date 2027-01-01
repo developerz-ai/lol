@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +45,7 @@ void append_system(json::Writer& input, std::string_view role, std::string_view 
 // The turn's output items in the order they came: reasoning belongs before what it led to.
 void append_assistant(json::Writer& input, const Message& m, const Endpoint& endpoint) {
     const bool replays = replays_thinking(m, endpoint);
+    std::string spare{};         // detail::tool_name()'s
     auto held = m.parts.begin(); // reasoning from here on waits for its item: alone it is a 400
     const auto led_to = [&](std::vector<Part>::const_iterator item) {
         for (; held != item; ++held) {
@@ -71,7 +73,7 @@ void append_assistant(json::Writer& input, const Message& m, const Endpoint& end
             input.begin_object()
                 .member("type", "function_call")
                 .member("call_id", call->id)
-                .member("name", call->name);
+                .member("name", detail::tool_name(call->name, spare));
             detail::write_arguments(input, *call).end_object();
         }
     }
@@ -196,23 +198,28 @@ Usage usage_of(const boost::json::object& u) {
 
 class ResponsesDecoder final : public Decoder {
 public:
-    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+    void on_event(std::string_view event, std::string_view data, EventSink& out) override {
         const detail::EventJson parsed(data);
         const auto* o = parsed.object();
         if (o == nullptr) {
-            detail::malformed(data, out);
+            detail::no_object(event, data, out);
+            return;
+        }
+        if (const auto status = detail::status_of_event(event, *o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         const auto type = json::string_at(*o, "type");
         if (type == "response.output_text.delta" || type == "response.refusal.delta") {
-            const auto delta = json::string_at(*o, "delta");
-            if (type == "response.refusal.delta") {
+            const bool refuses = type == "response.refusal.delta";
+            const auto delta = delta_of(*o, refuses ? refusing_ : text_);
+            if (refuses) {
                 refusal_ += delta;
             }
             out.on_event(TextDelta{.text = delta, .phase = phase_});
         } else if (type == "response.reasoning_summary_text.delta" ||
                    type == "response.reasoning_text.delta") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta"),
+            out.on_event(ThinkingDelta{.text = delta_of(*o, thinking_),
                                        .block_start = !std::exchange(reasoning_open_, true)});
         } else if (type == "response.output_item.added") {
             const auto* item = json::object_at(*o, "item");
@@ -221,19 +228,24 @@ public:
                 start_call(*item, out);
             } else if (kind == "message") {
                 phase_ = json::string_at(*item, "phase");
+                text_ = {};
+                refusing_ = {};
+            } else if (kind == "reasoning") {
+                thinking_ = {};
             }
         } else if (type == "response.function_call_arguments.delta") {
             if (auto* call = find(json::string_at(*o, "item_id"))) {
-                const auto delta = json::string_at(*o, "delta");
+                const auto delta = delta_of(*o, call->cut);
                 call->streamed += delta;
                 out.on_event(ToolCallArgsDelta{call->call_id, delta});
             }
         } else if (type == "response.function_call_arguments.done") {
             // Without a final value, wait: output_item.done may still carry it, and finish()
             // closes the call otherwise.
+            const auto arguments = arguments_of(*o);
             if (auto* call = find(json::string_at(*o, "item_id"));
-                call != nullptr && !call->closed && !json::string_at(*o, "arguments").empty()) {
-                close_with(*call, json::string_at(*o, "arguments"), out);
+                call != nullptr && !call->closed && !arguments.empty()) {
+                close_with(*call, arguments, out);
             }
         } else if (type == "response.output_item.done") {
             const auto* item = json::object_at(*o, "item");
@@ -243,7 +255,7 @@ public:
             // Some servers put the arguments only in the finished item.
             if (item != nullptr && json::string_at(*item, "type") == "function_call") {
                 if (auto* call = find(json::string_at(*item, "id")); call != nullptr) {
-                    const auto arguments = json::string_at(*item, "arguments");
+                    const auto arguments = arguments_of(*item);
                     if (!call->closed) {
                         if (!arguments.empty()) { // none: the terminal output may still have them
                             close_with(*call, arguments, out);
@@ -261,11 +273,7 @@ public:
             const auto* response = json::object_at(*o, "response");
             const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
             out.on_event(ProviderError{
-                error != nullptr ? detail::status_of_error(*error, response) : 400, data});
-        } else if (type == "error") {
-            const auto* error = json::object_at(*o, "error"); // wrapped as in an HTTP body, or bare
-            out.on_event(
-                ProviderError{detail::status_of_error(error != nullptr ? *error : *o), data});
+                error != nullptr ? detail::status_in_stream(*error, response) : 400, data});
         }
     }
 
@@ -298,12 +306,41 @@ private:
         out.on_event(ThinkingDelta{.signature = text, .block_start = !streamed});
     }
 
+    // The parts that wait for the other half of a character: a server may send several side by
+    // side.
+    using Cuts = std::map<std::uint64_t, detail::Cut>;
+
     struct Call {
         std::string item_id{};
         std::string call_id{};
         std::string streamed{}; // the argument deltas so far; once closed, the accepted value
+        Cuts cut{};             // of them
         bool closed = false;
     };
+
+    // A piece of one part of one item: each part is a text of its own.
+    std::string_view delta_of(const boost::json::object& o, Cuts& cuts) {
+        std::uint64_t part = 0;
+        for (const auto* key : {"output_index", "content_index", "summary_index"}) {
+            constexpr std::uint64_t kMost = 1U << 20U;
+            part = part * kMost + static_cast<std::uint64_t>(json::int_at(o, key).value_or(-1)) + 1;
+        }
+        constexpr std::size_t kSideBySide = 16; // none has more: the first of them gives up
+        auto& cut = cuts[part];
+        const auto delta = detail::join_halves(cut, json::string_at(o, "delta"), spare_, part);
+        if (cut.half == 0) {
+            cuts.erase(part);
+        } else if (cuts.size() > kSideBySide) {
+            cuts.erase(cuts.begin());
+        }
+        return delta;
+    }
+
+    // The final arguments of a call, to compare with what was streamed of them.
+    std::string_view arguments_of(const boost::json::object& o) {
+        detail::Cut cut{};
+        return detail::join_halves(cut, json::string_at(o, "arguments"), spare_);
+    }
 
     // Equal text, or the same JSON value written differently ({"a":1} and { "a": 1 }).
     static bool same_json(std::string_view a, std::string_view b) {
@@ -388,7 +425,7 @@ private:
                 if (call == nullptr && !call_id.empty()) {
                     call = find_by_call_id(call_id); // announced without the item id
                 }
-                const auto arguments = json::string_at(*item, "arguments");
+                const auto arguments = arguments_of(*item);
                 if (call == nullptr) { // never announced: rebuilt from the terminal item
                     if (call_id.empty()) {
                         detail::malformed("function call without a call_id", out);
@@ -426,6 +463,10 @@ private:
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
     std::string phase_{};   // of the message item that is streaming
     std::string refusal_{}; // the model's own words for no
+    Cuts text_{};
+    Cuts refusing_{};
+    Cuts thinking_{};
+    std::string spare_{}; // join_halves()'s
     bool done_ = false;
     bool reasoning_open_ = false; // the summary of a reasoning item is streaming
 };

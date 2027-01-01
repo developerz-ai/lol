@@ -1236,8 +1236,6 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     std::vector<std::filesystem::path> off_limits{q.scratch.lexically_normal()};
     std::ranges::move(search::lol_state_dirs(), std::back_inserter(off_limits));
     std::ranges::move(search::lol_state_files(), std::back_inserter(off_limits));
-    std::error_code real_ec;
-    const auto real_root = std::filesystem::weakly_canonical(q.root, real_ec);
     // Judged once per file: rg reports a file's lines together.
     const std::function<bool(std::string_view)> keep = [&](std::string_view path) {
         if (one_file) {
@@ -1245,7 +1243,8 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         }
         const auto abs = (q.cwd / path).lexically_normal();
         const auto rel = abs.lexically_relative(q.root);
-        const auto real = real_root / rel; // rg follows no link below the root
+        std::error_code real_ec; // the root may be a link, and the glob may name one
+        const auto real = std::filesystem::weakly_canonical(abs, real_ec);
         if (std::ranges::any_of(off_limits, [&](const std::filesystem::path& dir) {
                 return search::within(abs, dir) || search::within(real, dir);
             })) {

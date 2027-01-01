@@ -3,6 +3,7 @@
 // differences. Caching is automatic upstream, but for the models cached_by_mark(): those get
 // Anthropic-style cache_control blocks where the host passes them on.
 
+#include "lol/provider/call_ids.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/dialect_util.hpp"
 #include "lol/provider/estimate.hpp"
@@ -36,7 +37,11 @@ bool has_part(const Message& m) {
 class ChatEncoder {
 public:
     ChatEncoder(const Endpoint& endpoint, const Request& request)
-        : endpoint_(endpoint), request_(request), q_(endpoint.quirks), out_(body_bytes(request)) {}
+        : endpoint_(endpoint)
+        , request_(request)
+        , q_(endpoint.quirks)
+        , claude_(detail::is_claude(detail::true_name(endpoint, request)))
+        , out_(body_bytes(request)) {}
 
     net::Request encode() {
         out_.begin_object()
@@ -182,6 +187,7 @@ private:
 
     void append_assistant(const Message& m) {
         const bool calls = has_part<ToolCall>(m);
+        ids_.next_turn();
         out_.begin_object().member("role", "assistant").key("content");
         if (calls && !q_.non_null_assistant_content && !has_text(m)) {
             out_.null();
@@ -192,10 +198,12 @@ private:
             out_.key("tool_calls").begin_array();
             for (const auto& part : m.parts) {
                 if (const auto* call = std::get_if<ToolCall>(&part)) {
-                    out_.begin_object().member("id", call->id).member("type", "function");
-                    out_.key("function").begin_object().member("name", call->name);
+                    out_.begin_object()
+                        .member("id", ids_.call(*call, !claude_))
+                        .member("type", "function");
+                    out_.key("function").begin_object();
+                    out_.member("name", detail::tool_name(call->name, spare_));
                     detail::write_arguments(out_, *call).end_object().end_object();
-                    names_.emplace_back(call->id, call->name);
                 }
             }
             out_.end_array();
@@ -215,8 +223,7 @@ private:
             return th != nullptr && !th->redacted && !th->text.empty() ? th : nullptr;
         };
         // Claude reads none of its own thinking without the signature, which is in details.
-        if (replays && std::ranges::any_of(m.parts, plain) &&
-            !detail::is_claude(detail::true_name(endpoint_, request_))) {
+        if (replays && std::ranges::any_of(m.parts, plain) && !claude_) {
             out_.key("reasoning_content").begin_string();
             for (const auto& part : m.parts) {
                 if (const auto* th = plain(part)) {
@@ -267,13 +274,14 @@ private:
     void append_tool_results(const Message& m) {
         for (const auto& part : m.parts) {
             if (const auto* r = std::get_if<ToolResult>(&part)) {
-                out_.begin_object().member("role", "tool").member("tool_call_id", r->call_id);
+                const auto call = ids_.result(r->call_id);
+                out_.begin_object().member("role", "tool").member("tool_call_id", call.sent);
                 out_.key("content");
                 const auto begin = out_.size();
                 out_.string(r->content);
                 note_content(begin);
                 if (q_.tool_result_name) {
-                    out_.member("name", name_of(r->call_id));
+                    out_.member("name", detail::tool_name(call.tool, spare_));
                 }
                 out_.end_object();
             } else if (const auto* img = std::get_if<Image>(&part)) {
@@ -347,14 +355,6 @@ private:
         }
     }
 
-    // The newest call of that id: a result follows its call closely, and some servers number the
-    // calls of each reply from 0.
-    std::string_view name_of(std::string_view call_id) const {
-        const auto newest = names_ | std::views::reverse;
-        const auto it = std::ranges::find(newest, call_id, &Call::first);
-        return it != newest.end() ? it->second : std::string_view{};
-    }
-
     void add_tools() {
         if (request_.tools.empty()) {
             if (q_.tools_with_tool_history && detail::has_tool_history(request_)) {
@@ -413,13 +413,13 @@ private:
         }
     }
 
-    using Call = std::pair<std::string_view, std::string_view>; // its id, its tool's name
-
     const Endpoint& endpoint_;
     const Request& request_;
     const Quirks& q_;
+    bool claude_;
     json::Writer out_;
-    std::vector<Call> names_{};
+    detail::CallIds ids_{};
+    std::string spare_{}; // detail::tool_name()'s
     std::vector<const Image*> pending_images_{};
     Content newest_{};
     Content before_{};      // the newest before the last answer that stands before newest_
@@ -472,7 +472,7 @@ Usage usage_of(const boost::json::object& u) {
 
 class ChatDecoder final : public Decoder {
 public:
-    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+    void on_event(std::string_view event, std::string_view data, EventSink& out) override {
         if (data == "[DONE]") {
             finish(out);
             done_ = true;
@@ -481,11 +481,11 @@ public:
         const detail::EventJson parsed(data);
         const auto* o = parsed.object();
         if (o == nullptr) {
-            detail::malformed(data, out);
+            detail::no_object(event, data, out);
             return;
         }
-        if (const auto* error = json::object_at(*o, "error")) {
-            out.on_event(ProviderError{detail::status_of_error(*error), data});
+        if (const auto status = detail::status_of_event(event, *o)) {
+            out.on_event(ProviderError{*status, data});
             return;
         }
         if (const auto status = detail::base_resp_status(*o)) {
@@ -518,26 +518,29 @@ private:
             if (thinking.empty()) {
                 thinking = json::string_at(*delta, "reasoning");
             }
+            thinking = whole(thinking_, thinking);
             if (!thinking.empty()) {
                 out.on_event(ThinkingDelta{.text = thinking});
             }
             if (const auto* details = json::array_at(*delta, "reasoning_details")) {
                 keep_details(*details, bytes);
             }
-            if (const auto text = json::string_at(*delta, "content"); !text.empty()) {
+            if (const auto text = whole(text_, json::string_at(*delta, "content")); !text.empty()) {
                 out.on_event(TextDelta{text});
             } else if (const auto* parts = json::array_at(*delta, "content")) {
                 // Typed parts (Mistral and others): [{"type": "text", "text": "…"}].
                 for (const auto& p : *parts) {
                     const auto* part = p.if_object();
                     if (part != nullptr && json::string_at(*part, "type") == "text") {
-                        if (const auto piece = json::string_at(*part, "text"); !piece.empty()) {
+                        if (const auto piece = whole(text_, json::string_at(*part, "text"));
+                            !piece.empty()) {
                             out.on_event(TextDelta{piece});
                         }
                     }
                 }
             }
-            if (const auto refusal = json::string_at(*delta, "refusal"); !refusal.empty()) {
+            if (const auto refusal = whole(refusing_, json::string_at(*delta, "refusal"));
+                !refusal.empty()) {
                 refusal_ += refusal;
                 out.on_event(TextDelta{refusal});
             }
@@ -556,7 +559,7 @@ private:
             }
         }
         if (const auto* error = json::object_at(choice, "error")) { // OpenRouter, mid-reply
-            out.on_event(ProviderError{detail::status_of_error(*error),
+            out.on_event(ProviderError{detail::status_in_stream(*error),
                                        json::serialized(boost::json::object{{"error", *error}})});
             return;
         }
@@ -578,7 +581,8 @@ private:
                 // Whole now: sent back as it came, it is what the model behind OpenRouter goes on
                 // thinking from (GPT's encrypted reasoning, Gemini's thought signature).
                 const auto kept = json::serialized(std::exchange(details_, {}));
-                out.on_event(ThinkingDelta{.signature = kept});
+                detail::Cut cut{}; // in the middle of it, where two pieces met
+                out.on_event(ThinkingDelta{.signature = whole(cut, kept)});
             }
             const bool filtered = map_finish(reason) == StopReason::refusal; // else its own words
             out.on_event(Stop{.reason = stop,
@@ -629,30 +633,42 @@ private:
     void on_tool_delta(const boost::json::object& call, std::int64_t position, EventSink& out) {
         const auto index = json::int_at(call, "index").value_or(position);
         const auto* fn = json::object_at(call, "function");
+        const auto name = fn != nullptr ? json::string_at(*fn, "name") : std::string_view{};
         const auto said_id = json::string_at(call, "id");
         // Calls are keyed by `index`, the wire's own key: an id or name on an index that has a
         // call is that call's (a late id), and a new index starts one. Only two ids the server
         // gave on one index are two calls: some servers number every call 0.
-        auto it = std::ranges::find(calls_ | std::views::reverse, index, &Call::index).base();
-        if (it == calls_.begin() ||
-            (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
-            const bool named = !said_id.empty();
-            calls_.push_back(
-                {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
-            it = calls_.end();
-            out.on_event(
-                ToolCallStart{calls_.back().id, fn != nullptr ? json::string_at(*fn, "name") : ""});
+        const auto newest = calls_ | std::views::reverse;
+        auto it = std::ranges::find(newest, index, &Call::index).base();
+        // Some give every call of a reply one id. A new index that names a tool is a call of its
+        // own then, and one that names none goes on with the call of that id.
+        const auto same_id = said_id.empty()
+                                 ? calls_.begin()
+                                 : std::ranges::find(newest, said_id, &Call::said_id).base();
+        if (it == calls_.begin() && name.empty()) {
+            it = same_id;
         }
-        const auto& id = std::prev(it)->id;
+        if (it == calls_.begin() || (!said_id.empty() && !std::prev(it)->said_id.empty() &&
+                                     std::prev(it)->said_id != said_id)) {
+            const bool taken = said_id.empty() || same_id != calls_.begin();
+            calls_.push_back(
+                {.index = index, .id = taken ? detail::synthetic_call_id() : std::string{said_id}});
+            it = calls_.end();
+            out.on_event(ToolCallStart{calls_.back().id, name});
+        }
+        if (!said_id.empty()) {
+            std::prev(it)->said_id = said_id;
+        }
         if (fn == nullptr) {
             return;
         }
+        auto& its = *std::prev(it);
         if (const auto* args = fn->if_contains("arguments"); args != nullptr) {
             // A string of JSON, as the API says; some servers send the object itself.
             if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
-                out.on_event(ToolCallArgsDelta{id, *text});
+                out.on_event(ToolCallArgsDelta{its.id, whole(its.cut, *text)});
             } else if (args->is_object()) {
-                out.on_event(ToolCallArgsDelta{id, json::serialized(*args)});
+                out.on_event(ToolCallArgsDelta{its.id, whole(its.cut, json::serialized(*args))});
             }
         }
     }
@@ -668,12 +684,21 @@ private:
 
     struct Call {
         std::int64_t index{};
-        std::string id{};
-        bool closed{};
-        bool named{}; // the id is the server's, not made up here
+        std::string id{};      // in this reply's events: the server's, or one made up here
+        std::string said_id{}; // the server's, as soon as it says one; others may have it too
+        detail::Cut cut{};     // of its arguments
+        bool closed = false;
     };
 
+    std::string_view whole(detail::Cut& cut, std::string_view piece) {
+        return detail::join_halves(cut, piece, spare_);
+    }
+
     std::string refusal_{}; // the model's own words for no
+    detail::Cut refusing_{};
+    detail::Cut text_{};
+    detail::Cut thinking_{};
+    std::string spare_{}; // join_halves()'s
     bool done_ = false;
 
     std::vector<Call> calls_{};

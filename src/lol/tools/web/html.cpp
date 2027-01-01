@@ -1,5 +1,7 @@
 #include "lol/tools/web/html.hpp"
 
+#include "lol/tools/web/host.hpp"
+
 #include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
 
@@ -1696,11 +1698,22 @@ std::string encode_url(std::string_view url) {
     // Brackets are an IPv6 host's; anywhere else they are data.
     const auto path =
         host == std::string_view::npos ? 0 : std::min(url.find_first_of("/?#", host), url.size());
+    // The host's name: behind the login, in front of the port.
+    auto name = host == std::string_view::npos ? url.substr(0, 0) : url.substr(host, path - host);
+    name.remove_prefix(name.rfind('@') + 1); // none: npos + 1 is 0
+    name = name.substr(0, name.starts_with('[') ? name.size() : name.find(':'));
+    const auto named_at = static_cast<std::size_t>(name.data() - url.data());
+    const auto ascii = ascii_host(name);
     constexpr std::string_view kNever = "\"<>\\^`{|}";
     std::string out;
     out.reserve(url.size());
     bool fragment = false;
     for (std::size_t i = 0; i < url.size(); ++i) {
+        if (ascii && i == named_at) {
+            out += *ascii;
+            i += name.size() - 1;
+            continue;
+        }
         const auto c = static_cast<unsigned char>(url[i]);
         if (c == '\t' || c == '\n' || c == '\r') {
             continue; // as browsers do: a URL wrapped over lines

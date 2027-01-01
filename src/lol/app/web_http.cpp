@@ -94,7 +94,8 @@ NetWebHttp::request(tools::web::HttpRequest request) {
                      .headers = {},
                      .body = std::move(request.body),
                      .idle_timeout = request.idle_timeout,
-                     .follow_redirects = request.follow_redirects};
+                     .follow_redirects = request.follow_redirects,
+                     .close_ends_body = pages_};
     out.headers.reserve(request.headers.size());
     for (auto& [name, value] : request.headers) {
         out.headers.push_back(net::Header{.name = std::move(name), .value = std::move(value)});
@@ -159,6 +160,7 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     if (auto r = decoder.finish(in.body, request.max_body); !r && !enough) {
         co_return std::unexpected(describe(r.error()));
     }
+    in.maybe_cut = stream->maybe_cut();
     if (*coding != net::Coding::identity) {
         // The body is decoded: its encoding and wire length no longer describe it.
         std::erase_if(in.headers, [](const auto& h) {

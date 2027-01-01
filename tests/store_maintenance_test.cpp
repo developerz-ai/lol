@@ -47,6 +47,8 @@ struct Fixture {
     Db db = Db::open(paths.db()).value();
     Maintenance maintenance{db, paths, clock.now()};
 
+    Fixture() { clock.past_the_files(std::chrono::days(30)); }
+
     std::int64_t session_in(const fs::path& repo) {
         const auto id =
             sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
@@ -232,6 +234,28 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
+TEST_CASE("maintenance: what was unpacked into scratch is as old as that, not as its times say",
+          "[store]") {
+    // Failure first: a source tree of last year, unpacked an hour ago, was gone at the next start.
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path tree = repo / "tmp" / "lol" / "lib-1.2";
+    write_file(tree / "src" / "main.c", "x");
+    fs::create_directories(tree / "empty");
+    f.clock.past_the_files(std::chrono::days(1));
+    for (const fs::path& p : {tree / "src" / "main.c", tree / "src", tree / "empty", tree}) {
+        set_mtime(p, f.clock.at() - std::chrono::days(400));
+    }
+    CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
+    CHECK(fs::exists(tree / "src" / "main.c"));
+    CHECK(fs::exists(tree / "empty"));
+
+    f.clock.past_the_files(std::chrono::days(8)); // and a week later it is old
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    CHECK_FALSE(fs::exists(tree));
+}
+
 TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]") {
     if (!lol::test::kernel_gives_mount_ids()) {
         SKIP("this kernel gives no mount ids: scratch is swept only at its top");
@@ -243,6 +267,7 @@ TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]"
     write_file(paths.cache / "abc" / "old.bin", "x");
     fs::create_directories(paths.cache / "data");
     FakeClock clock;
+    clock.past_the_files(std::chrono::days(30));
     for (const fs::path& p : {mine / "old.txt", paths.cache / "abc" / "old.bin"}) {
         set_mtime(p, clock.at() - std::chrono::days(8));
     }
@@ -351,6 +376,7 @@ TEST_CASE("maintenance: a resume while the sweep runs gets its own pad, which su
             REQUIRE(pad);
             resumed_at = pad->path();
             write_file(resumed_at / "new.py", "print(2)");
+            set_mtime(resumed_at, f.clock.at());
             resumed.emplace(std::move(*pad));
         }
         return f.clock.at();
@@ -509,6 +535,104 @@ TEST_CASE("maintenance: a spill a live session names outlives the 7-day sweep", 
     CHECK(fs::exists(out / "w-2.txt"));         // its subagent's
     CHECK_FALSE(fs::exists(out / "old-3.txt")); // no lol holds that session
     CHECK_FALSE(fs::exists(out / "main-1.txt.bak"));
+}
+
+TEST_CASE("maintenance: a scratch file an open session names from its checkout stays", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const auto other = make_repo(f.dir.path() / "other");
+    f.session_in(other);
+    const auto live = f.session_in(repo);
+    const auto says = [&](std::string_view text) {
+        REQUIRE(messages::append(
+            f.db,
+            live,
+            {.role = "assistant", .content_json = std::format(R"({{"text":"{}"}})", text)},
+            f.clock.at()));
+    };
+    says("cat ./tmp/lol/plan.md|head -3 && wc -l tmp/lol/out/a.log");
+    says("What is left is in tmp/lol/left.txt.");
+    // A name may hold what ends one elsewhere.
+    says("see tmp/lol/build:debug.log, tmp/lol/a|b&c.txt: (tmp/lol/out(1).txt).");
+    says(R"(cat 'tmp/lol/my notes.txt' \"tmp/lol/two words.md\" tmp/lol/the\\ last\\ one.md\nls)");
+    // However many of them it holds.
+    const auto blanks = std::string(40, ' ');
+    says(std::format(R"(cat 'tmp/lol/a{}.txt' \"tmp/lol/b{}.txt\")", blanks, blanks));
+    std::string escaped;
+    for (int i = 0; i < 40; ++i) {
+        escaped += R"(\\ )";
+    }
+    says(std::format("cat tmp/lol/c{}.txt", escaped));
+    says(R"(cat 'tmp/lol/build\\debug.log' 'tmp/lol/say \"hi\" twice.txt')");
+    // Nor do quotes end one that stands in the other kind, or behind a backslash.
+    says(std::format(R"(cat \"tmp/lol/d{}'s.txt\" 'tmp/lol/e{}\"s.txt')", blanks, blanks));
+    says(R"(cat 'tmp/lol/it'\\''s.txt' tmp/lol/\"my own\".txt tmp/lol/one\\ \\(1\\).txt)");
+    says(R"(cat tmp/lol/\"it's\"\\ two.txt \"tmp/lol/it's\"\\ three.txt)");
+    says(R"(cat \"$PWD/tmp/lol\"/five.txt)");
+    std::vector<std::string> kept{R"(build\debug.log)",
+                                  "d" + blanks + "'s.txt",
+                                  "e" + blanks + "\"s.txt",
+                                  "it's.txt",
+                                  "it's two.txt",
+                                  "it's three.txt",
+                                  "five.txt",
+                                  "my own.txt",
+                                  "one (1).txt",
+                                  R"(say "hi" twice.txt)",
+                                  "my notes.txt",
+                                  "two words.md",
+                                  "the last one.md",
+                                  "a" + blanks + ".txt",
+                                  "b" + blanks + ".txt",
+                                  "c" + blanks + ".txt",
+                                  "plan.md",
+                                  "out/a.log",
+                                  "left.txt",
+                                  "build:debug.log",
+                                  "a|b&c.txt",
+                                  "out(1).txt"};
+    write_file(repo / "tmp" / "lol" / "unnamed.txt", "x");
+    for (const auto& name : kept) {
+        write_file(repo / "tmp" / "lol" / name, "x");
+    }
+    write_file(other / "tmp" / "lol" / "plan.md", "x"); // of another checkout: nobody names it
+    const auto window = SessionLock::acquire(f.paths.locks(), live).value();
+    CHECK(f.maintenance.scratch().value() == "removed 2 scratch files");
+    for (const auto& name : kept) {
+        INFO(name);
+        CHECK(fs::exists(repo / "tmp" / "lol" / name));
+    }
+    CHECK_FALSE(fs::exists(other / "tmp" / "lol" / "plan.md"));
+}
+
+TEST_CASE("maintenance: a scratch file written while the sweep reads the messages stays",
+          "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const auto window = SessionLock::acquire(f.paths.locks(), f.session_in(repo)).value();
+
+    struct Written {
+        fs::path file;
+        TimePoint at;
+    } log{.file = repo / "tmp" / "lol" / "build.log", .at = f.clock.at()};
+
+    write_file(log.file, "x");
+    write_file(repo / "tmp" / "lol" / "old.log", "x");
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void* statement, void*) -> int {
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql}.starts_with("WITH RECURSIVE tree")) {
+                const auto& now = *static_cast<Written*>(context);
+                set_mtime(now.file, now.at);
+            }
+            return 0;
+        },
+        &log);
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    CHECK(fs::exists(log.file));
 }
 
 TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills", "[store]") {
@@ -845,8 +969,10 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
           "[store]") {
     Fixture f;
     const auto repo = make_repo(f.dir.path() / "repo");
-    // A window holds a session: the scratch job reads its messages for the spills it names.
+    // A window holds a session: the scratch job asks its messages for the old file it found.
     const auto window = SessionLock::acquire(f.paths.locks(), f.session_in(repo)).value();
+    const auto old = repo / "tmp" / "lol" / "old.log";
+    write_file(old, "x");
     // Each lol exits while the scratch job works: the stop lands as its query starts.
     std::stop_source stop;
     const auto cut_at_scratch = [&stop](Db& db) {
@@ -874,6 +1000,7 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
     cut_at_scratch(f.db);
     REQUIRE(f.maintenance.claim().value());
     CHECK(jobs_of(f.maintenance.run(stop.get_token())) == std::vector<std::string>{"sessions"});
+    CHECK(fs::exists(old)); // nobody said yet that no message names it
     REQUIRE(f.maintenance.unclaim().value());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
 

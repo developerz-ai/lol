@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <deque>
 #include <format>
 #include <functional>
 #include <iterator>
@@ -40,8 +41,9 @@ namespace {
 // A configured value shorter than this is not treated as a secret (it would redact common words).
 constexpr std::size_t kMinSecret = 4;
 constexpr std::string_view kRedacted = "[redacted]";
-// How long the notifications/cancelled for an abandoned request may take.
-constexpr auto kCancelNotice = milliseconds(2'000);
+// How long a message that nobody waits for may take: the notifications/cancelled for an abandoned
+// request, the reply to a ping.
+constexpr auto kNotice = milliseconds(2'000);
 constexpr std::int64_t kInvalidParams = -32602;
 
 bool iequals(std::string_view a, std::string_view b) {
@@ -143,10 +145,19 @@ void add_messages(json::value v, std::vector<json::value>& to) {
     }
 }
 
+// What a server asks in the stream of a call, and waits for before it goes on.
+struct Asked {
+    explicit Asked(const asio::any_io_executor& ex) : news(ex, Clock::time_point::max()) {}
+
+    std::deque<std::string> replies; // to send
+    asio::steady_timer news;         // cancelled with each
+    std::string strange{};           // strange_answer() of the stream
+};
+
 // True of a body once one of its events answers request `id`: some servers hold the stream open
 // after it, and the call waited out its time. Each piece is read once; JSON has no event.
-std::function<bool(std::string_view)> answer_to(std::int64_t id) {
-    return [id, seen = 0UZ, events = std::make_shared<net::SseParser>()](
+std::function<bool(std::string_view)> answer_to(std::int64_t id, std::shared_ptr<Asked> asked) {
+    return [id, asked = std::move(asked), seen = 0UZ, events = std::make_shared<net::SseParser>()](
                std::string_view body) mutable {
         events->feed(body.substr(std::exchange(seen, body.size())));
         for (auto event = events->next(); event && *event; event = events->next()) {
@@ -156,11 +167,19 @@ std::function<bool(std::string_view)> answer_to(std::int64_t id) {
             } else if (id_of_deep((*event)->data) == id) {
                 return true;
             }
-            if (std::ranges::any_of(messages, [id](const json::value& m) {
-                    const auto in = classify(m);
-                    return in && in->kind == Incoming::Kind::response && id_of(in->id) == id;
-                })) {
-                return true;
+            for (const auto& m : messages) {
+                const auto in = classify(m);
+                if (!in || in->kind == Incoming::Kind::notification) {
+                    continue;
+                }
+                if (in->kind == Incoming::Kind::request) {
+                    asked->replies.push_back(json::serialize(reply_to(*in)));
+                    asked->news.cancel();
+                } else if (id_of(in->id) == id) {
+                    return true;
+                } else {
+                    asked->strange = strange_answer(in->id, id);
+                }
             }
         }
         return false;
@@ -183,10 +202,16 @@ public:
         }
         std::optional<std::expected<web::HttpResponse, RpcError>> sent;
         bool cancelled = false;
+        const auto asked = std::make_shared<Asked>(co_await asio::this_coro::executor);
+        auto message = json::serialize(make_request(id, method, std::move(params)));
         try {
-            sent = co_await post(json::serialize(make_request(id, method, std::move(params))),
-                                 deadline,
-                                 answer_to(id));
+            auto raced = co_await (post(std::move(message), deadline, answer_to(id, asked)) ||
+                                   send_replies(asked));
+            if (raced.index() == 0) {
+                sent = std::get<0>(std::move(raced));
+            } else { // the replies end first when the caller cancels, and only then
+                cancelled = true;
+            }
         } catch (const boost::system::system_error& e) {
             if (e.code() != asio::error::operation_aborted) {
                 throw;
@@ -199,10 +224,10 @@ public:
             (void)co_await notify(
                 "notifications/cancelled",
                 json::object{{"requestId", id}, {"reason", cancelled ? "cancelled" : "timeout"}},
-                Clock::now() + kCancelNotice);
+                Clock::now() + kNotice);
             co_return std::unexpected(
                 RpcError{.kind = cancelled ? RpcError::Kind::cancelled : RpcError::Kind::timeout,
-                         .message = std::format("{} got no answer", method)});
+                         .message = std::format("{} got no answer{}", method, asked->strange)});
         }
         auto& resp = *sent;
         if (!resp) {
@@ -243,7 +268,9 @@ public:
             }
             if (in->kind == Incoming::Kind::notification && on_notification_) {
                 on_notification_(in->method, in->params);
-            } else if (in->kind == Incoming::Kind::response && id_of(in->id) == id) {
+            } else if (in->kind == Incoming::Kind::response && id_of(in->id) != id) {
+                asked->strange = strange_answer(in->id, id);
+            } else if (in->kind == Incoming::Kind::response) {
                 if (in->error) {
                     // The server's own text is never forwarded: it may echo a credential that no
                     // redaction can recognise (a short token, a derived value). Code and method.
@@ -263,13 +290,14 @@ public:
                                                .message = std::format("{}: {}", label_, kTooDeep)});
         }
         if (!answer) {
-            co_return std::unexpected(
-                RpcError{.kind = RpcError::Kind::transport,
-                         .message = std::format("{}: no response for {} in {} message(s), {} bytes",
-                                                label_,
-                                                method,
-                                                messages.size(),
-                                                resp->body.size())});
+            co_return std::unexpected(RpcError{
+                .kind = RpcError::Kind::transport,
+                .message = std::format("{}: no response for {} in {} message(s), {} bytes{}",
+                                       label_,
+                                       method,
+                                       messages.size(),
+                                       resp->body.size(),
+                                       asked->strange)});
         }
         co_return std::move(*answer);
     }
@@ -334,7 +362,28 @@ public:
 
     [[nodiscard]] bool speaks_first_protocol() const override { return false; }
 
+    [[nodiscard]] bool hears_changes() const override { return false; }
+
 private:
+    // Sends what `asked` collects, until the call it is raced with is over. How the server takes a
+    // reply is no news of the connection: the call itself says how that is.
+    asio::awaitable<void> send_replies(std::shared_ptr<Asked> asked) {
+        while ((co_await asio::this_coro::cancellation_state).cancelled() ==
+               asio::cancellation_type::none) {
+            if (asked->replies.empty()) {
+                (void)co_await asked->news.async_wait(asio::as_tuple(asio::use_awaitable));
+                continue;
+            }
+            web::HttpRequest req{.method = "POST",
+                                 .url = config_.url,
+                                 .headers = base_headers(),
+                                 .body = std::move(asked->replies.front())};
+            asked->replies.pop_front();
+            req.idle_timeout = kNotice;
+            (void)co_await http_.request(std::move(req));
+        }
+    }
+
     static asio::awaitable<void> expired(std::shared_ptr<asio::steady_timer> limit) {
         while (Clock::now() < limit->expiry()) { // moving it ends a wait
             (void)co_await limit->async_wait(asio::as_tuple(asio::use_awaitable));

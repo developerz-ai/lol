@@ -7,6 +7,7 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,29 @@ TEST_CASE("mcp jsonrpc: classify tells responses, errors, notifications and requ
     const auto req = must(classify(json::parse(R"({"jsonrpc":"2.0","id":"x","method":"ping"})")));
     CHECK(req.kind == Incoming::Kind::request);
     CHECK_FALSE(id_of(req.id)); // lol only issues integer ids
+}
+
+TEST_CASE("mcp jsonrpc: an id is the number it was sent as, whatever type it comes back in",
+          "[tools][mcp]") {
+    // A server in a language of strings or of doubles: its answers were nobody's.
+    for (const auto* same : {"7", "\"7\"", "7.0", "7e0"}) {
+        CAPTURE(same);
+        CHECK(id_of(json::parse(same)) == 7);
+        CHECK(id_of_deep(std::format(R"({{"jsonrpc":"2.0","id": {},"result":[)", same)) == 7);
+    }
+    for (const auto* other :
+         {"null", "\"\"", "\"7x\"", "\" 7\"", "\"7\\\"\"", "7.5", "1e300", "[7]", "true"}) {
+        CAPTURE(other);
+        CHECK_FALSE(id_of(json::parse(other)));
+        // One too deep to parse is no other call's either: `"7x"` ended call 7.
+        for (const auto* then : {",\"result\":[", "}", "\r\n}"}) {
+            CHECK_FALSE(id_of_deep(std::format(R"({{"jsonrpc":"2.0","id":{}{})", other, then)));
+        }
+    }
+    CHECK(id_of_deep("{\"result\":[{\"id\":1}],\"id\"\n:\t7\n}") == 7);
+    CHECK(id_of_deep(R"({"jsonrpc":"2.0","method":"id","id":7})") == 7); // a value is no key
+    CHECK_FALSE(id_of_deep(R"({"jsonrpc":"2.0","id":)"));                // cut short
+    CHECK_FALSE(id_of_deep(R"({"jsonrpc":"2.0","id":"7)"));
 }
 
 TEST_CASE("mcp jsonrpc: SSE bodies yield their data payloads", "[tools][mcp]") {

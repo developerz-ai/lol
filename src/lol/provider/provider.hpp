@@ -75,8 +75,6 @@ private:
         std::string stands_for{};
     };
 
-    static constexpr std::chrono::hours kLearnedLife{24 * 7};
-
     [[nodiscard]] SystemTime now() const;
     // The endpoint as `model` is sent to: the host's, with what 400s taught for that model.
     // `stands_for`: Request::stands_for.

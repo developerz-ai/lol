@@ -9,18 +9,179 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace lol::tools;
+
+TEST_CASE("line set: ranges that touch or overlap are one", "[tools][state]") {
+    using Ranges = std::vector<std::pair<std::int64_t, std::int64_t>>;
+    LineSet lines;
+    const auto now = [&lines] { return Ranges(lines.ranges().begin(), lines.ranges().end()); };
+    CHECK(lines.first_missing() == 1);
+    lines.add(10, 20);
+    CHECK(lines.first_missing() == 1);
+    lines.add(30, 40);
+    lines.add(5, 5);
+    CHECK(now() == Ranges{{5, 5}, {10, 20}, {30, 40}});
+    lines.add(6, 9); // fills a gap: touches both
+    CHECK(now() == Ranges{{5, 20}, {30, 40}});
+    lines.add(12, 13); // inside
+    lines.add(22, 28); // touches neither
+    CHECK(now() == Ranges{{5, 20}, {22, 28}, {30, 40}});
+    lines.add(1, 50); // over all of them
+    CHECK(now() == Ranges{{1, 50}});
+    CHECK(lines.first_missing() == 51);
+}
+
+TEST_CASE("record_page: pages of the same bytes add up to a whole read", "[tools][state]") {
+    FileState fs;
+    const auto page = [&fs](std::uint64_t hash, std::int64_t first, std::int64_t last) {
+        ShownLines shown{.total = 10};
+        shown.lines.add(first, last);
+        fs.record_page("/x/a", hash, std::nullopt, shown, "");
+        return lol::test::must(fs.seen_as("/x/a"));
+    };
+    CHECK_FALSE(page(1, 1, 4).whole);
+    CHECK(page(1, 1, 4).unseen == 5);
+    CHECK_FALSE(page(2, 5, 10).whole); // other bytes: what was seen of the old ones is no part
+    CHECK(page(2, 5, 10).unseen == 1);
+    CHECK(page(2, 1, 4).whole);
+    CHECK(page(2, 3, 3).whole); // a look at one line takes nothing away
+    fs.record_page("/x/empty", 3, std::nullopt, ShownLines{}, "");
+    CHECK(lol::test::must(fs.seen_as("/x/empty")).whole); // no line of it is missing
+}
+
+namespace {
+
+// One file of ten lines, seen by calls that have a name, each of which may be lost.
+struct SeenBy {
+    FileState files{};
+    std::uint64_t hash = 1; // an edit and a write make other bytes
+
+    void page(std::int64_t first, std::int64_t last, std::string_view call) {
+        ShownLines shown{.total = 10};
+        shown.lines.add(first, last);
+        files.record_page("/x/a", hash, std::nullopt, shown, call);
+    }
+
+    void edit(std::string_view call) {
+        files.record_edit("/x/a", ++hash, std::nullopt, whole(), call);
+    }
+
+    void write(std::string_view call) {
+        files.record("/x/a", ++hash, std::nullopt, FileOp::write, call);
+    }
+
+    void lose(const std::vector<std::string>& calls) { files.forget_shown(calls); }
+
+    [[nodiscard]] bool whole() const { return lol::test::must(files.seen_as("/x/a")).whole; }
+
+    [[nodiscard]] std::int64_t unseen() const {
+        return lol::test::must(files.seen_as("/x/a")).unseen;
+    }
+};
+
+} // namespace
+
+TEST_CASE("forget_shown: a file is seen as long as every call that showed it stands",
+          "[tools][state]") {
+    // Every file was forgotten with one summary, those whose text it had kept as well.
+    SeenBy a;
+    SECTION("one page with all of it is enough, whatever showed it before") {
+        a.page(1, 4, "r1");
+        a.page(5, 10, "r2");
+        a.page(1, 10, "r3");
+        a.lose({"r1", "r2"});
+        CHECK(a.whole());
+        a.lose({"r3"});
+        CHECK_FALSE(a.whole());
+        CHECK(a.files.seen("/x/a")); // as far as an edit goes
+        CHECK(a.unseen() == 1);
+    }
+    SECTION("pages that add up are all needed") {
+        a.page(1, 4, "r1");
+        a.page(5, 10, "r2");
+        a.page(2, 3, "r3"); // adds nothing: its going takes nothing
+        a.lose({"r3", "b9#1"});
+        CHECK(a.whole());
+        a.lose({"r1"});
+        CHECK_FALSE(a.whole());
+        a.page(1, 4, "r4"); // what `r2` showed was forgotten with the rest
+        CHECK_FALSE(a.whole());
+        CHECK(a.unseen() == 5);
+    }
+    SECTION("a part of it goes with its call") {
+        a.page(1, 4, "r1");
+        a.lose({"r1"});
+        a.page(5, 10, "r2");
+        CHECK_FALSE(a.whole());
+        CHECK(a.unseen() == 1);
+    }
+    SECTION("after an edit it is what was read and the edit") {
+        const auto* gone = GENERATE("r1", "e1", "e2");
+        a.page(1, 10, "r1");
+        a.edit("e1");
+        a.edit("e2");
+        a.lose({"r0"});
+        CHECK(a.whole());
+        a.lose({gone});
+        CHECK_FALSE(a.whole());
+    }
+    SECTION("a write is all of it by itself") {
+        a.page(1, 10, "r1");
+        a.write("w1");
+        a.lose({"r1"});
+        CHECK(a.whole());
+        a.lose({"w1"});
+        CHECK_FALSE(a.whole());
+    }
+    SECTION("no loss is one of a call without an id") {
+        a.page(1, 10, "");
+        a.lose({"", "r1"});
+        CHECK(a.whole());
+    }
+}
+
+TEST_CASE("outlive_once: what a refused write showed outlives its call by one loss",
+          "[tools][state]") {
+    SeenBy a;
+    a.page(1, 4, "r1");
+    a.page(1, 10, "w1");
+    a.files.outlive_once("/x/a");
+    a.lose({"r1"}); // of another call: not that loss
+    SECTION("and by no second one, whatever it names") {
+        a.lose({"r1", "w1"});
+        CHECK(a.whole());
+        a.lose({"r7"});
+        CHECK_FALSE(a.whole());
+    }
+    SECTION("an edit of what is gone does not bring it back") {
+        a.lose({"w1"});
+        a.edit("e1");
+        CHECK(a.whole());
+        a.lose({"r7"});
+        CHECK_FALSE(a.whole());
+    }
+    SECTION("a read, a write or an edit in between starts anew") {
+        const auto next = GENERATE(0, 1, 2);
+        next == 0 ? a.page(1, 10, "n1") : next == 1 ? a.write("n1") : a.edit("n1");
+        a.lose({"n1"});
+        CHECK_FALSE(a.whole());
+    }
+}
 
 TEST_CASE("check_fresh: unread, changed on disk, then fresh", "[tools][state]") {
     lol::test::TempDir dir;
