@@ -882,7 +882,9 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
 
   /**
    * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run;
-   * others: the releases there are, a draft with a "(draft)" behind it, null when gh fails.
+   * others: the releases there are, a draft with a "(draft)" behind it, null when gh fails;
+   * whole: ci.yml's runs of every job, newest first, each "<id> <status> <conclusion> <tree>"
+   * ("same" is the tag's own tree), null when gh fails.
    * The fake gh answers as the real one does: the --json fields only, through the --jq filter.
    */
   async function preflight(
@@ -891,12 +893,23 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     published: 'no' | 'yes' | 'error',
     musl = '7 completed success',
     others: readonly string[] | null = ['v1.1.0', 'v0.9.0'],
+    whole: readonly string[] | null = ['8 completed success same'],
   ) {
+    const tree = (await run(['git', 'rev-parse', `${tag}^{tree}`], { cwd: repo, env })).stdout;
+    const nightly = whole?.map((text) => {
+      const [id, status, conclusion, of] = text.split(' ');
+      const tree_id = of === 'same' ? tree.trim() : of;
+      return { id: Number(id), status, conclusion: conclusion || null, head_commit: { tree_id } };
+    });
     const list = others?.map((o) => ({ tag_name: o.split(' ')[0], draft: o.endsWith('(draft)') }));
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
   "api repos/o/r/releases?per_page=100") ${list ? `printf '%s' '${JSON.stringify(list)}' | jq -r "$4"` : 'exit 1'} ;;
+  "api repos/o/r/actions/workflows/ci.yml/runs?event=workflow_dispatch&per_page=50")
+    ${nightly ? `printf '%s' '${JSON.stringify({ workflow_runs: nightly })}' | jq -r "$4"` : 'exit 1'} ;;
+  "api repos/o/r/actions/workflows/ci.yml/runs?event=schedule&per_page=50")
+    ${nightly ? `echo '{"workflow_runs":[]}' | jq -r "$4"` : 'exit 1'} ;;
   "run list") case "$*" in *release.yml*) runs='${runs(musl)}' ;; *) runs='${runs(ci)}' ;; esac
     while [ $# -gt 0 ]; do
       case "$1" in --json) fields=$2 ;; --jq) filter=$2 ;; esac
@@ -1047,6 +1060,30 @@ esac`,
     const red = await preflight('v1.2.0', '6 completed success', 'no', '7 completed failure');
     expect(red.code).toBe(1);
     expect(red.stderr).toContain('is red: gh run view 7');
+  });
+
+  // Failure first: v1.18.0 was out 28 minutes before the run with the long tests and macOS's
+  // end-to-end ones began, and that one ended red.
+  test('a run of every job has passed on the same files, on main or on the branch before', async () => {
+    const graded = async (whole: readonly string[] | null) =>
+      preflight('v1.2.0', '6 completed success', 'no', undefined, undefined, whole);
+    for (const whole of [
+      ['8 completed success same'],
+      ['9 in_progress  same', '8 completed success same'],
+      ['9 completed failure other', '8 completed success same', '7 completed failure same'],
+    ])
+      expect({ whole, code: (await graded(whole)).code }).toEqual({ whole, code: 0 });
+    for (const [whole, reason] of [
+      [[], 'gh workflow run ci.yml --ref main'],
+      [['9 completed success other'], 'gh workflow run ci.yml --ref main'],
+      [['9 in_progress  same'], 'gh run watch 9 --exit-status'],
+      [['9 completed failure same', '8 completed success same'], 'gh run view 9 --log-failed'],
+      [null, 'cannot list'],
+    ] as const) {
+      const r = await graded(whole);
+      expect({ whole, code: r.code }).toEqual({ whole, code: 1 });
+      expect(r.stderr).toContain(reason);
+    }
   });
 
   /** The script of a step of release.yml, run as GitHub runs one without a `shell:`. */

@@ -162,9 +162,10 @@ TEST_CASE("e2e: lol killed while any of its commands runs goes on with that comm
 
 TEST_CASE("e2e: the command lol was killed in is named to the model that goes on", "[e2e]") {
     // A step is stored once it is over: nothing said that `gh pr create` had run, and a model that
-    // sent it again had two PRs.
+    // sent it again had two PRs. Not in the run's first change: that is saved as such anyway.
     ScriptedModel model{"claude-e2e-1"};
-    model.main({{Call{"open-id",
+    model.main({{Call{"first-id", "bash", R"({"command":"echo first > first.txt"})"}},
+                {Call{"open-id",
                       "bash",
                       R"({"command":"mkdir killed 2>/dev/null && { gh pr create --title 'THE-PR' )"
                       R"(--body 'x'; kill -9 $PPID; sleep 30; }; echo went on"})"}},

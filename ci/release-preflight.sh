@@ -2,11 +2,12 @@
 # The release skill's preconditions, graded before anything is built: release.yml's first job.
 #   sh ci/release-preflight.sh vX.Y.Z      (in a full clone, origin/main fetched; GITHUB_REPOSITORY, GH_TOKEN)
 # The tag is a version lol releases, annotated, on main, with what it changes for a user in
-# docs/changelog/ (the release notes; a break opens them), its commit green in ci.yml there, its release build on main
-# not red and not still running (the tag's build takes that one's objects: 2 minutes, not 8), not
-# published yet (a published version is never tagged again), and above every published one:
-# `lol update --pre` takes the highest there is, in the `verify` job as at home, so a lower one
-# would be out before `verify` turned red.
+# docs/changelog/ (the release notes; a break opens them), its commit green in ci.yml there, a run of
+# every job (the nightly's: the long tests, macOS's end-to-end ones, GCC's newest) green on the same
+# files, its release build on main not red and not still running (the tag's build takes that one's
+# objects: 2 minutes, not 8), not published yet (a published version is never tagged again), and above
+# every published one: `lol update --pre` takes the highest there is, in the `verify` job as at home,
+# so a lower one would be out before `verify` turned red.
 # Exit codes: 0 the tag may be released · 1 it may not (the reason is printed) · 64 usage
 set -eu
 tag=${1:?usage: release-preflight.sh <tag>}
@@ -40,6 +41,28 @@ fi
 ci=$(gh run list -R "$repo" --workflow ci.yml --branch main --commit "$sha" --limit 1 \
     --json status,conclusion --jq '.[0] // empty | if .status == "completed" then .conclusion else .status end')
 [ "$ci" = success ] || fail "ci.yml on $sha is '${ci:-not run}', not success: tag a green commit"
+# What only the nightly and a run by hand do. Files count, not the commit: one on the PR's branch, on top
+# of main, has graded the merge too. The newest that ended decides; one that failed for the runner's
+# sake passes by `gh run rerun <id> --failed`.
+tree=$(git rev-parse "$sha^{tree}")
+whole=
+for event in workflow_dispatch schedule; do
+    found=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?event=$event&per_page=50" --jq '
+        .workflow_runs[] | select(.head_commit.tree_id == "'"$tree"'") |
+        "\(.id) \(.status) \(.conclusion // "")"') ||
+        fail "cannot list ci.yml's runs: gh api 'repos/$repo/actions/workflows/ci.yml/runs?event=$event'"
+    whole=$(printf '%s\n%s\n' "$whole" "$found" | grep . | sort -rn || true)
+done
+ended=$(printf '%s\n' "$whole" | grep ' completed ' | head -n 1 || true)
+case "$ended" in
+*' success') ;;
+?*) fail "the run of every job is red: gh run view ${ended%% *} --log-failed" ;;
+*)
+    [ -z "$whole" ] ||
+        fail "the run of every job goes on: gh run watch ${whole%% *} --exit-status, then this again"
+    fail "no run of every job on these files: gh workflow run ci.yml --ref main (40 minutes), then this again"
+    ;;
+esac
 # A commit that touched nothing in the binary has no release.yml run: main's last one serves.
 musl=$(gh run list -R "$repo" --workflow release.yml --branch main --commit "$sha" --limit 1 \
     --json databaseId,status,conclusion --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion)"')
