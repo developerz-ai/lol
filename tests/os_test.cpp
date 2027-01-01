@@ -380,7 +380,9 @@ TEST_CASE("os: signal_sessions reaches who left the leader's group, and nobody e
         } else {
             tell.reset();
         }
-        ::pause();
+        for (;;) { // the end of a child may end a pause
+            ::pause();
+        }
     });
     tell.reset();
     char word = 0;

@@ -401,10 +401,8 @@ test('half a copy never goes over data that is whole', () => {
   mkdirSync(`${path}.before.half-theirs`);
   writeFileSync(`${path}.before.half-theirs/notes`, 'mine');
   keep(path);
-  expect(readdirSync(home).filter((name) => name.startsWith('half.db.'))).toEqual([
-    'half.db.before',
-    'half.db.before.half-theirs',
-  ]);
+  const left = readdirSync(home).filter((name) => name.startsWith('half.db.'));
+  expect(left.toSorted()).toEqual(['half.db.before', 'half.db.before.half-theirs']);
 });
 
 test('a copy is told from the next one, so that nobody deletes what is not theirs', async () => {
