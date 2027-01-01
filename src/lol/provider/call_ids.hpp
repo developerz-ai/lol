@@ -23,37 +23,39 @@ namespace lol::provider::detail {
 // repeats the one before it to the byte.
 class CallIds {
 public:
+    struct Open {
+        std::string_view id{};   // as the history has it
+        std::string_view sent{}; // as it went out
+        std::string_view tool{}; // its name in the history
+    };
+
     // Of the next call. `own`: it goes back as it came, whatever it is.
-    std::string_view call(std::string_view id, bool own) {
-        auto sent = id;
-        if (!own && (!is_plain(id) || used_.contains(id))) {
-            sent = made_.emplace_back(unused(id));
+    std::string_view call(const ToolCall& call, bool own) {
+        std::string_view sent = call.id;
+        if (!own && (!is_plain(sent) || used_.contains(sent))) {
+            sent = made_.emplace_back(unused(sent));
         }
         used_.insert(sent);
-        open_.push_back({.id = id, .sent = sent});
+        open_.push_back({.id = call.id, .sent = sent, .tool = call.name});
         return sent;
     }
 
-    // Of a result: that of the first call of its id that has none yet, in the turn before it.
-    std::string_view result(std::string_view id) {
+    // What a result answers: the first call of its id that has none yet, in the turn before it. No
+    // such call: its own id, and no tool.
+    Open result(std::string_view id) {
         const auto call = std::ranges::find(open_, id, &Open::id);
         if (call == open_.end()) {
-            return id;
+            return {.id = id, .sent = id};
         }
-        const auto sent = call->sent;
+        const auto answered = *call;
         open_.erase(call);
-        return sent;
+        return answered;
     }
 
     // The model answers: what it called before that is over.
     void next_turn() { open_.clear(); }
 
 private:
-    struct Open {
-        std::string_view id{};   // as the history has it
-        std::string_view sent{}; // as it went out
-    };
-
     std::string unused(std::string_view id) {
         const auto plain = id.empty() ? std::string{"call"} : made_plain(id);
         auto out = plain;

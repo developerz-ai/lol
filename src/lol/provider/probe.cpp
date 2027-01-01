@@ -110,6 +110,10 @@ bool is_2xx(const net::Response& response) {
     return response.status >= 200 && response.status < 300;
 }
 
+bool refuses_key(const net::Response& response) {
+    return response.status == 401 || response.status == 403;
+}
+
 // One token of `model`: the same body in Anthropic's format and in Chat's.
 net::Request one_token(const Endpoint& endpoint, Dialect dialect, std::string_view model) {
     const boost::json::object body{
@@ -189,7 +193,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
             list = std::move(other);
         }
     }
-    if (list->status == 401 || list->status == 403) {
+    if (refuses_key(*list)) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
                                         .message = "the key was refused",
@@ -223,16 +227,28 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                                   : has_path(*one);
         caps.anthropic = messages.value_or(false);
         caps.openai_chat = !caps.anthropic;
+        bool conclusive = messages.has_value();
         if (caps.anthropic) {
             auto other =
                 co_await transport.request(one_token(endpoint, Dialect::openai_chat, kAny));
-            if (!other) {
+            if (!other && other.error().code == net::Code::cancelled) {
                 co_return std::unexpected(from_net(other.error(), endpoint.name));
             }
-            caps.openai_chat = is_2xx(*other) || has_path(*other).value_or(false);
+            // A 429, a 5xx, a page or nothing at all does not say: Messages serves this run, and
+            // whether there is Chat for the models that are no Claude is asked again next time.
+            std::optional<bool> chat{};
+            if (other && is_2xx(*other) && other->body.contains("\"choices\"")) {
+                chat = true;
+            } else if (other && refuses_key(*other) && !refuses_key(*one)) {
+                chat = false; // Messages took it
+            } else if (other) {
+                chat = has_path(*other);
+            }
+            conclusive = chat.has_value();
+            caps.openai_chat = chat.value_or(false);
         }
         caps.openai_responses = caps.openai_chat && host_of(endpoint.base_url) == "api.openai.com";
-        if (messages) {
+        if (conclusive) {
             cache.put(key, boost::json::serialize(to_json(caps)));
         }
         co_return caps;

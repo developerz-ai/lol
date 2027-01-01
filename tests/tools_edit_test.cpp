@@ -1562,6 +1562,42 @@ TEST_CASE("edit: ownership is checked where a symlink lands", "[tools][edit]") {
     CHECK(slurp(h.dir, "theirs/a.txt") == "x\n");
 }
 
+TEST_CASE("edit: `..` in paths is the parent of what a link leads to", "[tools][edit]") {
+    // By its letters `alias/..` was the root, and the files there were rewritten.
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "real/sub");
+    std::filesystem::create_directory_symlink("real/sub", h.dir / "alias");
+
+    struct Case {
+        std::string_view paths;
+        std::string_view changed; // of a.txt, real/b.txt and real/sub/c.txt
+    };
+
+    for (const auto& c : {Case{.paths = "alias/../*.txt", .changed = "b"},
+                          Case{.paths = ".//alias/./../*.txt", .changed = "b"},
+                          Case{.paths = "{alias/../*.txt,none/*.txt}", .changed = "b"},
+                          Case{.paths = "alias/../b.txt", .changed = "b"},
+                          Case{.paths = "alias/..", .changed = "bc"},
+                          Case{.paths = "alias/../sub/*.txt", .changed = "c"},
+                          Case{.paths = "real/../*.txt", .changed = "a"},
+                          Case{.paths = "none/../*.txt", .changed = ""}}) {
+        CAPTURE(c.paths);
+        put(h.dir, "a.txt", "x\n");
+        put(h.dir, "real/b.txt", "x\n");
+        put(h.dir, "real/sub/c.txt", "x\n");
+        const auto r =
+            h.call(lol::tools::edit_tool(),
+                   {{"paths", c.paths}, {"edits", json::array{{{"old", "x"}, {"new", "y"}}}}});
+        CAPTURE(r.content);
+        CHECK(r.is_error == c.changed.empty());
+        std::string changed;
+        changed += slurp(h.dir, "a.txt") == "y\n" ? "a" : "";
+        changed += slurp(h.dir, "real/b.txt") == "y\n" ? "b" : "";
+        changed += slurp(h.dir, "real/sub/c.txt") == "y\n" ? "c" : "";
+        CHECK(changed == c.changed);
+    }
+}
+
 TEST_CASE("edit: parallel edits to one file serialise and both land", "[tools][edit]") {
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "first\nsecond\n");

@@ -56,7 +56,7 @@ async function helpersAt(git: Git, commit: string, file: string): Promise<string
     }
     for (const [, name = ''] of text.matchAll(IMPORT)) {
       const path = posix.join(posix.dirname(user), name);
-      const module = [`${path}.ts`, `${path}.tsx`].find(known);
+      const module = [path, `${path}.ts`, `${path}.tsx`].find(known);
       if (module !== undefined) used.add(module);
     }
   }

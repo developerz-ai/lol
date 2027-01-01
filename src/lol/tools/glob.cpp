@@ -43,7 +43,9 @@ struct Plan {
     std::map<std::filesystem::path, std::vector<std::string>> outside; // root → its patterns
 };
 
-Plan plan_of(const std::vector<std::string>& alternatives, const std::filesystem::path& base) {
+Plan plan_of(const std::vector<std::string>& alternatives,
+             const std::filesystem::path& base,
+             const Ctx& ctx) {
     Plan plan;
     for (const auto& alt : alternatives) {
         const auto split = search::split_glob(alt);
@@ -52,9 +54,12 @@ Plan plan_of(const std::vector<std::string>& alternatives, const std::filesystem
             plan.prefixes.emplace_back();
             continue;
         }
-        const std::filesystem::path prefix(split.prefix);
-        const auto root = (prefix.is_absolute() ? prefix : base / prefix).lexically_normal();
-        auto rel = root.lexically_relative(base).generic_string();
+        const auto given = base / split.prefix; // the prefix alone, where that is absolute
+        // Behind a link `..` is the parent of what that leads to: only the file system knows.
+        const bool climbs = std::format("/{}/", split.prefix).contains("/../");
+        const auto root = climbs ? ctx.resolve(given.native()) : given.lexically_normal();
+        auto rel = root.lexically_relative(climbs ? ctx.resolve((base / ".").native()) : base)
+                       .generic_string();
         if (rel.empty() || rel.starts_with("..")) {
             plan.outside[root].push_back(split.rest);
             continue;
@@ -91,7 +96,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     if (!alternatives) {
         co_return fail(alternatives.error());
     }
-    const auto plan = plan_of(*alternatives, base);
+    const auto plan = plan_of(*alternatives, base, ctx);
 
     // Every walk the pattern needs, with what git tracks under its root (asked first: git runs
     // as a child process, the walks then run on the blocking pool).

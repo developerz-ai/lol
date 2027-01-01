@@ -91,7 +91,8 @@ still_uncommitted(const Ctx& ctx,
     const auto git = [&ctx, &work, &env](std::vector<std::string> argv, std::string input) {
         return git_out(ctx, work->root, env, std::move(argv), std::move(input));
     };
-    // What differs from HEAD in the index, or from the index on disk, a file's mode included.
+    // What differs from HEAD in the index, or from the index on disk, a file's mode included. Not
+    // where core.fileMode is off: there each file may look executable, and none would be committed.
     // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
     std::vector<std::string> status{
         "git", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no"};

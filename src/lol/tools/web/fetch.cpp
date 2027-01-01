@@ -474,6 +474,12 @@ bool textual(std::string_view content_type) {
                                [&](std::string_view t) { return content_type.contains(t); });
 }
 
+// A text to read, of which a part is worth something: none of a PDF, an archive or a picture is,
+// whatever the server calls it.
+bool is_page(std::string_view content_type, std::string_view body) {
+    return textual(content_type) && !looks_binary(body) && !body.starts_with("%PDF-");
+}
+
 std::string_view picture_type(std::string_view content_type) {
     for (const std::string_view t : {"image/png", "image/jpeg", "image/gif", "image/webp"}) {
         if (content_type.starts_with(t)) {
@@ -1155,6 +1161,12 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
             out.status = resp->status;
             out.content_type = resp->header("content-type");
             out.body = std::move(resp->body);
+            if (resp->maybe_cut && (raw || !is_page(lower(out.content_type), out.body))) {
+                co_return std::unexpected(std::format(
+                    "{} bytes came, then the connection closed without a word that this was all "
+                    "(no TLS close_notify): it may be cut short, and was not saved",
+                    out.body.size()));
+            }
             co_return out;
         }
         if (++out.hops > limits_.max_redirects) {

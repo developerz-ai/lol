@@ -1307,6 +1307,62 @@ TEST_CASE("a command in the queue of an external heavy is not taken for stuck",
     }
 }
 
+TEST_CASE("a line that calls an external heavy stands there as it asked", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const lol::test::TempDir bin;
+    put_script(
+        bin,
+        "heavy",
+        "while [ \"${1#--}\" != \"$1\" ]; do printf '%s %s ' \"$1\" \"$2\" >>asked; shift 2; done\n"
+        "exec \"$@\"");
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+
+    struct Case {
+        std::string_view line, stands, says;
+    };
+
+    const auto c = GENERATE(
+        Case{"./build.sh", "--label lol ", "exit=0"},
+        Case{"heavy ./build.sh", "--label lol ", "exit=0"},
+        Case{"heavy --mb 16000 --label gate ./build.sh", "--label gate --mb 16000 ", "exit=0"},
+        // One place for the whole line: it has to do for each of them.
+        Case{"heavy --mb 500 ./build.sh && heavy --label b --mb 900 ./build.sh",
+             "--label b --mb 900 ",
+             "built\nbuilt"},
+        Case{"heavy --mb", "--label lol ", "heavy: --mb needs a value"});
+    CAPTURE(c.line);
+    const auto r = h.call(bash_tool(), cmd(std::string(c.line)));
+    INFO(r.content);
+    CHECK(r.content.contains(c.says));
+    CHECK(slurp(h.dir, "asked") == c.stands);
+}
+
+TEST_CASE("what an external heavy never started has not run for the time it waited",
+          "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    put_script(bin, "heavy", std::format("read -r _ < '{}'\necho no room; exit 75", gate.path()));
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.clock = clock.fn();
+    const auto call = h.start(bash_tool(), cmd("./build.sh"));
+    REQUIRE_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(50)));
+    clock.advance(std::chrono::minutes(3));
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.starts_with("exit=75 (0 ms)"));
+    CHECK(r.waited == std::chrono::minutes(3));
+}
+
 TEST_CASE("a command too long for the system to start says how to run it", "[tools][bash]") {
     // `bash: Argument list too long`, and the agent cut the file it wrote into pieces.
     lol::test::ToolHarness h;

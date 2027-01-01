@@ -1242,6 +1242,61 @@ TEST_CASE("probe: a gateway without a list is asked in Anthropic's format before
     }
 }
 
+TEST_CASE("probe: a gateway's Messages are used when its Chat says nothing, and it is asked again",
+          "[provider][probe]") {
+    // Failure first: a busy moment was remembered as "no Chat", so every model that is no Claude
+    // went to Messages for good; and a timeout kept the Messages it had found from being used.
+    const auto gateway = ep("env", "https://gateway.example.test");
+    const auto message = ok(R"({"type":"message","content":[]})");
+    const auto read = response(400, R"({"error":{"message":"no such model"}})");
+    for (const unsigned status : {503U, 429U, 200U, 0U}) {
+        CAPTURE(status); // 0: no answer at all
+        FakeTransport t;
+        MemoryKv kv;
+        t.push(response(404, "not found"));
+        t.push(message);
+        if (status == 0) {
+            t.push(net_error(lol::net::Code::timeout, "no byte for 120 s"));
+        } else {
+            t.push(response(status, "busy"));
+        }
+        const auto now = run(probe(t, kv, gateway));
+        REQUIRE(now.has_value());
+        CHECK(*now == Capabilities{.anthropic = true});
+        CHECK(kv.values.empty());
+
+        t.push(response(404, "not found"));
+        t.push(message);
+        t.push(read);
+        CHECK(*run(probe(t, kv, gateway)) == Capabilities{.anthropic = true, .openai_chat = true});
+        CHECK(kv.values.size() == 1);
+    }
+
+    // The key that Messages took is refused here: an answer. One refused by both is none.
+    for (const bool taken : {true, false}) {
+        CAPTURE(taken);
+        FakeTransport t;
+        MemoryKv kv;
+        t.push(response(404, "not found"));
+        t.push(taken
+                   ? message
+                   : response(401, R"({"type":"error","error":{"type":"authentication_error"}})"));
+        t.push(response(401, "Unauthorized"));
+        CHECK(*run(probe(t, kv, gateway)) == Capabilities{.anthropic = true});
+        CHECK(kv.values.size() == (taken ? 1U : 0U));
+    }
+
+    // An Esc is no answer either, and nobody goes on after it.
+    FakeTransport t;
+    MemoryKv kv;
+    t.push(response(404, "not found"));
+    t.push(message);
+    t.push(net_error(lol::net::Code::cancelled, "cancelled"));
+    const auto stopped = run(probe(t, kv, gateway));
+    REQUIRE_FALSE(stopped.has_value());
+    CHECK(stopped.error().kind == ErrorKind::cancelled);
+}
+
 TEST_CASE("probe: what an older lol remembered of a gateway without a list is asked again",
           "[provider][probe]") {
     FakeTransport t;

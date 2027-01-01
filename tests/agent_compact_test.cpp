@@ -1106,6 +1106,25 @@ TEST_CASE("elision: the calls that lost their words are known, and no others", "
     auto stub = batch;
     elide_old_tool_output(stub, 1);
     CHECK(calls_gone(batch, stub) == Ids{"b1", "b1#1", "b1#2"});
+
+    // A provider that counts anew in each reply: the id is a plain call's by now, and the other way
+    // round.
+    const auto step = [](Messages& in, lol::provider::ToolCall asked, std::string said) {
+        in.push_back(calls({std::move(asked)}));
+        in.push_back(tool_turn("call_0", std::move(said)));
+    };
+    Messages again{user_message("go")};
+    step(again, call("call_0", "batch", {{"calls", inner}}), text('x'));
+    step(again, call("call_0", "bash", {{"command", "make"}}), "exit=0 (1 ms)");
+    auto kept = again;
+    elide_old_tool_output(kept, 1);
+    CHECK(calls_gone(again, kept) == Ids{"call_0", "call_0#1", "call_0#2"});
+    Messages turned{user_message("go")};
+    step(turned, call("call_0", "bash", {{"command", "make"}}), text('x'));
+    step(turned, call("call_0", "batch", {{"calls", inner}}), text('y'));
+    kept = turned;
+    elide_old_tool_output(kept, 1);
+    CHECK(calls_gone(turned, kept) == Ids{"call_0"});
 }
 
 TEST_CASE("elision: a call id a provider uses again names its newest call", "[agent][compact]") {

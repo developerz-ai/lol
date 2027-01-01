@@ -58,6 +58,8 @@ beforeAll(async () => {
     'web/testing/page.ts': "import { fake } from '../fake-clock';\n",
     'web/fake-clock.ts': '// waits 1 ms\n',
     'web/k.test.ts': "import { j } from './j';\ntest('k', () => {});\n",
+    // The same helper, named with its extension.
+    'web/l.test.ts': "import { page } from './testing/page.ts';\ntest('l', () => {});\n",
     'web/j.ts': '// j\n',
   });
   await git(['switch', '-qc', 'feat/own']);
@@ -109,6 +111,7 @@ test('no mark: main has the file that failed, or changed it before the run', asy
 test('a helper the test includes or imports counts, also behind another one; its source does not', async () => {
   expect(await asked('f: helped', 'first', 1)).toEqual(by('helpers', 'helper'));
   expect(await asked('j', 'first', 1)).toEqual(by('helpers', 'helper'));
+  expect(await asked('l', 'first', 1)).toEqual(by('helpers', 'helper'));
   expect(await asked('g: only its source changed', 'first', 1)).toBeUndefined();
   expect(await asked('k', 'first', 1)).toBeUndefined();
   // Changed before the run was made, so the run had it.

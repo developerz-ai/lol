@@ -36,6 +36,9 @@ struct HttpResponse {
     int status = 0;
     Headers headers{};  // as received; names compared case-insensitively
     std::string body{}; // decoded: Content-Encoding (gzip, deflate) removed, header too
+    // The body ended where the connection did, and nobody said that this was its end: it may have
+    // been cut on the way. Good enough for a page to read, not for a file to keep.
+    bool maybe_cut = false;
 
     [[nodiscard]] std::string header(std::string_view name) const;
     [[nodiscard]] std::vector<std::string> headers_named(std::string_view name) const;

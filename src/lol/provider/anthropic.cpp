@@ -79,7 +79,7 @@ public:
             } else if (const auto* call = std::get_if<ToolCall>(&part)) {
                 begin_block(role);
                 out_.member("type", "tool_use")
-                    .member("id", ids_.call(call->id, own_ids))
+                    .member("id", ids_.call(*call, own_ids))
                     .member("name", detail::tool_name(call->name, spare_))
                     .member("input", call->args)
                     .end_object();
@@ -135,7 +135,7 @@ private:
             return;
         }
         out_.member("type", "tool_result")
-            .member("tool_use_id", ids_.result(result->call_id))
+            .member("tool_use_id", ids_.result(result->call_id).sent)
             .key("content");
         if (images_.empty()) {
             out_.string(result->content);

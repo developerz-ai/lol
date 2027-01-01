@@ -160,6 +160,7 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     if (auto r = decoder.finish(in.body, request.max_body); !r && !enough) {
         co_return std::unexpected(describe(r.error()));
     }
+    in.maybe_cut = stream->maybe_cut();
     if (*coding != net::Coding::identity) {
         // The body is decoded: its encoding and wire length no longer describe it.
         std::erase_if(in.headers, [](const auto& h) {

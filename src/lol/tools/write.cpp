@@ -79,13 +79,14 @@ boost::asio::awaitable<std::optional<AtHead>> at_head(std::filesystem::path path
     co_return AtHead{.hash = hash_bytes(run->out), .lines = edit::count_lines(run->out)};
 }
 
-// The command that brings back what `path` had at HEAD, for a shell in `cwd`.
+// The command that brings back what `path` had at HEAD, for a shell in `cwd`. No `git checkout
+// HEAD`, which also takes what is staged of it, and that may be nowhere else.
 std::string brings_back(const std::filesystem::path& path, const std::filesystem::path& cwd) {
     if (search::enclosing_repo(cwd) == search::enclosing_repo(path.parent_path())) {
-        return std::format("git checkout HEAD -- {}",
+        return std::format("git restore -s HEAD -- {}",
                            guards::shell_word(search::display_path(path, cwd)));
     }
-    return std::format("git -C {} checkout HEAD -- {}",
+    return std::format("git -C {} restore -s HEAD -- {}",
                        guards::shell_word(path.parent_path().string()),
                        guards::shell_word(path.filename().string()));
 }
@@ -109,8 +110,8 @@ unread(std::string why, std::int64_t from, const std::filesystem::path& path, Ct
     const auto next =
         seen->whole ? std::format("{} is below and counts as read: write again, or use edit", what)
         : seen->cut != 0 // reading on would end here again
-            ? std::format("Line {} is longer than read shows: change the file with edit, or delete "
-                          "it first if all of it is to go",
+            ? std::format("Line {} is longer than read shows: change the file with edit, or move "
+                          "it to tmp/lol/kept/ first if all of it is to go",
                           seen->cut)
             : std::format("A part of {} is below: read the rest first, from offset={} on, or use "
                           "edit",

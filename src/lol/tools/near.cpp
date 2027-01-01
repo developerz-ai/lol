@@ -1,5 +1,6 @@
 #include "lol/tools/near.hpp"
 
+#include "lol/tools/fs.hpp"
 #include "lol/tools/walk.hpp"
 
 #include <algorithm>
@@ -186,30 +187,43 @@ std::optional<std::string> comma_list(std::string_view body) {
     return std::format("{{{}}}", out);
 }
 
-// `./src//*.c` as `src/*.c`, `src/../lib/*.c` as `lib/*.c`: no path a search meets has such
-// segments, so with them the glob matched nothing. A `..` behind a wildcard stays.
+// `./src//*.c` as `src/*.c`: no path a search meets has such segments, so with them the glob
+// matched nothing. Not `..`: of `link/..` the letters do not say where it is.
 std::string without_dots(std::string_view glob) {
-    std::vector<std::string_view> kept;
-    for (const auto each : std::views::split(glob, '/')) {
-        const std::string_view segment(each);
-        if (segment.empty() || segment == ".") {
-            continue;
-        }
-        if (segment == ".." && !kept.empty() && kept.back() != ".." &&
-            kept.back().find_first_of("*?[{},\\") == std::string_view::npos) {
-            kept.pop_back();
-            continue;
-        }
-        kept.push_back(segment);
-    }
     std::string out(glob.starts_with('/') ? "/" : "");
-    for (const auto segment : kept) {
-        out.append(segment).append("/");
+    for (const auto each : std::views::split(glob, '/')) {
+        if (const std::string_view segment(each); !segment.empty() && segment != ".") {
+            out.append(segment).append("/");
+        }
     }
-    if (!kept.empty() && !glob.ends_with('/')) {
+    if (out.size() > 1 && !glob.ends_with('/')) {
         out.pop_back();
     }
     return out;
+}
+
+// grep matches its glob with paths from `root` down, and none of them has a `..`: where the file
+// system leads to with it, from there. One that leads out of `root`, or nowhere, matches no file as
+// it is.
+std::string without_parents(const std::string& glob, const std::filesystem::path& root) {
+    auto split = search::split_glob(glob);
+    if (split.rest == "..") {
+        split.prefix += "/..";
+        split.rest.clear();
+    }
+    if (!std::format("/{}/", split.prefix).contains("/../")) {
+        return glob;
+    }
+    const auto top = resolve_dirs(root);
+    const auto dir = resolve_dirs(root / std::filesystem::path(split.prefix).relative_path());
+    if (!top || !dir) {
+        return glob;
+    }
+    const auto below = dir->lexically_relative(*top).generic_string() + "/";
+    if (below.starts_with("../") || below.find_first_of("*?[{\\") != std::string::npos) {
+        return glob;
+    }
+    return std::format("/{}{}", below == "./" ? "" : below, split.rest.empty() ? "**" : split.rest);
 }
 
 // meant_glob() of a glob without its `!`, or of one alternative of it.
@@ -218,7 +232,7 @@ std::string meant_one(std::string_view glob,
                       const std::filesystem::path& cwd,
                       LeadingSlash slash) {
     const bool from_root = slash == LeadingSlash::search_root;
-    const bool here = glob.starts_with("./");
+    const auto first_slash = glob.find('/');
     auto body = without_dots(glob);
     if (body.empty() && !glob.empty()) {
         return "**"; // `.`: all that is in it
@@ -232,6 +246,9 @@ std::string meant_one(std::string_view glob,
         body.starts_with(under + "/") && !std::filesystem::exists(root / under, ec)) {
         body.erase(0, under.size() + 1);
     }
+    if (from_root) {
+        body = without_parents(body, root);
+    }
     if (body.find_first_of("*?[{\\") == std::string::npos) {
         while (body.ends_with('/')) {
             body.pop_back();
@@ -242,8 +259,10 @@ std::string meant_one(std::string_view glob,
             body += "/**";
         }
     }
-    if (from_root && here && !body.contains('/')) {
-        body.insert(0, "/"); // `./*.c` is of this directory; to grep `*.c` is of any
+    // `./*.c`, or `src/*.c` with src as the root, is of one directory; to grep `*.c` is of any. A
+    // slash at the end alone says nothing of where (`build/`).
+    if (from_root && first_slash < glob.size() - 1 && !body.empty() && !body.contains('/')) {
+        body.insert(0, "/");
     }
     return body;
 }

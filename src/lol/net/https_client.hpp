@@ -56,9 +56,9 @@ struct Request {
     // turns it on: the server never answered, and a stale keep-alive is the usual cause.
     bool replay_unanswered = false;
     // A server that closes a TLS connection without a word (no close_notify) has ended a body that
-    // says neither its length nor its chunks, as browsers take it: for a page to read. Off by
-    // default: anybody on the way can cut a connection, and half a reply or half a download must
-    // not pass for a whole one.
+    // says neither its length nor its chunks, as browsers take it: for a page to read, and for who
+    // asks Stream::maybe_cut() what else it is. Off by default: anybody on the way can cut a
+    // connection, and half a reply or half a download must not pass for a whole one.
     bool close_ends_body = false;
 };
 
@@ -173,6 +173,8 @@ public:
     // False after a HEAD and with a 1xx, 204 or 304, which never have one, whatever their headers
     // say: those describe what a GET would bring.
     [[nodiscard]] bool has_body() const noexcept;
+    // Once read() has given the end: only Request::close_ends_body made it one.
+    [[nodiscard]] bool maybe_cut() const noexcept;
 
     // The next body bytes, an empty span at the end of the body. The span points
     // into the connection's fixed 64 KB buffer and is valid until the next read().

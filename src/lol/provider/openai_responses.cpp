@@ -266,7 +266,7 @@ public:
             const auto* response = json::object_at(*o, "response");
             const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
             out.on_event(ProviderError{
-                error != nullptr ? detail::status_of_error(*error, response) : 400, data});
+                error != nullptr ? detail::status_in_stream(*error, response) : 400, data});
         }
     }
 

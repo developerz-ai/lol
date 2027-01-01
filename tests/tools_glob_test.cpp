@@ -71,6 +71,32 @@ TEST_CASE("glob: a link to a directory that the pattern names is followed, no ot
     CHECK(glob("src/up/**/*.ts") == "src/up/src/x.ts\nsrc/up/src/deep/y.ts");
 }
 
+TEST_CASE("glob: `..` is the parent of what a link leads to", "[tools][glob]") {
+    // By its letters `alias/..` was the root, whose files were listed.
+    ToolHarness h;
+    const lol::test::TempDir outside;
+    (void)put(h.dir, "a.txt", "x");
+    (void)put(h.dir, "real/b.txt", "x");
+    (void)put(h.dir, "real/sub/c.txt", "x");
+    (void)put(outside, "sub/d.txt", "x");
+    (void)put(outside, "e.txt", "x");
+    std::filesystem::create_directory_symlink("real/sub", h.dir / "alias");
+    std::filesystem::create_directory_symlink(outside / "sub", h.dir / "out");
+    const auto glob = [&h](std::string_view pattern, std::string_view path = ".") {
+        return h.call(glob_tool(), {{"pattern", pattern}, {"path", path}}).content;
+    };
+    CHECK(glob("alias/../*.txt") == "real/b.txt");
+    CHECK(glob(".//alias/./../*.txt") == "real/b.txt");
+    CHECK(glob("{alias/../*.txt,alias/*.txt}").contains("real/b.txt"));
+    CHECK(glob("alias/../sub/*.txt") == "real/sub/c.txt");
+    CHECK(glob("../*.txt", "alias") == "real/b.txt");
+    CHECK(glob("out/../*.txt") == (outside / "e.txt").string());
+    CHECK(glob("real/../*.txt") == "a.txt");
+    CHECK(glob("real/sub/../*.txt") == "real/b.txt");
+    CHECK(glob("../*.txt", "real") == "a.txt");
+    CHECK(glob("none/../*.txt") == "no files match none/../*.txt");
+}
+
 TEST_CASE("glob: a link that is named shows nothing a walk leaves out", "[tools][glob]") {
     ToolHarness h;
     const lol::test::ScopedEnv home({{"HOME", h.dir.path().c_str()}});

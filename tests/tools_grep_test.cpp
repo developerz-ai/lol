@@ -1004,6 +1004,31 @@ TEST_CASE("grep: a glob from `./`, or through a linked directory, finds its file
     });
 }
 
+TEST_CASE("grep: `..` in a glob is the parent of what a link leads to, by either engine",
+          "[tools][grep]") {
+    // By its letters `alias/..` was the root; and `real/../*.ts`, once `*.ts`, was of any
+    // directory.
+    ToolHarness h;
+    (void)put(h.dir, "a.ts", "needle\n");
+    (void)put(h.dir, "real/b.ts", "needle\n");
+    (void)put(h.dir, "real/sub/c.ts", "needle\n");
+    std::filesystem::create_directory_symlink("real/sub", h.dir / "alias");
+    with_each_engine([&](bool with_rg) {
+        const auto grep = [&h](std::string_view glob, std::string_view path = ".") {
+            return h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}, {"path", path}})
+                .content;
+        };
+        INFO(with_rg);
+        CHECK(grep("alias/../*.ts") == "real/b.ts\n1:needle");
+        CHECK(grep("{alias/../*.ts,*.md}") == "real/b.ts\n1:needle");
+        CHECK(grep("real/../*.ts") == "a.ts\n1:needle");
+        CHECK(grep("./real/../*.ts") == "a.ts\n1:needle");
+        CHECK(grep("real/*.ts", "real") == "real/b.ts\n1:needle");
+        CHECK(grep("../real/*.ts", "real") == "real/b.ts\n1:needle");
+        CHECK(grep("none/../*.ts") == "no matches");
+    });
+}
+
 TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does",
           "[tools][grep]") {
     // rg ends with 2 for it: "no matches" was the error "rg failed", every match had a note.

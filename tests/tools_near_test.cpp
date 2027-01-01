@@ -69,14 +69,15 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
     CHECK(meant("./src/api/*.ts") == "api/*.ts");
     CHECK(meant("api//*.ts") == "api/*.ts");
     CHECK(meant("api/./*.ts") == "api/*.ts");
-    CHECK(meant("lib/../api/*.ts") == "api/*.ts");
     CHECK(meant("./**/*.ts") == "**/*.ts");
     CHECK(meant("./") == "**");
     CHECK(meant("!./api/**") == "!api/**");
     CHECK(meant("{./api/*.ts,*.md}") == "{api/*.ts,*.md}");
     CHECK(meant("{src/api,src/other/*.md}") == "{api/**,other/*.md}");
-    CHECK(meant("{a,b/../c}.ts") == "{a.ts,c.ts}");
-    CHECK(meant("*/../a.ts") == "*/../a.ts"); // of any directory: which, only the search knows
+    // What `..` is depends on where a link leads: whoever opens the directory finds out.
+    CHECK(meant("./api//../*.ts") == "api/../*.ts");
+    CHECK(meant("{a,b/../c}.ts") == "{a,b/../c}.ts");
+    CHECK(meant("*/../a.ts") == "*/../a.ts");
     // A leading `/` is the file system's, but in grep the search root's.
     const auto in_grep = [&](std::string_view glob) {
         return meant_glob(glob, root, t.path(), LeadingSlash::search_root);
@@ -89,6 +90,39 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
     CHECK(in_grep("./api/*.ts") == "api/*.ts");
     CHECK(in_grep("./*.ts") == "/*.ts"); // here, where `*.ts` alone is anywhere
     CHECK(in_grep("{./*.ts,*.md}") == "{/*.ts,*.md}");
+    CHECK(in_grep("src/*.ts") == "/*.ts"); // and so it is once its last slash is gone
+    CHECK(in_grep("src/a.ts") == "/a.ts");
+    CHECK(in_grep("{src/*.ts,*.md}") == "{/*.ts,*.md}");
     (void)put(t, "src/src/b.ts", "x"); // there is a src in src: that one is meant
     CHECK(meant("src/*.ts") == "src/*.ts");
+}
+
+TEST_CASE("near: `..` in a glob for grep is what the file system has there", "[tools][near]") {
+    // By its letters `link/..` was the root, and what stood behind it lost the root's `/`.
+    const TempDir t;
+    (void)put(t, "src/api/v1/a.ts", "x");
+    const auto root = t / "src";
+    std::filesystem::create_directory_symlink("api/v1", root / "link");
+    std::filesystem::create_directory_symlink(t.path(), root / "out");
+    const auto in_grep = [&](std::string_view glob) {
+        return meant_glob(glob, root, t.path(), LeadingSlash::search_root);
+    };
+    CHECK(in_grep("link/../*.ts") == "/api/*.ts");
+    CHECK(in_grep("/link/../*.ts") == "/api/*.ts");
+    CHECK(in_grep("!link/../*.ts") == "!/api/*.ts");
+    CHECK(in_grep("link/..") == "/api/**");
+    CHECK(in_grep("api/../*.ts") == "/*.ts");
+    CHECK(in_grep("/api/../*.ts") == "/*.ts");
+    CHECK(in_grep("./api/../*.ts") == "/*.ts");
+    CHECK(in_grep("api/..") == "/**");
+    CHECK(in_grep("api/../") == "/**");
+    CHECK(in_grep("{api/../*.ts,*.md}") == "{/*.ts,*.md}");
+    CHECK(in_grep("../src/api/*.ts") == "/api/*.ts");
+    CHECK(in_grep((root / "api/../*.ts").string()) == "/*.ts");
+    // Not there, or not below the root: no file has such a path, so none is found.
+    for (const std::string_view same :
+         {"none/../*.ts", "../*.ts", "out/../*.ts", "*/../a.ts", "api/*/../a.ts"}) {
+        CAPTURE(same);
+        CHECK(in_grep(same) == same);
+    }
 }

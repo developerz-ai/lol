@@ -679,6 +679,34 @@ TEST_CASE("stream: an error is heard in whatever shape a server says it", "[prov
              500,
              true,
              "the upstream is gone"},
+        Case{"wrapped, without a code or a type",
+             Dialect::openai_chat,
+             R"(data: {"error":{"message":"the upstream is gone"}})"
+             "\n\n",
+             500,
+             true,
+             "the upstream is gone"},
+        Case{"the same with both null",
+             Dialect::anthropic,
+             R"(data: {"error":{"message":"the upstream is gone","type":null,"code":null}})"
+             "\n\n",
+             500,
+             true,
+             "the upstream is gone"},
+        Case{"the same as a response that failed",
+             Dialect::openai_responses,
+             R"(data: {"type":"response.failed","response":{"error":{"message":"it is gone"}}})"
+             "\n\n",
+             500,
+             true,
+             "it is gone"},
+        Case{"wrapped, with a word of OpenRouter's that nobody listed",
+             Dialect::openai_chat,
+             R"(data: {"error":{"message":"no","metadata":{"error_type":"invalid_request"}}})"
+             "\n\n",
+             400,
+             false,
+             "no"},
         Case{"OpenAI's shape in Anthropic's format",
              Dialect::anthropic,
              R"(data: {"error":{"message":"slow down","type":"rate_limit_error"}})"
@@ -785,6 +813,88 @@ TEST_CASE("stream: a character cut in two between events is whole again", "[prov
             CHECK(call.args.at("text").as_string() == c.text);
         }
     }
+}
+
+TEST_CASE("stream: the halves of a character are put together within one field and one call",
+          "[provider][stream]") {
+    // Failure first: one half was kept for the whole stream, so the next field that began with the
+    // other kind got a character of both.
+    const std::string pizza = "\xF0\x9F\x8D\x95";
+    const std::string smile = "\xF0\x9F\x98\x80";
+    const auto reply_to = [](Dialect dialect, const std::vector<std::string>& payloads) {
+        std::string body;
+        for (const auto& payload : payloads) {
+            body += "data: " + payload + "\n\n";
+        }
+        FakeTransport transport;
+        transport.push(response(200, body, {{"content-type", "text/event-stream"}}));
+        auto endpoint = chat_endpoint();
+        endpoint.dialect = dialect;
+        Provider p(endpoint, {.transport = transport});
+        RecordingSink sink;
+        auto reply = run(p.stream(hello(), sink));
+        REQUIRE(reply.has_value());
+        return std::move(*reply);
+    };
+    const auto chat = [&](std::vector<std::string> deltas) {
+        for (auto& delta : deltas) {
+            delta = std::format(R"({{"choices":[{{"index":0,"delta":{}}}]}})", delta);
+        }
+        deltas.emplace_back(R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})");
+        deltas.emplace_back("[DONE]");
+        return reply_to(Dialect::openai_chat, deltas);
+    };
+    const auto text_arg = [](const Part& part) {
+        const auto& call = std::get<ToolCall>(part);
+        CHECK(call.raw_args.empty());
+        return std::string{call.args.at("text").as_string()};
+    };
+
+    // The text ended in half a character, and the call's arguments begin with half of another.
+    const auto mixed = chat(
+        {R"({"content":"Look \ud83c"})",
+         R"({"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"text\":\""}}]})",
+         R"({"tool_calls":[{"index":0,"function":{"arguments":"\ude00\"}"}}]})"});
+    REQUIRE(mixed.parts.size() == 2);
+    CHECK(text_of(mixed) == "Look ");
+    CHECK(text_arg(mixed.parts.at(1)) == "\xEF\xBF\xBD");
+
+    // Two calls side by side, each cut: also where both pieces come in one event.
+    const auto both = chat(
+        {R"({"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"text\":\""}},{"index":1,"id":"b","function":{"name":"write","arguments":"{\"text\":\""}}]})",
+         R"({"tool_calls":[{"index":0,"function":{"arguments":"\ud83c"}}]})",
+         R"({"tool_calls":[{"index":1,"function":{"arguments":"\ud83d"}}]})",
+         R"({"tool_calls":[{"index":0,"function":{"arguments":"\udf55\ud83c"}},{"index":1,"function":{"arguments":"\ude00\ud83d"}}]})",
+         R"({"tool_calls":[{"index":1,"function":{"arguments":"\ude00\"}"}},{"index":0,"function":{"arguments":"\udf55\"}"}}]})"});
+    REQUIRE(both.parts.size() == 2);
+    CHECK(text_arg(both.parts.at(0)) == pizza + pizza);
+    CHECK(text_arg(both.parts.at(1)) == smile + smile);
+
+    // A thought and the text after it, in Anthropic's blocks.
+    const auto blocks = reply_to(
+        Dialect::anthropic,
+        {R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})",
+         R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm \ud83c"}})",
+         R"({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})",
+         R"({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\ud83d"}})",
+         R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"\udf55"}})",
+         R"({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\ude00"}})",
+         R"({"type":"message_delta","delta":{"stop_reason":"end_turn"}})",
+         R"({"type":"message_stop"})"});
+    CHECK(text_of(blocks) == smile);
+
+    // Responses: what was streamed is compared with the finished item, which has it whole.
+    const auto item = reply_to(
+        Dialect::openai_responses,
+        {R"({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"f1","call_id":"c1","name":"write"}})",
+         R"({"type":"response.function_call_arguments.delta","item_id":"f1","delta":"{\"text\":\"\ud83c"})",
+         R"({"type":"response.output_text.delta","item_id":"m1","delta":"\ud83d"})",
+         R"({"type":"response.function_call_arguments.delta","item_id":"f1","delta":"\udf55\"}"})",
+         R"({"type":"response.output_text.delta","item_id":"m1","delta":"\ude00"})",
+         R"({"type":"response.function_call_arguments.done","item_id":"f1","arguments":"{\"text\":\"\ud83c\udf55\"}"})",
+         R"({"type":"response.completed","response":{"output":[]}})"});
+    CHECK(text_of(item) == smile);
+    CHECK(text_arg(item.parts.at(0)) == pizza);
 }
 
 namespace {

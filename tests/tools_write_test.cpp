@@ -50,6 +50,15 @@ void commit_all(ToolHarness& h) {
     git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
 }
 
+// The git command that a result names to get a file back, without its `git`.
+std::string way_back(const std::string& said) {
+    constexpr std::string_view kGit = "`git ";
+    const auto from = said.find(kGit);
+    REQUIRE(from != std::string::npos);
+    const auto at = from + kGit.size();
+    return said.substr(at, said.find('`', at) - at);
+}
+
 void read_it(ToolHarness& h, std::string_view path) {
     REQUIRE_FALSE(h.call(lol::tools::read_tool(), {{"path", path}}).is_error);
 }
@@ -178,9 +187,10 @@ TEST_CASE("write: a line longer than read shows is no read of its file, and the 
     for (int i = 0; i < 2; ++i) {
         const auto r = write(h, "wide.txt", "clobber\n");
         CHECK(r.is_error);
+        // Nobody has seen the line, and nothing has the file but the disk: no advice to delete it.
         CHECK(has(r.content,
-                  "Line 2 is longer than read shows: change the file with edit, or delete it first "
-                  "if all of it is to go."));
+                  "Line 2 is longer than read shows: change the file with edit, or move it to "
+                  "tmp/lol/kept/ first if all of it is to go."));
         CHECK_FALSE(has(r.content, "read the rest first"));
     }
     CHECK(slurp(h.dir, "wide.txt") == text);
@@ -483,7 +493,7 @@ TEST_CASE("write: a key over several lines, in a text of other line ends and in 
     const auto kept = write(h, "a.env", "a = 2\n");
     INFO(kept.content);
     CHECK_FALSE(kept.is_error);
-    CHECK(has(kept.content, "git checkout HEAD -- "));
+    CHECK_FALSE(way_back(kept.content).empty());
 }
 
 TEST_CASE("write: no more keys are held than the text has room for", "[tools][write]") {
@@ -578,9 +588,7 @@ TEST_CASE("write: an unread file that git holds as it is, is replaced and said",
     REQUIRE_FALSE(r.is_error);
     CHECK(slurp(h.dir, "src/it's.txt") == "new\n");
     CHECK(has(r.content, "you had not read it: 2 lines are gone, just as git has them"));
-    const auto from = r.content.find("`git checkout HEAD -- ");
-    REQUIRE(from != std::string::npos);
-    git(h, r.content.substr(from + 5, r.content.find('`', from + 1) - from - 5)); // as it says
+    git(h, way_back(r.content)); // as it says
     CHECK(slurp(h.dir, "src/it's.txt") == "one\ntwo\n");
 
     REQUIRE_FALSE(write(h, "run.bat", "echo 2\n").is_error);
@@ -591,6 +599,24 @@ TEST_CASE("write: an unread file that git holds as it is, is replaced and said",
     // Its own write is no news, and neither is a new file.
     CHECK_FALSE(has(write(h, "run.bat", "echo 3\n").content, "not read"));
     CHECK_FALSE(has(write(h, "src/new.txt", "x\n").content, "not read"));
+}
+
+TEST_CASE("write: the way back that it names takes nothing out of the index", "[tools][write]") {
+    // Failure first: `git checkout HEAD -- a.txt` also puts HEAD's text over what is staged, and a
+    // version that the user staged and took back in the file is nowhere else.
+    ToolHarness h;
+    put(h.dir, "a.txt", "v1\n");
+    commit_all(h);
+    put(h.dir, "a.txt", "staged\n");
+    git(h, "add a.txt");
+    put(h.dir, "a.txt", "v1\n");
+    const auto r = write(h, "a.txt", "new\n");
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error); // the file is as git has it
+    git(h, way_back(r.content));
+    CHECK(slurp(h.dir, "a.txt") == "v1\n");
+    git(h, "show :a.txt > index.txt");
+    CHECK(slurp(h.dir, "index.txt") == "staged\n");
 }
 
 TEST_CASE("write: refuses a stale overwrite", "[tools][write]") {

@@ -1096,21 +1096,24 @@ asio::awaitable<std::optional<provider::ToolResult>> Agent::guard(const provider
     std::pmr::monotonic_buffer_resource arena(&pool_);
     notice_changes();
     const auto fp = call_fingerprint(call, arena);
-    ++repeats_[fp].count;
-    ++repeats_[fp].runs;
-    if (const auto left = repeats_[fp].files;
-        repeats_[fp].runs >= kLoopNote && left && !left->empty()) {
+    auto count = ++repeats_[fp].count;
+    auto runs = ++repeats_[fp].runs;
+    if (const auto left = repeats_[fp].files; runs >= kLoopNote && left && !left->empty()) {
         const auto now = co_await services_.tools.files_now(spec_.name, services_.cwd, *left);
-        if (!now.empty() && now != *left) {
+        // Once for one change: a call beside this one may have asked before it.
+        if (!now.empty() && now != *left && repeats_[fp].files == left) {
             repeats_.clear();
             seen_results_.clear();
         }
-        // As it is now: a call beside this one may have started the counts over, too.
-        repeats_[fp].count = std::max(repeats_[fp].count, 1);
-        repeats_[fp].runs = std::max(repeats_[fp].runs, 1);
+        // The same calls beside this one are counted by now, too: it keeps its own place, or takes
+        // the next one where the count started over meanwhile.
+        if (repeats_[fp].count < count) {
+            count = ++repeats_[fp].count;
+        }
+        if (repeats_[fp].runs < runs) {
+            runs = ++repeats_[fp].runs;
+        }
     }
-    const auto count = repeats_[fp].count;
-    const auto runs = repeats_[fp].runs;
     if (count < kLoopRefuse && runs >= kRunsRefuse) {
         --repeats_[fp].runs; // this one does not run
         co_return error_result(

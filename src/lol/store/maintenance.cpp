@@ -67,22 +67,29 @@ bool real_dir(const fs::path& path) {
 }
 
 // Adds each path in `text` that begins with `dir`, `in` put in front of it: the dir as written
-// (whatever it holds, a space included), then up to the first character no spill name holds (a
-// quote, a space, a bracket, JSON's escape, what a shell line goes on with). A sentence ends in a
-// dot, which is no part of the name then: both are added.
+// (whatever it holds, a space included), then up to a blank, a `"` or JSON's escape. A name may
+// hold any other character, and some of them end it as often (`cat a.md|head`, `build:debug.log`, a
+// sentence's dot). Nobody can tell, so each reading is added: one too many only keeps a file.
 void paths_named(std::string_view text,
                  std::string_view dir,
                  std::string_view in,
                  std::set<std::string, std::less<>>& out) {
-    constexpr std::string_view kEnds = "\"'`<>()[]{}\\ \t\n\r,;:|&";
+    constexpr std::size_t kLongest = 4096; // of a path: a text without blanks ends somewhere
+    constexpr int kReadings = 16; // of a list of paths without blanks: each in it has its own
     for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-        const auto end = text.find_first_of(kEnds, at + dir.size());
-        auto path = std::string{in};
-        path += text.substr(at, end == std::string_view::npos ? end : end - at);
-        if (path.ends_with('.')) {
-            out.insert(path.substr(0, path.size() - 1));
+        const auto rest = text.substr(at, kLongest);
+        const auto whole = rest.substr(0, rest.find_first_of("\"\\ \t\n\r", dir.size()));
+        auto end = dir.size();
+        for (int n = 1; end < whole.size(); ++n) {
+            end = n == kReadings ? whole.size() : whole.find_first_of("'`<>()[]{},;:|&", end + 1);
+            end = std::min(end, whole.size());
+            auto path = std::string{in};
+            path += whole.substr(0, end);
+            if (path.ends_with('.')) {
+                out.insert(path.substr(0, path.size() - 1));
+            }
+            out.insert(std::move(path));
         }
-        out.insert(std::move(path));
     }
 }
 

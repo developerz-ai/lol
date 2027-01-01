@@ -56,6 +56,14 @@ std::expected<json::value, boost::system::error_code> parse_json(std::string_vie
 }
 
 std::optional<std::int64_t> id_of_deep(std::string_view message) {
+    constexpr std::string_view kBlank = " \t\r\n";
+    // Behind the string that starts at `i`.
+    const auto past_string = [&message](std::size_t i) {
+        for (++i; i < message.size() && message[i] != '"'; ++i) {
+            i += message[i] == '\\' ? 1U : 0U;
+        }
+        return std::min(i + 1, message.size());
+    };
     int depth = 0;
     for (std::size_t i = 0; i < message.size(); ++i) {
         const char c = message[i];
@@ -64,19 +72,22 @@ std::optional<std::int64_t> id_of_deep(std::string_view message) {
         } else if (c == '}' || c == ']') {
             --depth;
         } else if (c == '"') {
-            const auto from = i + 1;
-            for (++i; i < message.size() && message[i] != '"'; ++i) {
-                i += message[i] == '\\' ? 1U : 0U;
-            }
-            if (depth != 1 || i >= message.size() || message.substr(from, i - from) != "id") {
+            const auto from = i;
+            const auto end = past_string(i);
+            i = end - 1;
+            const auto colon = message.find_first_not_of(kBlank, end);
+            if (depth != 1 || message.substr(from, end - from) != R"("id")" ||
+                colon == std::string_view::npos || message[colon] != ':') {
                 continue;
             }
-            auto value = message.substr(i + 1);
-            value.remove_prefix(std::min(value.find_first_not_of(" \t:\""), value.size()));
-            std::int64_t id = 0;
-            if (std::from_chars(value.data(), value.data() + value.size(), id).ec == std::errc{}) {
-                return id;
-            }
+            // All of its value, which is then read as in a reply that parses: `"7x"` is not 7.
+            const auto value =
+                std::min(message.find_first_not_of(kBlank, colon + 1), message.size());
+            const auto behind = message.substr(value).starts_with('"')
+                                    ? past_string(value)
+                                    : message.find_first_of(" \t\r\n,}", value);
+            const auto id = parse_json(message.substr(value, behind - value));
+            return id ? id_of(*id) : std::nullopt;
         }
     }
     return std::nullopt;

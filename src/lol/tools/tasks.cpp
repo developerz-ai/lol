@@ -418,7 +418,12 @@ void Job::settle() {
     result_.exit_code = child_->exit_code().value_or(128);
     result_.term_signal = child_->term_signal();
     result_.killed_by_lol = child_->killed_by_us() && !result_.kill_reason.empty();
-    result_.elapsed = duration_cast<milliseconds>(spec_.clock() - started_);
+    const auto now = spec_.clock();
+    if (!begun_ && !(spec_.begun && spec_.begun())) { // the queue ended, and never ran it
+        queued_ = duration_cast<milliseconds>(now - started_);
+        started_ = now;
+    }
+    result_.elapsed = duration_cast<milliseconds>(now - started_);
     result_.cwd = child_->reported_cwd();
     output_.finish();
     boost::system::error_code ignored; // read to its end: a settled job holds no descriptor

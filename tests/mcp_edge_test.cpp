@@ -23,6 +23,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -423,6 +424,66 @@ TEST_CASE("mcp http: a first call for a tool that is not there reads the list on
     const auto r = f.h.call(f.tool, {{"action", "call"}, {"server", "remote"}, {"tool", "nope"}});
     CHECK(r.is_error);
     CHECK(f.sent("tools/list") == 1);
+}
+
+namespace {
+
+// Servers over HTTP that list their tools until `silent`: from then on each question hangs.
+class FallsSilent final : public web::Http {
+public:
+    bool silent = false;
+    int waiting = 0; // questions without an answer, and the most there were at once
+    int most = 0;
+
+    boost::asio::awaitable<std::expected<web::HttpResponse, std::string>>
+    request(web::HttpRequest req) override {
+        if (silent) {
+            most = std::max(most, ++waiting);
+            boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, 30s);
+            (void)co_await t.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+            --waiting;
+            co_return std::unexpected("request cancelled"); // as net's client: no throw
+        }
+        if (req.body.contains(R"("method":"initialize")")) {
+            co_return FakeHttp::json_result(init_result())(req);
+        }
+        if (req.body.contains(R"("method":"tools/list")")) {
+            co_return FakeHttp::json_result(json::object{{"tools", one_tool()}})(req);
+        }
+        co_return FakeHttp::status(202)(req);
+    }
+};
+
+} // namespace
+
+TEST_CASE("mcp http: servers that fell silent are asked for their lists side by side",
+          "[tools][mcp]") {
+    // One after the other, each with its own 8 s: a list of five took 40 s, past its deadline.
+    lol::test::ToolHarness h;
+    FallsSilent http;
+    auto options = Http::options();
+    options.list_wait = 200ms;
+    Manager m(h.io.get_executor(), options, nullptr, &http);
+    std::vector<ServerConfig> servers;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 5; ++i) {
+        auto& server = servers.emplace_back(remote());
+        server.name = ids.emplace_back(std::format("s{}", i));
+        server.url = std::format("https://s{}.example.test/mcp", i);
+    }
+    m.reconcile(std::move(servers));
+    REQUIRE(run(h.io, m.list(ids)).size() == 5);
+    http.silent = true;
+    const auto listed = run(h.io, m.list(ids));
+    CHECK(http.most == 5);
+    CHECK(http.waiting == 0);
+    REQUIRE(listed.size() == 5);
+    for (const auto& server : listed) {
+        CHECK(server.state == "ready");
+        CHECK(server.tools.size() == 1); // the last list it gave
+    }
+    http.silent = false;
+    run(h.io, m.shutdown());
 }
 
 // ---- a server that dies ------------------------------------------------------------------------

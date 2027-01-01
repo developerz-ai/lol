@@ -365,27 +365,34 @@ inline void add_routing(json::Writer& body, const Endpoint& endpoint, const Requ
     return status != 400 ? status : status_for_error_type(json::string_at(error, "type"));
 }
 
+// The same inside a stream, where words alone, with no code or type beside them, are a 500: the
+// server had begun to answer, and a request that never works is found out (contracts § 2).
+[[nodiscard]] inline int status_in_stream(const boost::json::object& error,
+                                          const boost::json::object* beside = nullptr) {
+    const auto* code = error.if_contains("code");
+    const auto type = json::string_at(error, "type");
+    bool alone = (code == nullptr || code->is_null()) && (type.empty() || type == "error");
+    for (const auto* o : {beside, &error, json::object_at(error, "metadata")}) {
+        alone = alone && (o == nullptr || json::string_at(*o, "error_type").empty());
+    }
+    return alone ? 500 : status_of_error(error, beside);
+}
+
 // The status of the error that an event of a stream is, in every shape a server has for one;
 // nullopt: it is none. `{"error": {…}}`, `{"error": "text"}` (LM Studio, TGI), the error itself
 // (`"object": "error"`: SGLang, Mistral; `"type": "error"`: OpenAI's Responses), or whatever comes
 // as `event: error`. One dropped here left "stream ended before the model stopped", asked again and
-// again, where the server had said why. Words alone, with no code or type beside them, are a 500:
-// the server had begun to answer, and a request that never works is found out (contracts § 2). A
-// `"error": null` in each chunk says there is none.
+// again, where the server had said why. A `"error": null` in each chunk says there is none.
 [[nodiscard]] inline std::optional<int> status_of_event(std::string_view event,
                                                         const boost::json::object& o) {
     if (const auto* error = json::object_at(o, "error")) {
-        return status_of_error(*error, &o);
+        return status_in_stream(*error, &o);
     }
-    const auto type = json::string_at(o, "type");
-    if (json::string_at(o, "error").empty() && event != "error" && type != "error" &&
-        json::string_at(o, "object") != "error") {
+    if (json::string_at(o, "error").empty() && event != "error" &&
+        json::string_at(o, "type") != "error" && json::string_at(o, "object") != "error") {
         return std::nullopt;
     }
-    const auto* code = o.if_contains("code");
-    const bool alone = (code == nullptr || code->is_null()) && (type.empty() || type == "error") &&
-                       json::string_at(o, "error_type").empty();
-    return alone ? 500 : status_of_error(o);
+    return status_in_stream(o);
 }
 
 // What the server says it charged for the call, in USD: OpenRouter's `usage.cost`, the same field

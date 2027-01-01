@@ -910,6 +910,57 @@ TEST_CASE("loop: a test run again after a shell line changed files is no loop", 
     CHECK(refused_tests(nothing, 12, same_failure, [] {}) == 5);
 }
 
+TEST_CASE("loop: of identical calls side by side each is counted in its own place",
+          "[agent][loop]") {
+    // Failure first: all of them were counted before git had answered for the first, and the third
+    // was refused as the eighth.
+    const auto refused = [](bool changes) {
+        Rig rig;
+        int tree = 0;
+        rig.tools.files = [&] { return std::format("tree {}", tree); };
+        rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+        rig.tools.add("bash", [&](const auto& c, const auto&) {
+            ++tree;
+            return ok(c, "exit=0 (2 ms)");
+        });
+        const auto reads = [](int from, int to) {
+            std::vector<lol::provider::ToolCall> out;
+            for (int i = from; i < to; ++i) {
+                out.push_back(call(std::format("r{}", i), "read", {{"path", "a.cpp"}}));
+            }
+            return calls(std::move(out));
+        };
+        rig.provider.push(reads(0, 1));
+        rig.provider.push(reads(1, 2));
+        if (changes) {
+            rig.provider.push(calls({call("s", "bash", {{"command", "sed -i s/1/2/ a.cpp"}})}));
+        }
+        rig.provider.push(reads(2, 8));
+        rig.provider.push(reads(8, 9));
+        rig.provider.push(say("done"));
+        Messages history;
+        run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, Messages& h) -> asio::awaitable<TurnEnd> {
+                Agent agent(ex2, r.spec(), r.services());
+                auto end = co_await agent.run("look at it");
+                h = agent.history();
+                co_return end;
+            }(ex, rig, history);
+        });
+        std::vector<std::string> out;
+        for (const auto& message : history) {
+            for (const auto* result : results_of(message)) {
+                if (result->is_error) {
+                    out.push_back(result->call_id);
+                }
+            }
+        }
+        return out;
+    };
+    CHECK(refused(false) == std::vector<std::string>{"r7", "r8"}); // the 8th and the 9th
+    CHECK(refused(true).empty()); // a change behind the 2nd: these are the first seven
+}
+
 TEST_CASE("loop: a failing test that works in a new temp directory each time is stopped",
           "[agent][loop]") {
     // Failure first: each run said something new, for ever.

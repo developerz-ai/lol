@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -331,16 +332,45 @@ Weight weigh(std::string_view command, std::span<const std::string> gate_command
 
 namespace {
 
-// Whether the line itself puts a command behind the external queue: `heavy bun test a.test.ts`.
-bool calls_heavy(std::string_view command) {
-    return std::ranges::any_of(guards::command_words(command),
-                               [](const Words& w) { return !w.empty() && w.front() == "heavy"; });
+// How a line stands in the external queue that puts a command of its own behind it (`heavy --mb
+// 16000 make`): as it asked there, of several with the first label and the most memory. Nothing
+// where it does not.
+std::optional<Words> own_queue(std::string_view command) {
+    bool calls = false;
+    std::string label;
+    unsigned memory = 0;
+    for (const Words& w : guards::command_words(command)) {
+        if (w.empty() || w.front() != "heavy") {
+            continue;
+        }
+        calls = true;
+        for (std::size_t i = 1; i + 1 < w.size() && (w[i] == "--label" || w[i] == "--mb"); i += 2) {
+            const auto& value = w[i + 1];
+            if (w[i] == "--label") {
+                label = label.empty() ? value : label;
+                continue;
+            }
+            unsigned asked = 0;
+            std::from_chars(value.data(), value.data() + value.size(), asked); // no number: 0
+            memory = std::max(memory, asked);
+        }
+    }
+    if (!calls) {
+        return std::nullopt;
+    }
+    Words queue{"heavy", "--label", label.empty() ? "lol" : label};
+    if (memory > 0) {
+        queue.insert(queue.end(), {"--mb", std::to_string(memory)});
+    }
+    return queue;
 }
 
 // What such a call does in a line that stands behind that queue as a whole: it runs the command. A
-// second place in a queue of one would wait for the first.
+// second place in a queue of one would wait for the first. An option without its value is refused
+// there, too.
 constexpr std::string_view kNoSecondQueue =
-    R"(heavy() { while :; do case ${1-} in --label|--mb) shift; shift;; --) shift; break;; )"
+    R"(heavy() { while :; do case ${1-} in --label|--mb) shift 2 || )"
+    R"({ echo "heavy: $1 needs a value" >&2; return 64; };; --) shift; break;; )"
     R"(-*) shift;; *) break;; esac; done; "$@"; }; )";
 
 constexpr std::size_t kTailLines = 20;
@@ -784,7 +814,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
     // In front of a line that calls it by itself, too: only then lol knows when the wait is over.
-    const bool calls = svc.bash.external_heavy && calls_heavy(command);
+    auto queue = svc.bash.external_heavy ? own_queue(command) : std::nullopt;
+    const bool calls = queue.has_value();
     const bool behind = calls || (svc.bash.external_heavy && weight == Weight::heavy);
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
     env.push_back("__LOL_RUN=" + wrap(command,
@@ -807,7 +838,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         mark = std::move(*made);
         env.push_back(mark->variable());
         run.insert(0, BeginMark::kWrite);
-        argv.insert(argv.begin(), {"heavy", "--label", "lol"});
+        const auto stands = std::move(queue).value_or(Words{"heavy", "--label", "lol"});
+        argv.insert(argv.begin(), stands.begin(), stands.end());
     } else if (heavy && svc.heavy != nullptr && !svc.bash.external_heavy) {
         const auto queued = std::chrono::steady_clock::now();
         // What others that wait for it are told of this one: scrubbed before it is cut.

@@ -428,9 +428,32 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
     }
 
+    // All of `work` at once, until the last of it is done.
+    static asio::awaitable<void> side_by_side(asio::strand<asio::any_io_executor> on,
+                                              std::vector<asio::awaitable<void>> work) {
+        if (work.empty()) {
+            co_return;
+        }
+        using Op = decltype(asio::co_spawn(on, std::move(work.front()), asio::deferred));
+        std::vector<Op> ops;
+        ops.reserve(work.size());
+        for (auto& each : work) {
+            ops.push_back(asio::co_spawn(on, std::move(each), asio::deferred));
+        }
+        auto awaited = co_await asio::experimental::make_parallel_group(std::move(ops))
+                           .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+        auto& [order, errors] = awaited;
+        for (const auto& e : errors) {
+            if (e) {
+                std::rethrow_exception(e); // cancelled, or a bug
+            }
+        }
+    }
+
     // Asks a server that is up for its list again where a change of it may have gone unheard
-    // (Transport::hears_changes); the last list stays when it does not answer.
-    static asio::awaitable<void> list_anew(std::shared_ptr<Impl> self, std::string name) {
+    // (Transport::hears_changes); the last list stays when it does not answer by then.
+    static asio::awaitable<void>
+    list_anew(std::shared_ptr<Impl> self, std::string name, Clock::time_point by) {
         std::shared_ptr<Client> client;
         std::uint64_t gen = 0;
         {
@@ -443,7 +466,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             client = it->second.client;
             gen = it->second.gen;
         }
-        auto listed = co_await client->list_tools(Clock::now() + self->options.list_wait);
+        auto listed = co_await client->list_tools(by);
         const std::scoped_lock lock(self->mu);
         const auto it = self->servers.find(name);
         if (listed && it != self->servers.end() && it->second.gen == gen) {
@@ -579,24 +602,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 self->assign_ids();
             }
             // Old servers close side by side: a slow one holds up only the dial that replaces it.
-            if (!to_close.empty()) {
-                using Op = decltype(asio::co_spawn(
-                    self->strand, close_old(self, to_close.front()), asio::deferred));
-                std::vector<Op> ops;
-                for (auto& c : to_close) {
-                    ops.push_back(asio::co_spawn(
-                        self->strand, close_old(self, std::move(c)), asio::deferred));
-                }
-                auto awaited =
-                    co_await asio::experimental::make_parallel_group(std::move(ops))
-                        .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
-                auto& [order, errors] = awaited;
-                for (const auto& e : errors) {
-                    if (e) {
-                        std::rethrow_exception(e); // a close never throws; a bug surfaces
-                    }
-                }
+            std::vector<asio::awaitable<void>> closing;
+            for (auto& c : to_close) {
+                closing.push_back(close_old(self, std::move(c)));
             }
+            co_await side_by_side(self->strand, std::move(closing));
             const std::scoped_lock lock(self->mu);
             if (!self->dirty) {
                 self->reconciling = false;
@@ -715,8 +725,12 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                                                         std::vector<std::string> ids) {
         std::vector<std::string> names;
         std::vector<Watch> watches;
-        std::vector<std::string> known; // named by the call, and listed before it
+        std::vector<asio::awaitable<void>> again; // of those the call named, if listed before it
         Pending pending;
+        const auto until = Clock::now() + (ids.empty() ? std::min(self->options.list_wait,
+                                                                  self->options.connect_deadline)
+                                                       : self->options.connect_deadline);
+        const auto by = std::min(until, Clock::now() + self->options.list_wait);
         {
             const std::scoped_lock lock(self->mu);
             for (auto& [name, s] : self->servers) {
@@ -726,17 +740,12 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 names.push_back(name);
                 watches.emplace_back(*self, s);
                 if (!self->stopped && !self->want_connect(s, pending) && !ids.empty()) {
-                    known.push_back(name);
+                    again.push_back(list_anew(self, name, by));
                 }
             }
         }
         self->spawn(pending);
-        const auto until = Clock::now() + (ids.empty() ? std::min(self->options.list_wait,
-                                                                  self->options.connect_deadline)
-                                                       : self->options.connect_deadline);
-        for (const auto& name : known) {
-            co_await list_anew(self, name);
-        }
+        co_await side_by_side(self->strand, std::move(again));
         std::vector<Listed> out;
         for (std::size_t i = 0; i < names.size(); ++i) {
             const auto& name = names[i];
@@ -772,7 +781,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         co_await self->wait_connect(name);
         auto found = self->look_up(name, tool, watch);
         if (!found.def && known) {
-            co_await list_anew(self, name);
+            co_await list_anew(self, name, Clock::now() + self->options.list_wait);
             found = self->look_up(name, tool, watch);
         }
         co_return found;

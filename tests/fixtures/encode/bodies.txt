@@ -11,7 +11,7 @@ pictures openai-responses 1083 9c27110fc27fa4f8 {"model":"claude-opus-5-5","stre
 edges openai-responses 676 0385c37e9bc47652 {"model":"gpt-6.2","stream":true,"store":false,"max_output_tokens":1500,"input":[{"role":"system","content":[{"type":"input_text","text":"tail \u0001�"}]},{"role":"user","content":[{"type":"input_text","text":"one�"}]},{"role":"system","content":[{"type":"input_text","text":"café "},{"type":"input_text","text":"🍕"}]},{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"big\":18446744073709551615,\"small\":-7,\"none\":null,\"all\":[true,1E300,{}],\"\\\"k\\\"\\n\":[]}"},{"type":"function_call_output","call_id":"c1","output":"\u001b[0m"},{"role":"user","content":[{"type":"input_text","text":"two"}]}],"reasoning":{"effort":"max","summary":"auto"}}
 gateway openai-responses 1512 1468abf9e03c2205 {"model":"auto:nitro","stream":true,"store":false,"max_output_tokens":16384,"input":[{"role":"developer","content":[{"type":"input_text","text":"You are lol.","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"developer","content":[{"type":"input_text","text":"Today is Monday."}]},{"role":"user","content":[{"type":"input_text","text":"Fix\nit."}]},{"type":"reasoning","encrypted_content":"x"},{"role":"assistant","content":"Looking.","phase":"commentary"},{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a.cpp\"}"},{"type":"function_call","call_id":"c2","name":"bash","arguments":"{\"command\":\"echo \\\"hi\\\" > 'x'\\n\",\"n\":2.5E0}"},{"type":"function_call_output","call_id":"c1","output":"int a;\n"},{"type":"function_call_output","call_id":"c2","output":"no\t\"hi\""},{"type":"function_call","call_id":"c3","name":"read","arguments":"{\"INVALID_JSON\":\"{\\\"path\\\": \\\"b\"}"},{"type":"function_call_output","call_id":"c3","output":"cut"},{"role":"user","content":[{"type":"input_text","text":"Go on."}]}],"tools":[{"type":"function","name":"read","description":"Reads a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}}},"strict":false},{"type":"function","name":"bash","description":"Runs \"it\".","parameters":{"type":"object"},"strict":false}],"reasoning":{"effort":"high","summary":"auto"},"prompt_cache_key":"02c1bc895182b2fe272ed6df7af8c7f0","provider":{"zdr":true,"only":["a"],"require_parameters":true,"data_collection":"deny"}}
 seed-0 anthropic 2800 df6ad8b87f98db11
-seed-0 openai-chat 2383 cc28456ebc07b7e7
+seed-0 openai-chat 2386 5d434ab52e374695
 seed-0 openai-responses 2522 1fee4ec5f204104e
 seed-1 anthropic 1769 439ce6231c93402e
 seed-1 openai-chat 1852 77ed738499ecb87d
@@ -59,19 +59,19 @@ seed-15 anthropic 1475 fe2c34cc1f5e2b72
 seed-15 openai-chat 1496 e54a0c5242b2856f
 seed-15 openai-responses 1396 a0fbb89aa9783553
 seed-16 anthropic 3014 85ce41656f79acd2
-seed-16 openai-chat 3042 a8b0771038bbf00f
+seed-16 openai-chat 3046 ae38340defb1d589
 seed-16 openai-responses 2762 8520c58adc94269f
 seed-17 anthropic 3239 6754bd521a777740
-seed-17 openai-chat 2966 0e1f399e9489dd51
+seed-17 openai-chat 2969 2aade0cc91b95a06
 seed-17 openai-responses 2624 67bc6befacba2d4d
 seed-18 anthropic 3000 ca0dfe936fc47aaf
-seed-18 openai-chat 2895 5d94f46ddd10f00a
+seed-18 openai-chat 2907 83f5e45cfca9f222
 seed-18 openai-responses 2663 d96ce72a2df35e8c
 seed-19 anthropic 705 fdf48722c2de3c35
 seed-19 openai-chat 763 0f5158bd4f2fa815
 seed-19 openai-responses 835 763a7b659e3febc1
 seed-20 anthropic 1899 5441b602e685b09f
-seed-20 openai-chat 1792 4f4976942da00cf1
+seed-20 openai-chat 1795 184a90679b376d9c
 seed-20 openai-responses 1828 8e126f959f4d5fae
 seed-21 anthropic 2846 9ad5118a36e0e68a
 seed-21 openai-chat 2291 80bb9047921cc5ab
@@ -83,7 +83,7 @@ seed-23 anthropic 1002 768c8d7b9b696d68
 seed-23 openai-chat 809 6e9e3d41d8225280
 seed-23 openai-responses 1036 ccc1bc3672ceb86a
 seed-24 anthropic 3039 5435a6130ec996c3
-seed-24 openai-chat 2003 b1af57ca4aa1e38f
+seed-24 openai-chat 2006 defcf79ec1939098
 seed-24 openai-responses 2374 627775aeebebcb4f
 seed-25 anthropic 2625 c58ed02f4f803bc8
 seed-25 openai-chat 2575 458614052643663c
@@ -95,7 +95,7 @@ seed-27 anthropic 2406 98fa8709be07335e
 seed-27 openai-chat 2256 e338e4e8ef90cdcf
 seed-27 openai-responses 2060 0c4bb59571decb7d
 seed-28 anthropic 2810 006791c757ff8c5f
-seed-28 openai-chat 2586 c8fc38f0befb9ec0
+seed-28 openai-chat 2592 e69d0c805aba17e9
 seed-28 openai-responses 2444 2df71d8b7dab2917
 seed-29 anthropic 1343 b922b830507a9822
 seed-29 openai-chat 1259 7b358142dd76233c
@@ -119,7 +119,7 @@ seed-35 anthropic 1257 b396477aaa666e32
 seed-35 openai-chat 1074 81be607d83423637
 seed-35 openai-responses 1332 c81f79e418dc52ee
 seed-36 anthropic 2887 c8855ec455166c2b
-seed-36 openai-chat 2730 9fb281b995217a55
+seed-36 openai-chat 2733 06df17606b1213b8
 seed-36 openai-responses 2667 6d2e3adf4d4273fb
 seed-37 anthropic 1466 3719e8aea08a2b31
 seed-37 openai-chat 1493 1964b7177f24c241
@@ -188,7 +188,7 @@ seed-58 anthropic 1671 e2f04d72d645dc6c
 seed-58 openai-chat 1887 7de8d12e5848d55e
 seed-58 openai-responses 1902 3d16f38f245030b8
 seed-59 anthropic 1529 d4994c3bcda2207b
-seed-59 openai-chat 1491 c6df4490b89e6be3
+seed-59 openai-chat 1494 59f241471c80db8b
 seed-59 openai-responses 1366 7f0a9453cfb09919
 seed-60 anthropic 699 717aa3eeaa0e1bd1
 seed-60 openai-chat 671 8765600fea104e4c
@@ -197,7 +197,7 @@ seed-61 anthropic 2805 87b337e3c5f91351
 seed-61 openai-chat 2662 0fd9aeb4a8b1765f
 seed-61 openai-responses 2674 1379ad4a13a3532d
 seed-62 anthropic 3192 695deb890ffc312b
-seed-62 openai-chat 3293 c5b0c2214531d4e9
+seed-62 openai-chat 3296 59df92600b45da73
 seed-62 openai-responses 3185 eb9a1b6bf1e45d0d
 seed-63 anthropic 336 cfaebdcffc90dc1c
 seed-63 openai-chat 358 c5e46520e1874b0f
@@ -206,7 +206,7 @@ seed-64 anthropic 150 c17abfb9c7a9e4a4
 seed-64 openai-chat 185 26d509755cea6771
 seed-64 openai-responses 238 c46f0a685b11a0db
 seed-65 anthropic 3324 a822e9d34b9c4e58
-seed-65 openai-chat 3028 65784320e2f36377
+seed-65 openai-chat 3032 5dc46dd66cf9410c
 seed-65 openai-responses 2872 f08575cddbb0cdeb
 seed-66 anthropic 1170 648a52ac1d9979dd
 seed-66 openai-chat 1277 15946c4da2233a5e
@@ -224,7 +224,7 @@ seed-70 anthropic 2437 d290c147a9defc50
 seed-70 openai-chat 2816 3e33505eafb75988
 seed-70 openai-responses 2370 9618efc92ec80b38
 seed-71 anthropic 2240 0ad36f7777f3c7b1
-seed-71 openai-chat 2317 8bd308202fecffcb
+seed-71 openai-chat 2321 f5e87bd5cc76892e
 seed-71 openai-responses 2183 b2575b4499836d6e
 seed-72 anthropic 753 7d863e3d3095f5f3
 seed-72 openai-chat 813 9d71950dbcd40898
@@ -290,7 +290,7 @@ seed-92 anthropic 1414 7cf69073bc5893da
 seed-92 openai-chat 1350 7fed8f03591786a4
 seed-92 openai-responses 1451 d94983b36c3b9674
 seed-93 anthropic 2177 a6f2e615617389bd
-seed-93 openai-chat 2001 a6651b2196de4f2c
+seed-93 openai-chat 2004 94586a1f2b7c8ca4
 seed-93 openai-responses 2081 64acc647c356abfc
 seed-94 anthropic 1382 ab8bac7008d2f469
 seed-94 openai-chat 981 3b774e91ced8127e
@@ -392,7 +392,7 @@ seed-126 anthropic 620 0231d80ea07cf2cc
 seed-126 openai-chat 669 d4225012fa4dae0a
 seed-126 openai-responses 650 d25f20a3e74f1b5e
 seed-127 anthropic 1978 0d761ab7f22e1caa
-seed-127 openai-chat 1872 4da71ff29a4bf426
+seed-127 openai-chat 1876 1364410483a521db
 seed-127 openai-responses 1742 997a22e8ace4d8e6
 seed-128 anthropic 555 952ab4ccfdd1eb70
 seed-128 openai-chat 525 745d5f768b9fcbd7
@@ -434,7 +434,7 @@ seed-140 anthropic 575 cf42b3a480eed7b4
 seed-140 openai-chat 634 d11ddade5d4d89d6
 seed-140 openai-responses 613 5dfe4f89283327ed
 seed-141 anthropic 3088 d112c2c0c914dc9b
-seed-141 openai-chat 2610 ad7d59fd5b48f586
+seed-141 openai-chat 2613 333d7e934e63174c
 seed-141 openai-responses 2676 1bedcb08a7909b07
 seed-142 anthropic 222 d14342a7604f758a
 seed-142 openai-chat 283 9ba51220ecfdb2fb
@@ -446,7 +446,7 @@ seed-144 anthropic 1066 85daa92bb84f6496
 seed-144 openai-chat 1178 b75a0196c640f404
 seed-144 openai-responses 1096 e1a4eac1a1b2828e
 seed-145 anthropic 3508 e57ef8c77f451f69
-seed-145 openai-chat 3264 1e8a4c9c60a464cb
+seed-145 openai-chat 3273 159b4ef39fae7e25
 seed-145 openai-responses 3327 63f2cd5ef36be66b
 seed-146 anthropic 1325 2059f6d6a05f78ec
 seed-146 openai-chat 1172 e57182cee59fc277
@@ -476,7 +476,7 @@ seed-154 anthropic 1717 7cb317af15b2b0a5
 seed-154 openai-chat 1751 09947144d160a5c1
 seed-154 openai-responses 1804 294eb1da7b3a9fc4
 seed-155 anthropic 1552 67367bb6e2242520
-seed-155 openai-chat 1384 82a82ddd8cd49af5
+seed-155 openai-chat 1387 0221a1d9b51e54a2
 seed-155 openai-responses 1298 00e139774ffc924e
 seed-156 anthropic 2205 62cb48b457825230
 seed-156 openai-chat 2417 5d5ec26ae4f8739f
@@ -488,5 +488,5 @@ seed-158 anthropic 295 f201818601335216
 seed-158 openai-chat 297 0a9be48f3db0f283
 seed-158 openai-responses 324 09b11b555af9d711
 seed-159 anthropic 2769 a03125a96300dca4
-seed-159 openai-chat 2516 979024da7d517dc2
+seed-159 openai-chat 2519 c4b59162f10c01a8
 seed-159 openai-responses 2396 b56d6e9ed9106dda

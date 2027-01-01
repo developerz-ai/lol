@@ -199,12 +199,11 @@ private:
             for (const auto& part : m.parts) {
                 if (const auto* call = std::get_if<ToolCall>(&part)) {
                     out_.begin_object()
-                        .member("id", ids_.call(call->id, !claude_))
+                        .member("id", ids_.call(*call, !claude_))
                         .member("type", "function");
                     out_.key("function").begin_object();
                     out_.member("name", detail::tool_name(call->name, spare_));
                     detail::write_arguments(out_, *call).end_object().end_object();
-                    names_.emplace_back(call->id, call->name);
                 }
             }
             out_.end_array();
@@ -275,14 +274,14 @@ private:
     void append_tool_results(const Message& m) {
         for (const auto& part : m.parts) {
             if (const auto* r = std::get_if<ToolResult>(&part)) {
-                out_.begin_object().member("role", "tool");
-                out_.member("tool_call_id", ids_.result(r->call_id));
+                const auto call = ids_.result(r->call_id);
+                out_.begin_object().member("role", "tool").member("tool_call_id", call.sent);
                 out_.key("content");
                 const auto begin = out_.size();
                 out_.string(r->content);
                 note_content(begin);
                 if (q_.tool_result_name) {
-                    out_.member("name", detail::tool_name(name_of(r->call_id), spare_));
+                    out_.member("name", detail::tool_name(call.tool, spare_));
                 }
                 out_.end_object();
             } else if (const auto* img = std::get_if<Image>(&part)) {
@@ -356,14 +355,6 @@ private:
         }
     }
 
-    // The newest call of that id: a result follows its call closely, and some servers number the
-    // calls of each reply from 0.
-    std::string_view name_of(std::string_view call_id) const {
-        const auto newest = names_ | std::views::reverse;
-        const auto it = std::ranges::find(newest, call_id, &Call::first);
-        return it != newest.end() ? it->second : std::string_view{};
-    }
-
     void add_tools() {
         if (request_.tools.empty()) {
             if (q_.tools_with_tool_history && detail::has_tool_history(request_)) {
@@ -422,15 +413,12 @@ private:
         }
     }
 
-    using Call = std::pair<std::string_view, std::string_view>; // its id, its tool's name
-
     const Endpoint& endpoint_;
     const Request& request_;
     const Quirks& q_;
     bool claude_;
     json::Writer out_;
     detail::CallIds ids_{};
-    std::vector<Call> names_{};
     std::string spare_{}; // detail::tool_name()'s
     std::vector<const Image*> pending_images_{};
     Content newest_{};
@@ -568,7 +556,7 @@ private:
             }
         }
         if (const auto* error = json::object_at(choice, "error")) { // OpenRouter, mid-reply
-            out.on_event(ProviderError{detail::status_of_error(*error),
+            out.on_event(ProviderError{detail::status_in_stream(*error),
                                        json::serialized(boost::json::object{{"error", *error}})});
             return;
         }
@@ -650,18 +638,22 @@ private:
         auto it = std::ranges::find(newest, index, &Call::index).base();
         // Some give every call of a reply one id. A new index that names a tool is a call of its
         // own then, and one that names none goes on with the call of that id.
-        const auto same_id =
-            said_id.empty() ? calls_.begin() : std::ranges::find(newest, said_id, &Call::id).base();
+        const auto same_id = said_id.empty()
+                                 ? calls_.begin()
+                                 : std::ranges::find(newest, said_id, &Call::said_id).base();
         if (it == calls_.begin() && name.empty()) {
             it = same_id;
         }
-        if (it == calls_.begin() ||
-            (!said_id.empty() && std::prev(it)->named && std::prev(it)->id != said_id)) {
-            const bool named = !said_id.empty() && same_id == calls_.begin();
+        if (it == calls_.begin() || (!said_id.empty() && !std::prev(it)->said_id.empty() &&
+                                     std::prev(it)->said_id != said_id)) {
+            const bool taken = said_id.empty() || same_id != calls_.begin();
             calls_.push_back(
-                {index, named ? std::string{said_id} : detail::synthetic_call_id(), false, named});
+                {.index = index, .id = taken ? detail::synthetic_call_id() : std::string{said_id}});
             it = calls_.end();
             out.on_event(ToolCallStart{calls_.back().id, name});
+        }
+        if (!said_id.empty()) {
+            std::prev(it)->said_id = said_id;
         }
         const auto& id = std::prev(it)->id;
         if (fn == nullptr) {
@@ -688,9 +680,9 @@ private:
 
     struct Call {
         std::int64_t index{};
-        std::string id{};
-        bool closed{};
-        bool named{}; // the id is the server's, and this call's alone: not made up here
+        std::string id{};      // in this reply's events: the server's, or one made up here
+        std::string said_id{}; // the server's, as soon as it says one; others may have it too
+        bool closed = false;
     };
 
     std::string refusal_{}; // the model's own words for no

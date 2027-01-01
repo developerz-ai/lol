@@ -1202,6 +1202,51 @@ TEST_CASE("a login in a URL is in nothing that is said of it by way of Chrome",
     }));
 }
 
+TEST_CASE("a download that may have been cut short is an error and no file, a page is read",
+          "[tools][web][fetch]") {
+    // Half a PDF was saved as if it were the whole one: its server closed TLS without a word.
+    const auto pdf = "%PDF-1.7\n1 0 obj\n";
+    const auto zip = std::string("PK\x03\x04\0\0\0", 7);
+
+    struct Case {
+        const char* type;
+        std::string body;
+        bool raw = false;
+        bool read = false;
+    };
+
+    const auto c = GENERATE_REF(Case{.type = "application/pdf", .body = pdf},
+                                Case{.type = "text/plain", .body = pdf},
+                                Case{.type = "application/pdf", .body = pdf, .raw = true},
+                                Case{.type = "image/png", .body = "\x89PNG\r\n"},
+                                Case{.type = "image/svg+xml", .body = "<svg>", .raw = true},
+                                Case{.type = "application/zip", .body = zip},
+                                Case{.type = "application/zip", .body = "no zero in it yet"},
+                                Case{.type = "text/plain", .body = zip},
+                                Case{.type = "", .body = zip, .raw = true},
+                                Case{.type = "text/html", .body = "<p>half", .raw = true},
+                                Case{.type = "text/html", .body = "<p>all of it", .read = true},
+                                Case{.type = "", .body = "all of it", .read = true},
+                                Case{.type = "application/json", .body = "[1]", .read = true});
+    CAPTURE(c.type, c.body, c.raw);
+    Fixture f;
+    auto answer = test::response(200, c.body, {{"Content-Type", c.type}});
+    answer.maybe_cut = true;
+    f.http.on("https://a.example/f", answer);
+    auto args = urls({"https://a.example/f"});
+    args["raw"] = c.raw;
+    const auto r = f.fetch(args);
+    INFO(r.content);
+    CHECK(r.is_error == !c.read);
+    CHECK(r.content.contains("\nsaved: ") == c.read);
+    if (!c.read) {
+        CHECK(r.content.starts_with("## https://a.example/f\nerror: "));
+        CHECK(r.content.contains(std::format("{} bytes", c.body.size())));
+        const auto kept = f.h.dir / "tmp/lol/web";
+        CHECK((!std::filesystem::exists(kept) || std::filesystem::is_empty(kept)));
+    }
+}
+
 TEST_CASE("a page that never ends is given up, and said to be a stream", "[tools][web][fetch]") {
     // A keep-alive now and then kept the transport's own silence limit from ending it: for ever.
     const auto said = [](std::string body) {

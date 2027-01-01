@@ -539,8 +539,20 @@ std::vector<std::string> calls_gone(const provider::Messages& was, const provide
         const auto [from, to] = all.equal_range(id);
         return std::any_of(from, to, [&](const auto& entry) { return same(entry.second); });
     };
-    std::set<std::string_view> gone;
-    std::map<std::string_view, const provider::ToolCall*> asked; // of `was`
+    std::set<std::string> gone;
+    // With what `call` carried, which a later call of that id did not.
+    const auto goes = [&gone](std::string_view id, const provider::ToolCall* call) {
+        gone.emplace(id);
+        if (call == nullptr || !is_batch(call->name)) {
+            return;
+        }
+        if (auto opened = open_batch(*call)) {
+            for (auto& inner : *opened) {
+                gone.insert(std::move(inner.id));
+            }
+        }
+    };
+    std::map<std::string_view, const provider::ToolCall*> asked; // of `was`, as far as it was read
     for (const auto& message : was) {
         for (const auto& part : message.parts) {
             if (const auto* call = std::get_if<provider::ToolCall>(&part)) {
@@ -548,32 +560,22 @@ std::vector<std::string> calls_gone(const provider::Messages& was, const provide
                 if (!both.contains(&message) && !among(calls, call->id, [&](const auto* other) {
                         return same_call(*call, *other);
                     })) {
-                    gone.insert(call->id);
+                    goes(call->id, call);
                 }
             } else if (const auto* result = std::get_if<provider::ToolResult>(&part);
                        result != nullptr && !both.contains(&message)) {
-                const auto answered = asked.find(result->call_id);
-                if (held_words(answered == asked.end() ? nullptr : answered->second, *result) &&
+                const auto at = asked.find(result->call_id);
+                const auto* const answered = at == asked.end() ? nullptr : at->second;
+                if (held_words(answered, *result) &&
                     !among(results, result->call_id, [&](std::string_view text) {
                         return text == result->content || says_it_again(result->content, text);
                     })) {
-                    gone.insert(result->call_id);
+                    goes(result->call_id, answered);
                 }
             }
         }
     }
-    std::vector<std::string> out;
-    for (const auto id : gone) {
-        out.emplace_back(id);
-        const auto call = asked.find(id);
-        if (call == asked.end() || !is_batch(call->second->name)) {
-            continue;
-        }
-        if (const auto opened = open_batch(*call->second)) {
-            std::ranges::transform(*opened, std::back_inserter(out), &provider::ToolCall::id);
-        }
-    }
-    return out;
+    return {gone.begin(), gone.end()};
 }
 
 std::int64_t elide_superseded_reads(provider::Messages& history,
