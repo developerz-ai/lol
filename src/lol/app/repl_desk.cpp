@@ -736,6 +736,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     }
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
+        session_.keep_report(why);
         if (why.empty()) {
             out_.show_all({outcome.interrupted ? "stopped" : "stopped before it started"});
         } else {

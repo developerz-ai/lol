@@ -734,8 +734,8 @@ TEST_CASE("catalog: a price that depends on who answers is not filled in from el
 
 TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider][catalog]") {
     // Failure first: it did not say that a price varies, and its made-up one let --max-cost run;
-    // a v3 one does not say whose accounts serve a model.
-    const std::string version = GENERATE("catalog:v2", "catalog:v3");
+    // a v3 one does not say whose accounts serve a model, a v5 one not what it costs at which hour.
+    const std::string version = GENERATE("catalog:v2", "catalog:v3", "catalog:v5");
     FakeTransport t;
     MemoryKv kv;
     FakeClock clock;

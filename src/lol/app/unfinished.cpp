@@ -2,6 +2,7 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/app/redact.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
 
@@ -16,6 +17,7 @@
 #include <format>
 #include <iterator>
 #include <utility>
+#include <variant>
 
 namespace lol::app {
 
@@ -465,9 +467,13 @@ std::string call_line(const provider::ToolCall& call, const config::Scrubber& sc
     if (std::ranges::contains(kChangeNothing, call.name)) {
         return {};
     }
-    // Scrubbed before the cut: half a key is no longer one the scrubber knows.
-    return agent::opening(
-        scrubber.scrub(std::format("{} {}", call.name, json::serialize(call.args))), kMost);
+    // Scrubbed before it is JSON, where a tab or a line break in a key is two other characters, and
+    // before the cut, as half a key is no longer one the scrubber knows.
+    provider::Message of_call;
+    of_call.parts.emplace_back(call);
+    const auto safe = scrub_message(std::move(of_call), scrubber);
+    const auto& shown = std::get<provider::ToolCall>(safe.parts.front());
+    return agent::opening(std::format("{} {}", shown.name, json::serialize(shown.args)), kMost);
 }
 
 namespace {

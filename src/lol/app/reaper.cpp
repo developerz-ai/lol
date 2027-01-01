@@ -7,7 +7,7 @@
 
 #include <algorithm>
 #include <csignal>
-#include <cstddef>
+#include <iterator>
 #include <set>
 #include <thread>
 #include <utility>
@@ -17,24 +17,49 @@ namespace lol::app {
 
 namespace {
 
-// Ends process groups, all at once: how long it takes, and how old the look is that found them
-// ours, does not grow with how many there are. Returns those that are still there.
-std::vector<pid_t> end_groups(std::vector<pid_t> groups, std::chrono::milliseconds grace) {
-    const auto send = [&groups](int signal) {
-        std::erase_if(groups, [signal](pid_t pgid) {
-            // Never lol's own group (0) or every process (1). Gone (ESRCH), or no longer a group
-            // lol may signal (EPERM: another user's, which no lol of ours started).
-            return pgid <= 1 || ::kill(-pgid, signal) != 0;
-        });
-    };
-    send(SIGTERM);
-    groups = running_after(std::move(groups), grace);
-    send(SIGKILL);
-    return running_after(std::move(groups), std::chrono::seconds{1});
-}
-
 constexpr auto kPoll = std::chrono::milliseconds{20};
 constexpr int kLookEvery = 5; // polls: a look at who runs costs more than a signal
+
+// The groups that still run of what `leaders` led: each one's own, and those that were made in its
+// session (`timeout` makes one). None that lol may not signal: another user's, which no lol of ours
+// started. A leader of whom nothing runs is dropped: nobody gets into a session from outside, so it
+// is over, and its number may be a stranger's soon.
+std::vector<pid_t> left_of(std::vector<pid_t>& leaders) {
+    std::set<pid_t> out;
+    std::erase_if(leaders, [&out](pid_t leader) {
+        auto groups = os::groups_of_session(leader);
+        if (os::group_runs(leader)) {
+            groups.insert(leader);
+        }
+        // Never lol's own group (0) or every process (1).
+        std::erase_if(groups, [](pid_t pgid) { return pgid <= 1 || ::kill(-pgid, 0) != 0; });
+        const bool over = groups.empty();
+        out.merge(groups);
+        return over;
+    });
+    return {out.begin(), out.end()};
+}
+
+// Sends `signal` to all of it at once, and waits up to `limit` for its end: how long it takes does
+// not grow with how many there are. Looks again meanwhile, as what is asked to end may first start
+// another in a group of its own. `leaders` are then those of whom something still runs.
+void end_all(std::vector<pid_t>& leaders, int signal, std::chrono::milliseconds limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    std::set<pid_t> told; // once: many a server takes a second SIGTERM for "at once"
+    for (auto left = left_of(leaders); !left.empty(); left = left_of(leaders)) {
+        for (const pid_t pgid : left) {
+            if (told.insert(pgid).second) {
+                (void)::kill(-pgid, signal);
+            }
+        }
+        const auto rest = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (rest.count() <= 0) {
+            return;
+        }
+        (void)running_after(std::move(left), std::min(rest, kPoll * kLookEvery));
+    }
+}
 
 } // namespace
 
@@ -64,19 +89,12 @@ std::expected<void, std::string> reap_orphans(store::Db& db, std::chrono::millis
     if (!orphans) {
         return std::unexpected(orphans.error().message);
     }
-    // Each with the groups its processes made in its session (`timeout` makes one).
-    std::vector<std::set<pid_t>> of_orphan;
-    std::set<pid_t> groups;
+    std::vector<pid_t> leaders;
+    std::ranges::transform(*orphans, std::back_inserter(leaders), &store::procs::Proc::pgid);
+    end_all(leaders, SIGTERM, grace);
+    end_all(leaders, SIGKILL, std::chrono::seconds{1});
     for (const auto& p : *orphans) {
-        auto& its = of_orphan.emplace_back(os::groups_of_session(p.pgid));
-        its.insert(p.pgid);
-        groups.insert(its.begin(), its.end());
-    }
-    const auto left = end_groups({groups.begin(), groups.end()}, grace);
-    for (std::size_t i = 0; i < orphans->size(); ++i) {
-        const auto& p = (*orphans)[i];
-        const auto& its = of_orphan[i];
-        if (std::ranges::any_of(left, [&its](pid_t group) { return its.contains(group); })) {
+        if (std::ranges::contains(leaders, p.pgid)) {
             log::warn("reap: group {} ({}) survived SIGKILL", p.pgid, p.cmd);
             continue; // keep the row: the next start tries again
         }

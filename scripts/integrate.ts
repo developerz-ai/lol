@@ -267,13 +267,13 @@ if (import.meta.main) {
     // PR numbers (or none given: every open PR) are read through gh; branch names are not.
     if (args.positional.length === 0 || args.positional.some((t) => /^#?\d+$/.test(t)))
       needGh('bin/integrate');
-    const build = await buildCommand(run, process.env);
     const root = join(import.meta.dir, '..');
     const targets = args.positional.length > 0 ? args.positional : await openPrs(run, root);
     if (targets.length === 0) {
       process.stdout.write('bin/integrate: no open pull requests, nothing to integrate\n');
       return EXIT.ok;
     }
+    const build = await buildCommand(run, process.env);
     const code = await integrate({
       root,
       targets,

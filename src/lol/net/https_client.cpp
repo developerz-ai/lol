@@ -265,6 +265,7 @@ struct Connection {
     asio::execution_context* owner;          // the io_context whose services run this socket
     std::string host;                        // for the TLS session cache
     std::shared_ptr<ssl::context> trusted{}; // what the transport below began with
+    std::size_t trust_age = 0;               // ClientCore::trust_age, then
     Transport transport;
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body;    // allocated on first body read
@@ -614,6 +615,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     };
 
     std::array<Made, kRoots.size()> contexts;
+    // One more each time the files were read again: what the ones before vouched for, a TLS session
+    // or a resting connection, goes with them. They may lack that CA on purpose now.
+    std::size_t trust_age = 0;
     std::shared_ptr<Answer<Keychain>> keychain; // asked once: null until then
     Clock::time_point keychain_until;           // what is vouched for waits no longer for it
     bool warned = false;                        // warn_once
@@ -643,6 +647,11 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     void collect_stale(std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
+
+    // Whether what is trusted now vouches for `conn`, too. Under `mutex`.
+    [[nodiscard]] bool still_trusted(Connection& conn) const {
+        return conn.tls() == nullptr || conn.trust_age == trust_age;
+    }
 
     // Whether the end of a body is worth a wait (ClientOptions::end_wait) on connections of `key`.
     bool ends_bodies(const std::string& key) {
@@ -996,6 +1005,9 @@ void ClientCore::remember_session(Connection& conn) {
         return; // out of memory: the next connect does a full handshake
     }
     const std::scoped_lock lock(mutex);
+    if (!still_trusted(conn)) {
+        return;
+    }
     if (sessions.size() >= kMaxCachedSessions && !sessions.contains(conn.host)) {
         sessions.erase(sessions.begin()); // bounded: a full handshake is the only cost
     }
@@ -1075,11 +1087,15 @@ void ClientCore::keep(std::unique_ptr<Connection> conn) {
     std::vector<std::unique_ptr<Connection>> stale;
     {
         const std::scoped_lock lock(mutex);
-        auto& idle = pool[conn->key];
-        idle.push_back(std::move(conn));
-        if (idle.size() > options.max_idle_per_host) {
-            stale.push_back(std::move(idle.front()));
-            idle.pop_front();
+        if (still_trusted(*conn)) {
+            auto& idle = pool[conn->key];
+            idle.push_back(std::move(conn));
+            if (idle.size() > options.max_idle_per_host) {
+                stale.push_back(std::move(idle.front()));
+                idle.pop_front();
+            }
+        } else {
+            stale.push_back(std::move(conn));
         }
         collect_stale(stale);
     }
@@ -1466,15 +1482,29 @@ ClientCore::trust(Roots roots) {
     // Reading files and parsing them holds up nobody else either. Two that ask at once may both
     // build it: the first one stored stays.
     auto context = make_context(roots, options, adds);
-    const std::scoped_lock lock(mutex);
-    if (!made.context || made.files != files) {
-        // One that cannot be read now, half written perhaps, takes no trust away.
-        if (context || !made.context || !*made.context) {
-            made.context = std::make_shared<Context>(std::move(context));
+    std::vector<std::unique_ptr<Connection>> stale;
+    std::expected<std::shared_ptr<ssl::context>, Error> out;
+    {
+        const std::scoped_lock lock(mutex);
+        if (!made.context || made.files != files) {
+            // One that cannot be read now, half written perhaps, takes no trust away.
+            if (context || !made.context || !*made.context) {
+                if (made.context) {
+                    ++trust_age;
+                    sessions.clear();
+                    for (auto& [key, idle] : pool) {
+                        std::ranges::move(idle, std::back_inserter(stale));
+                    }
+                    pool.clear();
+                }
+                made.context = std::make_shared<Context>(std::move(context));
+            }
+            made.files = files;
         }
-        made.files = files;
+        out = stored(made);
     }
-    co_return stored(made);
+    discard(stale);
+    co_return out;
 }
 
 // `refused` is the server's chain when `trusted` does not vouch for it. Another set may: that takes
@@ -1494,7 +1524,13 @@ asio::awaitable<std::expected<void, Error>> ClientCore::handshake(
     }
     {
         const std::scoped_lock lock(mutex);
-        if (auto it = sessions.find(url.host); it != sessions.end()) {
+        // Read again since it was handed out: then it is none of this age.
+        const bool current = std::ranges::any_of(contexts, [&conn](const Made& made) {
+            return made.context && *made.context && **made.context &&
+                   &***made.context == conn.trusted.get();
+        });
+        conn.trust_age = current ? trust_age : trust_age - 1;
+        if (auto it = sessions.find(url.host); current && it != sessions.end()) {
             // A copy of its own: a handshake writes to the session it resumes, and other
             // connections may be resuming this one on other threads.
             if (const SessionPtr own(SSL_SESSION_dup(it->second.get())); own) {

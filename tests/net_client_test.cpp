@@ -255,6 +255,52 @@ TEST_CASE("client: certificates that changed on the disk are read again", "[net]
     CHECK(asks().has_value());
 }
 
+TEST_CASE("client: a CA that is taken away takes its sessions and connections along",
+          "[net][client][tls]") {
+    // Failure first: the next connection resumed a session from before, which shows no certificate,
+    // and a resting one asked for none.
+    const auto ca = TestCa::generate();
+    const auto other = TestCa::generate();
+    const bool rests = GENERATE(false, true);
+    const bool in_use = GENERATE(false, true); // as the files change, and given back after it
+    CAPTURE(rests, in_use);
+    const std::string_view close = rests ? "" : "Connection: close\r\n";
+    const FakeServer server([close](const Received&) { return ok("ok", std::string{close}); }, &ca);
+    const FakeServer others([](const Received&) { return ok("ok", "Connection: close\r\n"); },
+                            &other);
+    const TempDir dir;
+    const auto file = dir.path() / "bundle.pem";
+    const auto becomes = [&file](const TestCa& trusted, std::string_view more = "") {
+        std::ofstream(file) << trusted.ca_pem << more;
+    };
+    becomes(ca);
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = file.string()});
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().tls_resumed == (rests ? 0 : 1)); // nothing changed: it is used
+    auto open = std::optional(run(ioc, client.open({.url = server.url()})));
+    REQUIRE(open->has_value());
+    const auto give_back = [&] {
+        CHECK(run(ioc, (*open)->read()).has_value());
+        CHECK(run(ioc, (*open)->read()).has_value()); // its end
+        open.reset();
+    };
+    if (!in_use) {
+        give_back();
+    }
+
+    becomes(other, "\n"); // of another size, too
+    // Reads the files again. Of another name, as a session is kept by the host's.
+    REQUIRE(run(ioc, client.request({.url = others.url("/", "localhost")})).has_value());
+    if (in_use) {
+        give_back();
+    }
+    const auto refused = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
+}
+
 TEST_CASE("client: a trusted certificate for another host is rejected", "[net][client][tls]") {
     const auto ca = TestCa::generate("DNS:api.example.com");
     const FakeServer server([](const Received&) { return ok(); }, &ca);

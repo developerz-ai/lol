@@ -248,7 +248,9 @@ public:
     void kill_all() noexcept;
 
 private:
-    [[nodiscard]] std::size_t live() const; // under mutex_
+    // Those that count for the cap: one that waits in the queue of an external `heavy` takes no
+    // place from a server. Under mutex_.
+    [[nodiscard]] std::size_t live() const;
 
     struct Entry {
         std::shared_ptr<Job> job;

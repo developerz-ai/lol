@@ -561,8 +561,9 @@ TaskTable::Place::~Place() {
 }
 
 std::size_t TaskTable::live() const {
-    return static_cast<std::size_t>(
-        std::ranges::count_if(tasks_, [](const auto& kv) { return !kv.second.job->settled(); }));
+    return static_cast<std::size_t>(std::ranges::count_if(tasks_, [](const auto& kv) {
+        return !kv.second.job->settled() && kv.second.job->begun();
+    }));
 }
 
 std::expected<TaskTable::Place, std::string> TaskTable::reserve() {
@@ -663,7 +664,8 @@ std::string TaskTable::output_of(const std::string& id) const {
 
 std::size_t TaskTable::running() const {
     const std::scoped_lock lock(mutex_);
-    return live();
+    return static_cast<std::size_t>(
+        std::ranges::count_if(tasks_, [](const auto& kv) { return !kv.second.job->settled(); }));
 }
 
 void TaskTable::kill_all() noexcept {

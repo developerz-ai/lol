@@ -188,7 +188,9 @@ public:
     [[nodiscard]] std::optional<LastReport> last_report() const;
     // Keeps that for the next lol: a run or a message is over, `measured` is what the screen shows
     // below its report, `width` how wide.
-    void keep_report(std::string report, ui::Report measured, std::size_t width);
+    // Without `measured`: nothing ran, and `report` says why.
+    void
+    keep_report(std::string report, std::optional<ui::Report> measured = {}, std::size_t width = 0);
 
     // `waker` is called (any thread) when a background command, a `pr` wait or a subagent has
     // something for main and no run is in flight to hear it. run_wake() is the turn that hears

@@ -517,14 +517,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh trusts the key it was signed with
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
           PREV: ${{ needs.preflight.outputs.latest }}
         run: |
           image=$(sh ci/pull-image.sh "${{ matrix.image }}")
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV -e GITHUB_TOKEN "$image" sh -euc '
+          git show "$PREV:install.sh" > "$RUNNER_TEMP/previous.sh"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/previous.sh:/previous.sh:ro" -e TAG="$GITHUB_REF_NAME" -e PREV -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
             # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
@@ -541,7 +542,7 @@ jobs:
             # --pre: it is the newest release, and not yet the latest.
             "$lol" update --pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
-            HOME=/tmp/prev LOL_VERSION="$PREV" sh /src/install.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
+            HOME=/tmp/prev LOL_VERSION="$PREV" sh /previous.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
             old=/tmp/prev/.local/bin/lol
             test "$("$old" -v)" = "lol ${PREV#v}"
             HOME=/tmp/prev "$old" update --pre
@@ -562,7 +563,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh trusts the key it was signed with
       - name: install.sh + lol update on ${{ matrix.runner }}, and from the previous release
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit

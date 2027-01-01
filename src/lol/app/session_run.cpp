@@ -1160,6 +1160,9 @@ Outcome Session::run(Work work) {
     std::optional<Outcome> refused;
     {
         const std::scoped_lock lock(agent_mutex_);
+        if (!work.wake) { // the report of the line before is not this one's, however this one ends
+            last_.reset();
+        }
         if (closing_) {
             refused = Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
         } else if (over_budget_) {

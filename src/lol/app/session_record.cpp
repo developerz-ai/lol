@@ -638,17 +638,24 @@ std::optional<LastReport> Session::last_report() const {
     return last_;
 }
 
-void Session::keep_report(std::string report, ui::Report measured, std::size_t width) {
+void Session::keep_report(std::string report,
+                          std::optional<ui::Report> measured,
+                          std::size_t width) {
     if (unfinished()) {
         return; // what it is waiting for is said then
     }
-    measured.running.reset(); // true of this lol alone
-    measured = app::scrubbed(std::move(measured),
-                             [this](std::string_view text) { return scrubber_->scrub(text); });
+    LastReport last{.report = scrubber_->scrub(std::move(report))};
+    if (measured) {
+        measured->running.reset(); // true of this lol alone
+        last.rows = ui::render_report(
+            app::scrubbed(std::move(*measured),
+                          [this](std::string_view text) { return scrubber_->scrub(text); }),
+            width,
+            ui::Style{});
+    }
     {
         const std::scoped_lock lock(agent_mutex_);
-        last_ = LastReport{.report = scrubber_->scrub(std::move(report)),
-                           .rows = ui::render_report(measured, width, ui::Style{})};
+        last_ = std::move(last);
     }
     if (end_saved_) { // else it goes with the end, into the next save
         save_work();

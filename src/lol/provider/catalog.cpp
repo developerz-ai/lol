@@ -495,10 +495,11 @@ bool says_too_long(std::string_view said) {
            window_in(text);
 }
 
-// v5: a v4 list lacks the levels a model thinks at and what only a gateway's catalog names (v3:
-// whose accounts serve a model), so it is simply not read and is fetched again.
+// v6: a v5 list lacks the prices that hold at some hours (v4: the levels a model thinks at and what
+// only a gateway's catalog names; v3: whose accounts serve a model), so it is simply not read and
+// is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:v5:{}:{}:{}",
+    return std::format("catalog:v6:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));

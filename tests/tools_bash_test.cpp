@@ -186,6 +186,13 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
         return r.content.substr(0, r.content.find(' ')) + r.content.substr(r.content.find('\n'));
     };
     CHECK(output_of("./check.sh 2>&1 | tail -1") == "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
+    put(h.dir, "test.sh", "echo one; echo two; exit 3\n");
+    CHECK(output_of("bash -euo pipefail test.sh | tail -1") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
+    std::filesystem::permissions(put(h.dir, "python3", "#!/bin/sh\necho one\necho two\nexit 3\n"),
+                                 std::filesystem::perms::owner_all);
+    CHECK(output_of("PATH=.:$PATH; python3 -O tests/run.py | tail -1") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("cd . && IFS=, && ./check.sh | tail -1 | cat") ==
           "exit=0\ntwo\n[exit codes of the pipe: 3 0 0]");
     CHECK(output_of("./check.sh | tail -1; exit 4") ==
@@ -493,19 +500,28 @@ TEST_CASE("leftover processes in the command's group are stopped when it exits",
 TEST_CASE("a leftover that makes a group of its own only after the command has exited is stopped",
           "[tools][bash]") {
     // `timeout 600 npm run dev & echo started`: the shell was gone before `timeout` ran, and the
-    // server outlived the call, then lol.
+    // server outlived the call, then lol. Here the one that makes the group says that it runs,
+    // waits for the shell's end, is deaf to the SIGTERM that comes then, and leaves once it is
+    // made.
     lol::test::ToolHarness h;
+    h.services.bash.kill_grace = std::chrono::seconds(2);
     const auto late = h.dir / "late";
+    std::filesystem::permissions(put(h.dir,
+                                     "late.sh",
+                                     "#!/bin/bash\ntrap '' TERM\necho pid=$$ >late\necho >runs\n"
+                                     "while kill -0 \"$1\" 2>/dev/null; do :; done\n"
+                                     "set -m\nsleep 30 &\necho pid=$! >>late\n"),
+                                 std::filesystem::perms::owner_all);
     const auto r = h.call(bash_tool(),
-                          cmd(std::format("(sleep 0.05; set -m; sleep 30 & echo pid=$! > '{}') & "
-                                          "echo started",
-                                          late.string())));
+                          cmd("mkfifo runs; ./late.sh $$ >/dev/null 2>&1 & read -r _ <runs; "
+                              "echo started"));
     INFO(r.content);
     CHECK(r.content.contains("started"));
     std::ifstream in(late);
     const std::string said{std::istreambuf_iterator<char>(in), {}};
-    INFO(said); // empty: it was stopped before it got that far
+    INFO(said);
     const auto left = pids_in(said);
+    CHECK(left.size() == 2); // the one that made the group, and who is in it
     const bool dead = all_dead(left);
     CHECK(dead);
     for (const auto pid : left) {
@@ -1200,6 +1216,35 @@ TEST_CASE("a background command that waits for a heavy slot takes no place from 
         CHECK(call->result.get().content.starts_with("not started: 16 background tasks are "));
     }
     CHECK(h.tasks.running() == 16);
+}
+
+TEST_CASE("builds that wait behind an external heavy take no place from a server",
+          "[tools][bash][concurrency]") {
+    // Failure first: sixteen of them, none begun, and a dev server was refused.
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    put_script(bin, "heavy", std::format("read -r _ < '{}'", gate.path()));
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    const auto starts = [&h](std::string command) {
+        auto args = cmd(std::move(command));
+        args["background"] = true;
+        const auto r = h.call(bash_tool(), args);
+        INFO(r.content);
+        return r.content.starts_with("task bg_");
+    };
+    for (int i = 0; i < 16; ++i) {
+        REQUIRE(starts("./build.sh"));
+    }
+    CHECK(h.tasks.running() == 16); // an exit ends them all
+    for (int i = 0; i < 16; ++i) {
+        CHECK(starts("sleep 30"));
+    }
+    CHECK_FALSE(starts("sleep 30"));
 }
 
 TEST_CASE("the user is told which command waits for a heavy slot, and when that is over",
@@ -2586,7 +2631,19 @@ TEST_CASE("heavy: the test runners of other languages, and a repo's own, are see
                               "nx run-many -t test",
                               "cargo nextest run",
                               "bash test.sh",
-                              "bash -e ./test.sh"}) {
+                              "bash -e ./test.sh",
+                              // Switches: each took the script's name for its value.
+                              "python3 -O tests/run.py",
+                              "python3 -I tests/run.py",
+                              "python3 -Bm pytest",
+                              "python3 -Werror -X dev tests/run.py",
+                              "bash -euo pipefail ./test.sh",
+                              "bash -x -O extglob test.sh",
+                              "ruby -W2 -I lib test/all.rb",
+                              "perl -w -I lib t/../test/run.pl",
+                              "php -d memory_limit=1G vendor/bin/phpunit",
+                              "php -c php.ini artisan test",
+                              "coverage run --source src -m pytest"}) {
         INFO(suite);
         CHECK(weigh(suite, {}) == Weight::heavy);
     }

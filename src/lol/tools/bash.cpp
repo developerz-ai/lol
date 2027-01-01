@@ -80,49 +80,86 @@ bool interprets(std::string_view name) {
            one_of(name, {"node", "ruby", "php", "perl", "tsx", "ts-node"});
 }
 
-// Whether `option` of an interpreter brings the program itself (`bash -lc '…'`, `perl -pe '…'`),
-// leaves none to run (`bash -n a.sh` only reads it), or is node's own test runner.
-bool runs_no_file(std::string_view interpreter, std::string_view option) {
-    const bool letters = !option.starts_with("--");
-    if (option == "-" || (interpreter == "node" && option == "--test")) {
-        return true;
-    }
-    if (is_shell(interpreter)) {
-        return letters && (option.contains('c') || option.contains('n'));
-    }
-    return one_of(option, {"--eval", "--print", "-p"}) ||
-           (letters && !option.starts_with("-I") && !option.starts_with("-r") &&
-            (option.ends_with('c') || option.ends_with('e')));
+// The options of an interpreter that matter to where its program stands. Letters may stand together
+// (`bash -euo pipefail`, `python3 -Bm pytest`); every other one is a switch.
+struct Options {
+    std::string_view own{};    // brings the program itself (`perl -pe '…'`), or runs none
+    std::string_view value{};  // the next word is its value, where none is attached
+    std::string_view rest{};   // all behind it in the word is its value
+    std::string_view script{}; // the next word is the program (`python3 -m pytest`)
+    std::vector<std::string_view> own_words{};
+    std::vector<std::string_view> value_words{};
+};
+
+const Options& options_of(std::string_view interpreter) {
+    static const Options kShell{
+        .own = "cns", .value = "oO", .value_words = {"--rcfile", "--init-file"}};
+    static const Options kPython{
+        .own = "c", .value = "WX", .script = "m", .value_words = {"--check-hash-based-pycs"}};
+    static const Options kRuby{.own = "ec", .value = "IrCE", .rest = "WTFKxi"};
+    static const Options kPerl{.own = "eEc", .value = "I", .rest = "MmCiFxVD"};
+    static const Options kPhp{.own = "rBRESlim", .value = "cdzgt", .script = "f"};
+    static const Options kNode{.own = "epc",
+                               .value = "rCPO",
+                               .own_words = {"--eval", "--print", "--check", "--test"},
+                               .value_words = {"--require",
+                                               "--import",
+                                               "--loader",
+                                               "--experimental-loader",
+                                               "--conditions",
+                                               "--env-file",
+                                               "--tsconfig",
+                                               "--project"}};
+    static const Options kCoverage{.script = "m",
+                                   .value_words = {"--source",
+                                                   "--rcfile",
+                                                   "--omit",
+                                                   "--include",
+                                                   "--concurrency",
+                                                   "--context",
+                                                   "--data-file"}};
+    return is_shell(interpreter)               ? kShell
+           : interpreter.starts_with("python") ? kPython
+           : interpreter == "ruby"             ? kRuby
+           : interpreter == "perl"             ? kPerl
+           : interpreter == "php"              ? kPhp
+           : interpreter == "run"              ? kCoverage // of `coverage run`
+                                               : kNode;
 }
 
 // Where the program stands that the interpreter `w[at]` runs: `tests/run.py` of `python3 -W error
 // tests/run.py`, `pytest` of `python3 -m pytest`. `at` itself when it runs no file.
 std::size_t script_index(const Words& w, std::size_t at) {
-    const auto interpreter = base_of(w[at]);
+    const auto& known = options_of(base_of(w[at]));
+    const auto or_none = [&w, at](std::size_t i) { return i < w.size() ? i : at; };
     for (auto i = at + 1; i < w.size(); ++i) {
         const std::string_view word = w[i];
-        if (word == "-m") {
-            return i + 1 < w.size() ? i + 1 : at;
+        if (word == "-" || std::ranges::contains(known.own_words, word.substr(0, word.find('=')))) {
+            return at;
+        }
+        if (word == "--") {
+            return or_none(i + 1);
         }
         if (!word.starts_with('-')) {
             return word.find_first_of("<>") == std::string_view::npos ? i : at;
         }
-        if (runs_no_file(interpreter, word)) {
-            return at;
+        if (word.starts_with("--")) {
+            i += std::ranges::contains(known.value_words, word) ? 1U : 0U;
+            continue;
         }
-        if (one_of(word,
-                   {"-W",
-                    "-X",
-                    "-I",
-                    "-C",
-                    "-r",
-                    "-o",
-                    "-O",
-                    "--require",
-                    "--import",
-                    "--loader",
-                    "--env-file"})) {
-            ++i; // the option's value
+        for (std::size_t k = 1; k < word.size(); ++k) {
+            const char letter = word[k];
+            const bool last = k + 1 == word.size();
+            if (known.own.contains(letter)) {
+                return at;
+            }
+            if (known.script.contains(letter)) {
+                return last ? or_none(i + 1) : at;
+            }
+            if (known.value.contains(letter) || known.rest.contains(letter)) {
+                i += last && known.value.contains(letter) ? 1U : 0U;
+                break;
+            }
         }
     }
     return at;
@@ -1047,7 +1084,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     }
     argv.push_back(std::move(run));
     std::optional<TaskTable::Place> place;
-    if (background) {
+    if (background && !behind) { // one behind an external `heavy` counts once it has begun
         auto reserved = svc.tasks.reserve();
         if (!reserved) {
             auto full = fail(std::move(reserved.error()));

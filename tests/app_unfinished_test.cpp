@@ -145,6 +145,16 @@ TEST_CASE("unfinished: the calls a kill cut are kept, and named to the model", "
     CHECK(opens.starts_with(R"(bash {"command":"gh pr create\n--body )"));
     CHECK_FALSE(opens.contains("SECRET-KEY-VALUE"));
     CHECK(call("write", {{"content", std::string(100'000, 'x')}}).size() < 1'000);
+    // Failure first: as JSON a tab is a backslash and a letter, so a key that holds one was stored.
+    const lol::config::Scrubber lines(std::vector<std::string>{"FIRST-HALF\tSECOND\nTHIRD-PART"});
+    const auto line = call_line({.id = "1",
+                                 .name = "write",
+                                 .args = {{"content", "k=FIRST-HALF\tSECOND\nTHIRD-PART;"},
+                                          {"more", {{"deep", "FIRST-HALF\tSECOND\nTHIRD-PART"}}}}},
+                                lines);
+    INFO(line);
+    CHECK_FALSE(line.contains("FIRST-HALF"));
+    CHECK_FALSE(line.contains("THIRD-PART"));
 
     WorkState state;
     state.under_way = {opens};

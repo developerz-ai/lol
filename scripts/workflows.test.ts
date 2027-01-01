@@ -1220,6 +1220,16 @@ esac`,
       expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
     expect(jobBody(release, 'publish')).toContain('needs: [old-update, bench]');
     expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
+    // After a change of the key, the installer of now refuses what the old key signed.
+    for (const job of ['verify', 'verify-macos']) {
+      expect(jobBody(release, job)).toContain('fetch-depth: 0');
+    }
+    for (const script of [
+      jobBody(release, 'verify'),
+      readFileSync(join(root, 'ci/verify-macos.sh'), 'utf8'),
+    ]) {
+      expect(script).toContain('git show "$PREV:install.sh" >');
+    }
   });
 
   // Failure first: two tags passed their preflights before either was out, and the `verify` of the
