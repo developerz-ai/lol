@@ -19,6 +19,7 @@
 #include <charconv>
 #include <format>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -66,43 +67,39 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
+constexpr std::string_view kQuoting = "'\"\\";
+
+// The files that a sweep found, by their path without quotes and backslashes: however a shell line
+// or a JSON in a JSON spells a name, what is left of it is the same.
+using OldFiles = std::multimap<std::string, fs::path, std::less<>>;
+
+std::string unquoted(std::string path) {
+    std::erase_if(path, [](char c) { return kQuoting.contains(c); });
+    return path;
+}
+
 // Takes each file out of `old` that `text`, a message as JSON, names behind `dir`; on disk `in`
 // stands in front of that. Where a name ends nobody can tell from a text, as it may hold blanks,
 // quotes and colons. So the text is asked whether it goes on with the whole name of a file that is
 // there. One that another name begins with stays as well, which costs a file, not its loss.
-// `as_word`: as a shell reads it, where quotes and backslashes are no part of the name.
-void spare_named(std::string_view text,
-                 std::string_view dir,
-                 std::string_view in,
-                 bool as_word,
-                 std::set<std::string, std::less<>>& old) {
-    constexpr std::string_view kEscaped = "\"\\/nt"; // in JSON, behind a backslash
-    constexpr std::string_view kMeant = "\"\\/\n\t";
+void spare_named(std::string_view text, std::string_view dir, std::string_view in, OldFiles& old) {
     for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-        auto path = std::format("{}{}", in, dir);
-        bool is_letter = false; // behind a backslash of the shell
+        auto path = unquoted(std::format("{}{}", in, dir));
         for (auto i = at + dir.size(); i < text.size() && text[i] != '"'; ++i) {
             auto c = text[i];
-            if (c == '\\') {
-                const auto which = kEscaped.find(++i < text.size() ? text[i] : '\0');
-                if (which == std::string_view::npos) {
-                    break;
-                }
-                c = kMeant[which];
+            if (c == '\\') { // JSON's
+                c = ++i < text.size() ? text[i] : '\0';
+                c = c == 'n' ? '\n' : c == 't' ? '\t' : c;
             }
-            if (as_word && !is_letter && (c == '\\' || c == '\'' || c == '"')) {
-                is_letter = c == '\\';
+            if (kQuoting.contains(c)) {
                 continue;
             }
-            is_letter = false;
             path += c;
             const auto it = old.lower_bound(path);
-            if (it == old.end() || !it->starts_with(path)) {
+            if (it == old.end() || !it->first.starts_with(path)) {
                 break; // no file goes on like this
             }
-            if (*it == path) {
-                old.erase(it);
-            }
+            old.erase(path);
         }
     }
 }
@@ -126,7 +123,7 @@ struct Old {
         bool old = false;
     };
 
-    std::set<std::string, std::less<>> files{};
+    OldFiles files{};
     std::vector<Dir> dirs{}; // all of them
 };
 
@@ -163,7 +160,7 @@ find_old(const fs::path& root, TimePoint cutoff, const std::stop_token& stop, Ol
             const auto at = touched(it->path());
             old.dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
         } else if (const auto at = touched(it->path()); at && *at < cutoff) {
-            old.files.insert(it->path().string());
+            old.files.emplace(unquoted(it->path().string()), it->path());
         }
     }
     if (ec) {
@@ -173,13 +170,16 @@ find_old(const fs::path& root, TimePoint cutoff, const std::stop_token& stop, Ol
 }
 
 // Deletes the files, then the empty dirs that are as old or that this emptied: a fresh one is a
-// running lol's, which writes into it next. A file that cannot go (a container's, written as root)
-// stops nothing.
-Swept remove_old(Old old) {
+// running lol's, which writes into it next. So is a file that was written since it was found. One
+// that cannot go (a container's, written as root) stops nothing.
+Swept remove_old(Old old, TimePoint cutoff) {
     Swept swept;
     std::error_code ec;
     std::set<fs::path> emptied; // something in it went
-    for (const fs::path file : old.files) {
+    for (const auto& [name, file] : old.files) {
+        if (const auto at = touched(file); at && *at >= cutoff) {
+            continue;
+        }
         fs::remove(file, ec); // gone since the walk is as good
         if (!ec) {
             ++swept.removed;
@@ -418,10 +418,11 @@ Result<std::string> Maintenance::scratch() {
         }
     }
     dirs.push_back(paths_.cache);
+    const TimePoint cutoff = now_() - kScratchAge;
     Old old;
     Result<void> walked{}; // what one of them is ill with keeps the others from nothing
     for (const fs::path& dir : dirs) {
-        if (auto found = find_old(dir, now_() - kScratchAge, stop_, old); !found) {
+        if (auto found = find_old(dir, cutoff, stop_, old); !found) {
             if (stop_.stop_requested()) {
                 return std::unexpected(found.error()); // before anything is deleted
             }
@@ -433,7 +434,7 @@ Result<std::string> Maintenance::scratch() {
     if (auto asked = spare_referenced(dirs, old.files); !asked) {
         return std::unexpected(asked.error());
     }
-    const auto swept = remove_old(std::move(old));
+    const auto swept = remove_old(std::move(old), cutoff);
     if (!walked) {
         return std::unexpected(walked.error());
     }
@@ -522,7 +523,7 @@ Result<std::string> Maintenance::scratchpads() {
 }
 
 Result<void> Maintenance::spare_referenced(const std::vector<fs::path>& dirs,
-                                           std::set<std::string, std::less<>>& old) {
+                                           std::multimap<std::string, fs::path, std::less<>>& old) {
     if (old.empty()) {
         return {};
     }
@@ -541,13 +542,11 @@ Result<void> Maintenance::spare_referenced(const std::vector<fs::path>& dirs,
             const auto own = session.repo_root.empty() ? std::string{} : session.repo_root + "/";
             while (q->executeStep()) {
                 const std::string_view text = q->getColumn(0).getText();
-                for (const bool as_word : {false, true}) {
-                    for (const fs::path& dir : dirs) {
-                        spare_named(text, dir.string() + "/", {}, as_word, old);
-                    }
-                    if (!own.empty()) { // as the model writes them: `cat tmp/lol/notes.md`
-                        spare_named(text, "tmp/lol/", own, as_word, old);
-                    }
+                for (const fs::path& dir : dirs) {
+                    spare_named(text, dir.string(), {}, old);
+                }
+                if (!own.empty()) { // as the model writes them: `cat tmp/lol/notes.md`
+                    spare_named(text, "tmp/lol", own, old);
                 }
             }
         }

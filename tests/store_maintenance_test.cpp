@@ -567,10 +567,15 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     // Nor do quotes end one that stands in the other kind, or behind a backslash.
     says(std::format(R"(cat \"tmp/lol/d{}'s.txt\" 'tmp/lol/e{}\"s.txt')", blanks, blanks));
     says(R"(cat 'tmp/lol/it'\\''s.txt' tmp/lol/\"my own\".txt tmp/lol/one\\ \\(1\\).txt)");
+    says(R"(cat tmp/lol/\"it's\"\\ two.txt \"tmp/lol/it's\"\\ three.txt)");
+    says(R"(cat \"$PWD/tmp/lol\"/five.txt)");
     std::vector<std::string> kept{R"(build\debug.log)",
                                   "d" + blanks + "'s.txt",
                                   "e" + blanks + "\"s.txt",
                                   "it's.txt",
+                                  "it's two.txt",
+                                  "it's three.txt",
+                                  "five.txt",
                                   "my own.txt",
                                   "one (1).txt",
                                   R"(say "hi" twice.txt)",
@@ -598,6 +603,36 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
         CHECK(fs::exists(repo / "tmp" / "lol" / name));
     }
     CHECK_FALSE(fs::exists(other / "tmp" / "lol" / "plan.md"));
+}
+
+TEST_CASE("maintenance: a scratch file written while the sweep reads the messages stays",
+          "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const auto window = SessionLock::acquire(f.paths.locks(), f.session_in(repo)).value();
+
+    struct Written {
+        fs::path file;
+        TimePoint at;
+    } log{.file = repo / "tmp" / "lol" / "build.log", .at = f.clock.at()};
+
+    write_file(log.file, "x");
+    write_file(repo / "tmp" / "lol" / "old.log", "x");
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void* statement, void*) -> int {
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql}.starts_with("WITH RECURSIVE tree")) {
+                const auto& now = *static_cast<Written*>(context);
+                set_mtime(now.file, now.at);
+            }
+            return 0;
+        },
+        &log);
+    CHECK(f.maintenance.scratch().value() == "removed 1 scratch files");
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    CHECK(fs::exists(log.file));
 }
 
 TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills", "[store]") {

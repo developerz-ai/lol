@@ -8,8 +8,8 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
-#include <set>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -88,8 +88,9 @@ private:
     // Whether a lol other than this process holds a session open (or that cannot be told).
     [[nodiscard]] bool another_lol_live();
     // Takes the files out of `old`, found in `dirs`, that an open session's messages name.
-    [[nodiscard]] Result<void> spare_referenced(const std::vector<std::filesystem::path>& dirs,
-                                                std::set<std::string, std::less<>>& old);
+    [[nodiscard]] Result<void>
+    spare_referenced(const std::vector<std::filesystem::path>& dirs,
+                     std::multimap<std::string, std::filesystem::path, std::less<>>& old);
     Db* db_;
     Paths paths_;
 
