@@ -366,7 +366,7 @@ public:
         } else if (type == "content_block_stop") {
             const auto index = json::int_at(*o, "index").value_or(-1);
             if (const auto* tool = tool_at(index)) {
-                out.on_event(ToolCallEnd{*tool});
+                out.on_event(ToolCallEnd{tool->id});
             }
         } else if (type == "message_delta") {
             if (const auto* u = json::object_at(*o, "usage")) {
@@ -403,9 +403,11 @@ private:
         }
         const auto kind = json::string_at(*block, "type");
         if (kind == "text") {
-            out.on_event(TextDelta{json::string_at(*block, "text")});
+            text_ = {};
+            out.on_event(TextDelta{whole(text_, *block, "text", index)});
         } else if (kind == "thinking") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*block, "thinking"),
+            thinking_ = {};
+            out.on_event(ThinkingDelta{.text = whole(thinking_, *block, "thinking", index),
                                        .signature = json::string_at(*block, "signature"),
                                        .block_start = true});
         } else if (kind == "redacted_thinking") {
@@ -415,7 +417,7 @@ private:
         } else if (kind == "tool_use") {
             const auto id = json::string_at(*block, "id");
             const bool own = !id.empty() && !std::ranges::contains(tools_, id, &OpenTool::id);
-            tools_.push_back({index, own ? std::string{id} : detail::synthetic_call_id()});
+            tools_.push_back({index, own ? std::string{id} : detail::synthetic_call_id(), {}});
             out.on_event(ToolCallStart{tools_.back().id, json::string_at(*block, "name")});
         }
     }
@@ -426,30 +428,45 @@ private:
             return;
         }
         const auto kind = json::string_at(*d, "type");
+        const auto index = json::int_at(o, "index").value_or(-1);
         if (kind == "text_delta") {
-            out.on_event(TextDelta{json::string_at(*d, "text")});
+            out.on_event(TextDelta{whole(text_, *d, "text", index)});
         } else if (kind == "thinking_delta") {
-            out.on_event(ThinkingDelta{.text = json::string_at(*d, "thinking")});
+            out.on_event(ThinkingDelta{.text = whole(thinking_, *d, "thinking", index)});
         } else if (kind == "signature_delta") {
             out.on_event(ThinkingDelta{.signature = json::string_at(*d, "signature")});
         } else if (kind == "input_json_delta") {
-            if (const auto* tool = tool_at(json::int_at(o, "index").value_or(-1))) {
-                out.on_event(ToolCallArgsDelta{*tool, json::string_at(*d, "partial_json")});
+            if (auto* tool = tool_at(index)) {
+                out.on_event(
+                    ToolCallArgsDelta{tool->id, whole(tool->cut, *d, "partial_json", index)});
             }
         }
     }
 
-    const std::string* tool_at(std::int64_t index) const {
-        const auto it = std::ranges::find(tools_, index, &OpenTool::index);
-        return it != tools_.end() ? &it->id : nullptr;
+    // A piece of block `index`.
+    std::string_view whole(detail::Cut& cut,
+                           const boost::json::object& o,
+                           std::string_view key,
+                           std::int64_t index) {
+        return detail::join_halves(
+            cut, json::string_at(o, key), spare_, static_cast<std::uint64_t>(index));
     }
 
     struct OpenTool {
         std::int64_t index{};
         std::string id{};
+        detail::Cut cut{};
     };
 
+    OpenTool* tool_at(std::int64_t index) {
+        const auto it = std::ranges::find(tools_, index, &OpenTool::index);
+        return it != tools_.end() ? &*it : nullptr;
+    }
+
     std::vector<OpenTool> tools_{};
+    detail::Cut text_{};
+    detail::Cut thinking_{};
+    std::string spare_{}; // join_halves()'s
     std::optional<StopReason> stop_{};
     std::string category_{}; // Stop::category
     std::string said_{};     // Stop::said

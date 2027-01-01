@@ -34,6 +34,7 @@ struct Fetched {
     int status = 0;
     std::string content_type{};
     std::string body{};
+    bool maybe_cut = false; // HttpResponse::maybe_cut
     int hops = 0;
     std::optional<std::chrono::steady_clock::duration> age{}; // served from the cache: its age
 };

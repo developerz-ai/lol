@@ -259,9 +259,11 @@ asio::awaitable<void> Job::await_begin() {
     bool told = false;
     while (!settled_ && !killing_ && !begun_) {
         const auto now = spec_.clock();
-        queued_ = duration_cast<milliseconds>(now - started_);
-        if (spec_.begun()) {
-            started_ = last_output_ = now;
+        const auto ran = spec_.begun();
+        queued_ = duration_cast<milliseconds>(now - started_) - ran.value_or(milliseconds(0));
+        if (ran) {
+            started_ = now - *ran;
+            last_output_ = now;
             begun_ = true;
             break;
         }
@@ -419,9 +421,10 @@ void Job::settle() {
     result_.term_signal = child_->term_signal();
     result_.killed_by_lol = child_->killed_by_us() && !result_.kill_reason.empty();
     const auto now = spec_.clock();
-    if (!begun_ && !(spec_.begun && spec_.begun())) { // the queue ended, and never ran it
-        queued_ = duration_cast<milliseconds>(now - started_);
-        started_ = now;
+    if (!begun_) { // the queue never ran it, or nobody has looked since it did
+        const auto ran = spec_.begun ? spec_.begun().value_or(milliseconds(0)) : milliseconds(0);
+        queued_ = duration_cast<milliseconds>(now - started_) - ran;
+        started_ = now - ran;
     }
     result_.elapsed = duration_cast<milliseconds>(now - started_);
     result_.cwd = child_->reported_cwd();

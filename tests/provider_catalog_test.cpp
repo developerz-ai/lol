@@ -1272,18 +1272,22 @@ TEST_CASE("probe: a gateway's Messages are used when its Chat says nothing, and 
         CHECK(kv.values.size() == 1);
     }
 
-    // The key that Messages took is refused here: an answer. One refused by both is none.
-    for (const bool taken : {true, false}) {
-        CAPTURE(taken);
+    // A key that is refused says nothing of the next one: what is kept is the endpoint's.
+    for (const unsigned status : {401U, 403U}) {
+        CAPTURE(status);
         FakeTransport t;
         MemoryKv kv;
         t.push(response(404, "not found"));
-        t.push(taken
-                   ? message
-                   : response(401, R"({"type":"error","error":{"type":"authentication_error"}})"));
-        t.push(response(401, "Unauthorized"));
+        t.push(message);
+        t.push(response(status, "not for this key"));
         CHECK(*run(probe(t, kv, gateway)) == Capabilities{.anthropic = true});
-        CHECK(kv.values.size() == (taken ? 1U : 0U));
+        CHECK(kv.values.empty());
+        t.push(response(404, "not found"));
+        t.push(message);
+        t.push(read);
+        auto other = gateway;
+        other.key = "another";
+        CHECK(run(probe(t, kv, other))->openai_chat);
     }
 
     // An Esc is no answer either, and nobody goes on after it.

@@ -33,19 +33,17 @@ namespace lol::provider::detail {
 // everything it allocated is gone when the event has been handled. So is a signature that is JSON.
 class EventJson {
 public:
-    // The buffer is not cleared: that would cost more than most payloads do to parse.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    explicit EventJson(std::string_view data) {
-        boost::system::error_code ec{};
-        value_ = boost::json::parse(data, ec, &arena_);
-        ok_ = !ec;
-    }
+    // The buffer is not cleared: that would cost more than most payloads do to parse. Half a
+    // character at either end of a string is no error: join_halves() has to see it.
+    explicit EventJson(std::string_view data);
 
     EventJson(const EventJson&) = delete;
     EventJson& operator=(const EventJson&) = delete;
     EventJson(EventJson&&) = delete;
     EventJson& operator=(EventJson&&) = delete;
     ~EventJson() = default;
+
+    [[nodiscard]] bool valid() const { return ok_; }
 
     // The payload's top-level object, or nullptr when it is not valid JSON or not an object.
     [[nodiscard]] const boost::json::object* object() const {
@@ -64,6 +62,21 @@ private:
     boost::json::value value_ = boost::json::value(boost::json::storage_ptr(&arena_));
     bool ok_ = false;
 };
+
+// What a text, a thought or a call's arguments keep from one piece to the next: the first half of a
+// character, where the last piece ended in one. `text`: of which one it was.
+struct Cut {
+    unsigned half = 0;
+    std::uint64_t text = 0;
+};
+
+// Puts a character back together that a server cut in two: JavaScript counts an emoji as two
+// halves, and a server written in it that cuts a text by length sends one as `\ud83d` at the end of
+// an event and the other, `\ude00`, at the start of the next. Neither is JSON that a parser takes,
+// and the reply was lost over it. A first half that no second follows in the same text is dropped,
+// a second one alone is U+FFFD. What comes back is `piece`, or in `spare`.
+[[nodiscard]] std::string_view
+join_halves(Cut& cut, std::string_view piece, std::string& spare, std::uint64_t text = 0);
 
 // Token counts are untrusted: a negative one counts as zero, so no sum or difference of them can
 // overflow or go below it.

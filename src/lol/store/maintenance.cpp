@@ -66,30 +66,43 @@ bool real_dir(const fs::path& path) {
     return fs::symlink_status(path, ec).type() == fs::file_type::directory;
 }
 
-// Adds each path in `text` that begins with `dir`, `in` put in front of it: the dir as written
-// (whatever it holds, a space included), then up to a blank, a `"` or JSON's escape. A name may
-// hold any other character, and some of them end it as often (`cat a.md|head`, `build:debug.log`, a
-// sentence's dot). Nobody can tell, so each reading is added: one too many only keeps a file.
+// Adds each path that begins with `dir` in `text`, a message as JSON, with `in` put in front of it:
+// the dir as written, then up to the end of the line or a `"`. A name may hold any other character,
+// a blank too, and each of them ends one as often (`cat a.md|head`, `build:debug.log`, `'my
+// a.txt'`, a sentence's dot). Nobody can tell, so each reading is added: one too many only keeps a
+// file.
 void paths_named(std::string_view text,
                  std::string_view dir,
                  std::string_view in,
                  std::set<std::string, std::less<>>& out) {
-    constexpr std::size_t kLongest = 4096; // of a path: a text without blanks ends somewhere
-    constexpr int kReadings = 16; // of a list of paths without blanks: each in it has its own
-    for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
-        const auto rest = text.substr(at, kLongest);
-        const auto whole = rest.substr(0, rest.find_first_of("\"\\ \t\n\r", dir.size()));
-        auto end = dir.size();
-        for (int n = 1; end < whole.size(); ++n) {
-            end = n == kReadings ? whole.size() : whole.find_first_of("'`<>()[]{},;:|&", end + 1);
-            end = std::min(end, whole.size());
-            auto path = std::string{in};
-            path += whole.substr(0, end);
-            if (path.ends_with('.')) {
-                out.insert(path.substr(0, path.size() - 1));
-            }
-            out.insert(std::move(path));
+    constexpr int kReadings = 24; // of one place: a list of paths has each of them in its own
+    const auto add = [&out](const std::string& path) {
+        out.insert(path);
+        if (path.ends_with('.')) {
+            out.insert(path.substr(0, path.size() - 1));
         }
+    };
+    for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
+        auto path = std::format("{}{}", in, dir);
+        int readings = 0;
+        for (auto i = at + dir.size(); i < text.size() && readings < kReadings; ++i) {
+            const char c = text[i];
+            if (c == '"') {
+                break;
+            }
+            if (std::string_view(" '`<>()[]{},;:|&\\").contains(c)) {
+                add(path);
+                ++readings;
+            }
+            if (c != '\\') {
+                path += c;
+            } else if (text.substr(i, 2) != R"(\\)") {
+                break; // JSON's for a quote or the end of the line
+            } else {
+                ++i; // and for the shell's own, in front of a blank: no part of the name
+            }
+        }
+        add(path);
     }
 }
 

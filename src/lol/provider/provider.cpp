@@ -10,7 +10,6 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <format>
 #include <functional>
 #include <map>
@@ -175,159 +174,6 @@ private:
     int pieces_ = 0; // since then
 };
 
-// Puts a character back together that a server cut in two: JavaScript counts an emoji as two
-// halves, and a server written in it that cuts a text by length sends one as `\ud83d` at the end of
-// an event and the other, `\ude00`, at the start of the next. Neither is JSON that a parser takes,
-// and the reply was lost over it. A first half that no second follows says nothing: it is dropped.
-// Each is put together within its own field and call: the text may end in half a character where a
-// call's arguments begin with half of another, and calls may come side by side, piece by piece.
-class Halves {
-public:
-    // The payload of the next event, with a first half at the end of a field kept back for the next
-    // piece of that field. Valid until the next call.
-    std::string_view whole(std::string_view data) {
-        const bool cut = spell(data);
-        if (!cut && kept_.empty()) {
-            return data;
-        }
-        boost::json::parse_options options{};
-        options.allow_invalid_utf8 = true; // of spell()
-        boost::system::error_code ec{};
-        auto event = boost::json::parse(cut ? std::string_view{fixed_} : data, ec, {}, options);
-        if (ec) {
-            return data; // `[DONE]`, or broken in another way too: the decoder's to say
-        }
-        std::string field;
-        if (const auto* o = event.if_object()) { // what a piece says about whose it is
-            for (const auto* key : {"type", "item_id", "index"}) {
-                if (const auto* said = o->if_contains(key)) {
-                    field += json::serialized(*said);
-                }
-            }
-        }
-        join(event, field);
-        fixed_ = json::serialized(event);
-        return fixed_;
-    }
-
-private:
-    static constexpr std::size_t kEscape = 6;  // `\ud83d`
-    static constexpr std::size_t kSpelled = 3; // the same as spell() writes it
-    static constexpr char kLead = '\xED';
-
-    static bool is_first(unsigned half) { return half >= 0xD800 && half < 0xDC00; }
-
-    static bool is_second(unsigned half) { return half >= 0xDC00 && half < 0xE000; }
-
-    // The half that is escaped at `at`; 0: none is.
-    static unsigned escaped_at(std::string_view data, std::size_t at) {
-        const auto escape = data.substr(std::min(at, data.size()), kEscape);
-        unsigned half = 0;
-        if (escape.size() == kEscape && escape.starts_with("\\u")) {
-            std::from_chars(escape.data() + 2, escape.data() + kEscape, half, 16);
-        }
-        return is_first(half) || is_second(half) ? half : 0;
-    }
-
-    // The same of one that spell() wrote. No character begins with these two bytes.
-    static unsigned spelled_at(std::string_view text, std::size_t at) {
-        const auto bytes = text.substr(std::min(at, text.size()), kSpelled);
-        const auto bits = [&](std::size_t n) {
-            return static_cast<unsigned char>(bytes[n]) & 0x3FU;
-        };
-        return bytes.size() == kSpelled && bytes[0] == kLead && (bits(1) & 0x20U) != 0
-                   ? 0xD000U | (bits(1) << 6U) | bits(2)
-                   : 0;
-    }
-
-    static void add(std::string& out, unsigned lead, unsigned code, unsigned more) {
-        out += static_cast<char>(lead);
-        for (; more > 0; --more) {
-            out += static_cast<char>(0x80U | ((code >> (6 * (more - 1))) & 0x3FU));
-        }
-    }
-
-    // `data` into fixed_ with each half that stands alone as the three bytes it would have were it
-    // a character: a parser takes those when told to. False: there is none.
-    bool spell(std::string_view data) {
-        std::size_t done = 0; // of `data`, what is in fixed_
-        fixed_.clear();
-        for (auto at = data.find('\\'); at < data.size(); at = data.find('\\', at)) {
-            const auto half = escaped_at(data, at);
-            if (half == 0) {
-                at += 2; // an escaped backslash is no start of one
-            } else if (is_first(half) && is_second(escaped_at(data, at + kEscape))) {
-                at += 2 * kEscape;
-            } else {
-                fixed_ += data.substr(done, at - done);
-                add(fixed_, 0xEDU, half, 2);
-                at += kEscape;
-                done = at;
-            }
-        }
-        if (done > 0) {
-            fixed_ += data.substr(done);
-        }
-        return done > 0;
-    }
-
-    // The strings in `v`, each with what was kept of its field. `field`: the way to it, by the
-    // index that a call or a choice gives itself, else by its place in the list.
-    void join(boost::json::value& v, const std::string& field) {
-        if (auto* s = v.if_string()) {
-            if (const std::string_view piece{*s}; kept_.contains(field) || piece.contains(kLead)) {
-                *s = joined(piece, field);
-            }
-        } else if (auto* o = v.if_object()) {
-            for (auto& member : *o) {
-                join(member.value(), std::format("{}/{}", field, std::string_view{member.key()}));
-            }
-        } else if (auto* a = v.if_array()) {
-            for (std::size_t i = 0; i < a->size(); ++i) {
-                const auto* item = (*a)[i].if_object();
-                const auto index = item != nullptr ? json::int_at(*item, "index") : std::nullopt;
-                join((*a)[i],
-                     std::format("{}/{}", field, index.value_or(static_cast<std::int64_t>(i))));
-            }
-        }
-    }
-
-    std::string joined(std::string_view piece, const std::string& field) {
-        std::string text;
-        if (const auto kept = kept_.find(field); kept != kept_.end()) {
-            text = std::move(kept->second);
-            kept_.erase(kept);
-        }
-        text += piece;
-        std::string out;
-        std::size_t done = 0; // of `text`, what is in `out`
-        for (auto at = text.find(kLead); at < text.size(); at = text.find(kLead, at)) {
-            const auto half = spelled_at(text, at);
-            if (half == 0) {
-                ++at;
-                continue;
-            }
-            out.append(text, done, at - done);
-            const auto next = spelled_at(text, at + kSpelled);
-            if (is_first(half) && is_second(next)) {
-                const auto code = 0x10000U + ((half - 0xD800U) << 10U) + (next - 0xDC00U);
-                add(out, 0xF0U | (code >> 18U), code, 3);
-                at += kSpelled;
-            } else if (is_second(half)) {
-                out += "\xEF\xBF\xBD";
-            } else if (at + kSpelled == text.size()) {
-                kept_.emplace(field, text.substr(at));
-            }
-            at += kSpelled;
-            done = at;
-        }
-        return out.append(text, done);
-    }
-
-    std::map<std::string, std::string, std::less<>> kept_{}; // the first halves, by field
-    std::string fixed_{};
-};
-
 // Forwards to the caller and the assembler, and remembers what the router must know: whether
 // output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes or would
 // not end (then nothing more is forwarded and reading stops).
@@ -455,12 +301,7 @@ constexpr std::size_t kHeadBytes = std::size_t{64} << 10U;
 
 // A payload a stream can end on: `[DONE]`, or whole JSON. Anything else was cut mid-line.
 bool whole_payload(std::string_view data) {
-    if (data == "[DONE]") {
-        return true;
-    }
-    boost::system::error_code ec{};
-    (void)boost::json::parse(data, ec);
-    return !ec;
+    return data == "[DONE]" || detail::EventJson{data}.valid();
 }
 
 // The error a 2xx body that is no SSE stands for: its JSON `error` mapped like one in a stream
@@ -663,7 +504,6 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         auto decoder = make_decoder(dialect_);
         Assembler assembler{};
         TurnSink turn(sink, assembler, endpoint, request.max_tokens);
-        Halves halves{};
         Silence silence(request);
         bool silent = false;
         std::optional<std::string> parse_error{};
@@ -681,7 +521,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                     return true;
                 }
                 any_event = true;
-                decoder->on_event((*next)->event, halves.whole((*next)->data), turn);
+                decoder->on_event((*next)->event, (*next)->data, turn);
                 if (turn.error() || turn.over_budget() || decoder->done()) {
                     // An error event or a runaway turn ends it; after the dialect's last event
                     // nothing more is decoded, so what follows cannot cost a whole reply.
@@ -822,8 +662,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             const auto event = parser.finish().value_or(std::nullopt);
             if (event) {
                 any_event = true;
-                if (const auto data = halves.whole(event->data); whole_payload(data)) {
-                    decoder->on_event(event->event, data, turn);
+                if (whole_payload(event->data)) {
+                    decoder->on_event(event->event, event->data, turn);
                 }
             }
             decoder->finish(turn);

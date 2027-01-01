@@ -619,6 +619,24 @@ TEST_CASE("write: the way back that it names takes nothing out of the index", "[
     CHECK(slurp(h.dir, "index.txt") == "staged\n");
 }
 
+TEST_CASE("write: the way back of a file whose name is a pattern is of that file alone",
+          "[tools][write]") {
+    // To git `-- '*.txt'` is every .txt there is: an hour of work in another one was gone.
+    ToolHarness h;
+    const std::string name = GENERATE("*.txt", "[ab].txt", ":a.txt");
+    CAPTURE(name);
+    put(h.dir, name, "v1\n");
+    put(h.dir, "a.txt", "v1\n");
+    commit_all(h);
+    put(h.dir, "a.txt", "an hour of work\n");
+    const auto r = write(h, name, "new\n");
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    git(h, way_back(r.content));
+    CHECK(slurp(h.dir, name) == "v1\n");
+    CHECK(slurp(h.dir, "a.txt") == "an hour of work\n");
+}
+
 TEST_CASE("write: refuses a stale overwrite", "[tools][write]") {
     ToolHarness h;
     put(h.dir, "a.txt", "v1\n");

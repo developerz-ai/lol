@@ -334,8 +334,8 @@ namespace {
 
 // How a line stands in the external queue that puts a command of its own behind it (`heavy --mb
 // 16000 make`): as it asked there, of several with the first label and the most memory. Nothing
-// where it does not.
-std::optional<Words> own_queue(std::string_view command) {
+// where it does not, and the error is what stands for a number that only the shell knows.
+std::expected<std::optional<Words>, std::string> own_queue(std::string_view command) {
     bool calls = false;
     std::string label;
     unsigned memory = 0;
@@ -351,12 +351,15 @@ std::optional<Words> own_queue(std::string_view command) {
                 continue;
             }
             unsigned asked = 0;
-            std::from_chars(value.data(), value.data() + value.size(), asked); // no number: 0
+            const auto* const end = value.data() + value.size();
+            if (std::from_chars(value.data(), end, asked).ptr != end) {
+                return std::unexpected(value);
+            }
             memory = std::max(memory, asked);
         }
     }
     if (!calls) {
-        return std::nullopt;
+        return std::optional<Words>{};
     }
     Words queue{"heavy", "--label", label.empty() ? "lol" : label};
     if (memory > 0) {
@@ -644,12 +647,16 @@ public:
 
     [[nodiscard]] std::string variable() const { return "__LOL_BEGIN=" + file_.string(); }
 
-    // Also when the file is gone: nobody could say it any more, and a command that is stuck would
-    // be waited for without an end.
-    [[nodiscard]] bool written() const {
-        std::error_code ec;
-        const auto size = std::filesystem::file_size(file_, ec);
-        return ec || size > 0;
+    // How long ago, or nothing so far. Just now when the file is gone: nobody could say it any
+    // more, and a command that is stuck would be waited for without an end.
+    [[nodiscard]] std::optional<milliseconds> written() const {
+        std::error_code gone;
+        if (std::filesystem::file_size(file_, gone) == 0) {
+            return std::nullopt;
+        }
+        const auto at = std::filesystem::last_write_time(file_, gone);
+        const auto ago = std::filesystem::file_time_type::clock::now() - at;
+        return gone ? milliseconds(0) : std::max(floor<milliseconds>(ago), milliseconds(0));
     }
 
 private:
@@ -814,7 +821,17 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
     // In front of a line that calls it by itself, too: only then lol knows when the wait is over.
-    auto queue = svc.bash.external_heavy ? own_queue(command) : std::nullopt;
+    std::optional<Words> queue;
+    if (svc.bash.external_heavy) {
+        auto asked = own_queue(command);
+        if (!asked) {
+            co_return fail(std::format("not run: in `heavy --mb {}` write the number itself. The "
+                                       "line as a whole waits for that much memory, before its "
+                                       "shell could say what it is.",
+                                       asked.error()));
+        }
+        queue = std::move(*asked);
+    }
     const bool calls = queue.has_value();
     const bool behind = calls || (svc.bash.external_heavy && weight == Weight::heavy);
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.

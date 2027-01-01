@@ -518,26 +518,29 @@ private:
             if (thinking.empty()) {
                 thinking = json::string_at(*delta, "reasoning");
             }
+            thinking = whole(thinking_, thinking);
             if (!thinking.empty()) {
                 out.on_event(ThinkingDelta{.text = thinking});
             }
             if (const auto* details = json::array_at(*delta, "reasoning_details")) {
                 keep_details(*details, bytes);
             }
-            if (const auto text = json::string_at(*delta, "content"); !text.empty()) {
+            if (const auto text = whole(text_, json::string_at(*delta, "content")); !text.empty()) {
                 out.on_event(TextDelta{text});
             } else if (const auto* parts = json::array_at(*delta, "content")) {
                 // Typed parts (Mistral and others): [{"type": "text", "text": "…"}].
                 for (const auto& p : *parts) {
                     const auto* part = p.if_object();
                     if (part != nullptr && json::string_at(*part, "type") == "text") {
-                        if (const auto piece = json::string_at(*part, "text"); !piece.empty()) {
+                        if (const auto piece = whole(text_, json::string_at(*part, "text"));
+                            !piece.empty()) {
                             out.on_event(TextDelta{piece});
                         }
                     }
                 }
             }
-            if (const auto refusal = json::string_at(*delta, "refusal"); !refusal.empty()) {
+            if (const auto refusal = whole(refusing_, json::string_at(*delta, "refusal"));
+                !refusal.empty()) {
                 refusal_ += refusal;
                 out.on_event(TextDelta{refusal});
             }
@@ -578,7 +581,8 @@ private:
                 // Whole now: sent back as it came, it is what the model behind OpenRouter goes on
                 // thinking from (GPT's encrypted reasoning, Gemini's thought signature).
                 const auto kept = json::serialized(std::exchange(details_, {}));
-                out.on_event(ThinkingDelta{.signature = kept});
+                detail::Cut cut{}; // in the middle of it, where two pieces met
+                out.on_event(ThinkingDelta{.signature = whole(cut, kept)});
             }
             const bool filtered = map_finish(reason) == StopReason::refusal; // else its own words
             out.on_event(Stop{.reason = stop,
@@ -655,16 +659,16 @@ private:
         if (!said_id.empty()) {
             std::prev(it)->said_id = said_id;
         }
-        const auto& id = std::prev(it)->id;
         if (fn == nullptr) {
             return;
         }
+        auto& its = *std::prev(it);
         if (const auto* args = fn->if_contains("arguments"); args != nullptr) {
             // A string of JSON, as the API says; some servers send the object itself.
             if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
-                out.on_event(ToolCallArgsDelta{id, *text});
+                out.on_event(ToolCallArgsDelta{its.id, whole(its.cut, *text)});
             } else if (args->is_object()) {
-                out.on_event(ToolCallArgsDelta{id, json::serialized(*args)});
+                out.on_event(ToolCallArgsDelta{its.id, whole(its.cut, json::serialized(*args))});
             }
         }
     }
@@ -682,10 +686,19 @@ private:
         std::int64_t index{};
         std::string id{};      // in this reply's events: the server's, or one made up here
         std::string said_id{}; // the server's, as soon as it says one; others may have it too
+        detail::Cut cut{};     // of its arguments
         bool closed = false;
     };
 
+    std::string_view whole(detail::Cut& cut, std::string_view piece) {
+        return detail::join_halves(cut, piece, spare_);
+    }
+
     std::string refusal_{}; // the model's own words for no
+    detail::Cut refusing_{};
+    detail::Cut text_{};
+    detail::Cut thinking_{};
+    std::string spare_{}; // join_halves()'s
     bool done_ = false;
 
     std::vector<Call> calls_{};

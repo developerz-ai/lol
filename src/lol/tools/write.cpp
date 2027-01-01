@@ -82,13 +82,17 @@ boost::asio::awaitable<std::optional<AtHead>> at_head(std::filesystem::path path
 // The command that brings back what `path` had at HEAD, for a shell in `cwd`. No `git checkout
 // HEAD`, which also takes what is staged of it, and that may be nowhere else.
 std::string brings_back(const std::filesystem::path& path, const std::filesystem::path& cwd) {
+    // To git a name is a pattern: of a file called `*.txt` it would bring back every other one.
+    const auto named = [](std::string name) {
+        const bool is_pattern = name.find_first_of("*?[\\") != std::string::npos || name[0] == ':';
+        return guards::shell_word(is_pattern ? ":(literal)" + name : name);
+    };
     if (search::enclosing_repo(cwd) == search::enclosing_repo(path.parent_path())) {
-        return std::format("git restore -s HEAD -- {}",
-                           guards::shell_word(search::display_path(path, cwd)));
+        return std::format("git restore -s HEAD -- {}", named(search::display_path(path, cwd)));
     }
     return std::format("git -C {} restore -s HEAD -- {}",
                        guards::shell_word(path.parent_path().string()),
-                       guards::shell_word(path.filename().string()));
+                       named(path.filename().string()));
 }
 
 // The refusal of a write over what the agent has not read, from line `from` on. The text comes with

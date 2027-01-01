@@ -477,7 +477,8 @@ bool textual(std::string_view content_type) {
 // A text to read, of which a part is worth something: none of a PDF, an archive or a picture is,
 // whatever the server calls it.
 bool is_page(std::string_view content_type, std::string_view body) {
-    return textual(content_type) && !looks_binary(body) && !body.starts_with("%PDF-");
+    return textual(content_type) && !content_type.starts_with("image/") && !looks_binary(body) &&
+           !body.starts_with("%PDF-");
 }
 
 std::string_view picture_type(std::string_view content_type) {
@@ -955,8 +956,8 @@ void FetchState::finish(const std::string& key,
         flight->result = std::move(result);
         flight->done = true;
         flight->at = std::chrono::steady_clock::now();
-        // Errors, HTTP errors (a 429 must not stick for 15 minutes) and challenge pages are
-        // not cached; the waiters of this flight still get the result.
+        // Errors, HTTP errors (a 429 must not stick for 15 minutes), challenge pages and what may
+        // be half a page are not cached; the waiters of this flight still get the result.
         const auto& r = flight->result;
         // A local server's page changes with every build, whether asked for or redirected to.
         const auto local = [](const std::string& u) {
@@ -964,7 +965,7 @@ void FetchState::finish(const std::string& key,
             return parts && private_host(parts->host);
         };
         if (!r || r->status >= 400 || looks_blocked(r->status, lower(r->content_type), r->body) ||
-            local(r->url) || local(r->final_url)) {
+            r->maybe_cut || local(r->url) || local(r->final_url)) {
             if (auto it = flights_.find(key); it != flights_.end() && it->second == flight) {
                 flights_.erase(it);
             }
@@ -1161,7 +1162,8 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
             out.status = resp->status;
             out.content_type = resp->header("content-type");
             out.body = std::move(resp->body);
-            if (resp->maybe_cut && (raw || !is_page(lower(out.content_type), out.body))) {
+            out.maybe_cut = resp->maybe_cut;
+            if (out.maybe_cut && (raw || !is_page(lower(out.content_type), out.body))) {
                 co_return std::unexpected(std::format(
                     "{} bytes came, then the connection closed without a word that this was all "
                     "(no TLS close_notify): it may be cut short, and was not saved",

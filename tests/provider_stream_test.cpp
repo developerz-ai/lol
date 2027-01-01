@@ -3,7 +3,10 @@
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/provider.hpp"
 
+#include "support/platform.hpp"
 #include "support/provider_fakes.hpp"
+#include "support/sanitized.hpp"
+#include <unistd.h>
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -870,6 +873,24 @@ TEST_CASE("stream: the halves of a character are put together within one field a
     CHECK(text_arg(both.parts.at(0)) == pizza + pizza);
     CHECK(text_arg(both.parts.at(1)) == smile + smile);
 
+    // A server that numbers every call 0: the next one is told by its id, and takes over nothing.
+    const auto reused = chat(
+        {R"({"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":"{\"text\":\"1\ud83c"}}]})",
+         R"({"tool_calls":[{"index":0,"id":"b","function":{"name":"write","arguments":"\ude00 2"}}]})"});
+    REQUIRE(reused.parts.size() == 2);
+    CHECK(std::get<ToolCall>(reused.parts.at(0)).raw_args == "{\"text\":\"1");
+    CHECK(std::get<ToolCall>(reused.parts.at(1)).raw_args == "\xEF\xBF\xBD 2");
+
+    // OpenRouter says a thought twice in a chunk, the second time as what is sent back.
+    const auto thought = chat(
+        {R"({"reasoning":"Hm \ud83c","reasoning_details":[{"type":"reasoning.text","index":0,"text":"Hm \ud83c"}]})",
+         R"({"reasoning":"\udf55","reasoning_details":[{"type":"reasoning.text","index":0,"text":"\udf55"}]})",
+         R"({"content":"Yes"})"});
+    REQUIRE(thought.parts.size() == 2);
+    const auto& kept = std::get<Thinking>(thought.parts.at(0));
+    CHECK(kept.text == "Hm " + pizza);
+    CHECK(kept.signature.contains("\"text\":\"Hm " + pizza + "\""));
+
     // A thought and the text after it, in Anthropic's blocks.
     const auto blocks = reply_to(
         Dialect::anthropic,
@@ -895,6 +916,68 @@ TEST_CASE("stream: the halves of a character are put together within one field a
          R"({"type":"response.completed","response":{"output":[]}})"});
     CHECK(text_of(item) == smile);
     CHECK(text_arg(item.parts.at(0)) == pizza);
+
+    // The parts of one item are texts of their own.
+    const auto parts = reply_to(
+        Dialect::openai_responses,
+        {R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":0,"delta":"Hm\ud83c"})",
+         R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":1,"delta":"\ude00"})",
+         R"({"type":"response.output_text.delta","item_id":"m1","output_index":1,"content_index":0,"delta":"A\ud83c"})",
+         R"({"type":"response.output_text.delta","item_id":"m1","output_index":1,"content_index":1,"delta":"\ude00B\ud83d"})",
+         R"({"type":"response.output_text.delta","item_id":"m1","output_index":1,"content_index":1,"delta":"\ude00"})",
+         R"({"type":"response.completed","response":{"output":[]}})"});
+    CHECK(std::get<Thinking>(parts.parts.at(0)).text == "Hm\xEF\xBF\xBD");
+    CHECK(text_of(parts) == "A\xEF\xBF\xBD"
+                            "B" +
+                                smile);
+}
+
+TEST_CASE("stream: what lol does not read of a chunk is not kept", "[provider][stream]") {
+    // Failure first: half a character was kept for each field that ended in one, whoever it was
+    // for, and the cap on a turn counts only what is read.
+    class Chatty final : public Transport {
+    public:
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        request(lol::net::Request /*request*/) override {
+            co_return std::unexpected(net_error(lol::net::Code::connect, "unused"));
+        }
+
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        stream(lol::net::Request /*request*/, lol::net::OnChunk on_chunk) override {
+            constexpr int kChunks = 16'000;
+            for (int i = 0; i < kChunks; ++i) {
+                const auto chunk = std::format(
+                    "data: {{\"{}{}\":\"\\ud83c\",\"choices\":[{{\"index\":0,\"delta\":{{"
+                    "\"content\":\"{} \"}}}}]}}\n\n",
+                    std::string(2000, 'k'),
+                    i,
+                    i);
+                if (on_chunk(std::span<const char>(chunk)) != lol::net::Next::more) {
+                    break;
+                }
+                if (i == kChunks / 4) {
+                    early = lol::test::resident_kb(::getpid());
+                }
+            }
+            late = lol::test::resident_kb(::getpid());
+            co_return response(200, "", {{"content-type", "text/event-stream"}});
+        }
+
+        std::size_t early = 0;
+        std::size_t late = 0;
+    };
+
+    Chatty transport;
+    Provider p(chat_endpoint(), {.transport = transport});
+    NullSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value()); // it never said that it was done
+    CHECK(r.error().kind == ErrorKind::truncated);
+    REQUIRE(transport.late > 0);
+    INFO("KiB held: " << transport.early << ", then " << transport.late);
+    if (!lol::test::sanitized()) {
+        CHECK(transport.late < transport.early + std::size_t{4} * 1024); // it was 24 MiB more
+    }
 }
 
 namespace {

@@ -1220,6 +1220,7 @@ TEST_CASE("a download that may have been cut short is an error and no file, a pa
                                 Case{.type = "application/pdf", .body = pdf, .raw = true},
                                 Case{.type = "image/png", .body = "\x89PNG\r\n"},
                                 Case{.type = "image/svg+xml", .body = "<svg>", .raw = true},
+                                Case{.type = "image/svg+xml", .body = "<svg>"},
                                 Case{.type = "application/zip", .body = zip},
                                 Case{.type = "application/zip", .body = "no zero in it yet"},
                                 Case{.type = "text/plain", .body = zip},
@@ -1245,6 +1246,10 @@ TEST_CASE("a download that may have been cut short is an error and no file, a pa
         const auto kept = f.h.dir / "tmp/lol/web";
         CHECK((!std::filesystem::exists(kept) || std::filesystem::is_empty(kept)));
     }
+    // Nor is it what the next call gets, once the server has all of it again.
+    f.http.on("https://a.example/f",
+              test::response(200, "whole", {{"Content-Type", "text/plain"}}));
+    CHECK(f.fetch(urls({"https://a.example/f"})).content.contains("whole"));
 }
 
 TEST_CASE("a page that never ends is given up, and said to be a stream", "[tools][web][fetch]") {

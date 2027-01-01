@@ -554,7 +554,11 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     says("What is left is in tmp/lol/left.txt.");
     // A name may hold what ends one elsewhere: where nobody can tell, the file stays.
     says("see tmp/lol/build:debug.log, tmp/lol/a|b&c.txt: (tmp/lol/out(1).txt).");
-    for (const auto* name : {"plan.md",
+    says(R"(cat 'tmp/lol/my notes.txt' \"tmp/lol/two words.md\" tmp/lol/the\\ last\\ one.md\nls)");
+    for (const auto* name : {"my notes.txt",
+                             "two words.md",
+                             "the last one.md",
+                             "plan.md",
                              "out/a.log",
                              "left.txt",
                              "build:debug.log",
@@ -566,8 +570,15 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     write_file(other / "tmp" / "lol" / "plan.md", "x"); // of another checkout: nobody names it
     const auto window = SessionLock::acquire(f.paths.locks(), live).value();
     CHECK(f.maintenance.scratch().value() == "removed 2 scratch files");
-    for (const auto* name :
-         {"plan.md", "out/a.log", "left.txt", "build:debug.log", "a|b&c.txt", "out(1).txt"}) {
+    for (const auto* name : {"my notes.txt",
+                             "two words.md",
+                             "the last one.md",
+                             "plan.md",
+                             "out/a.log",
+                             "left.txt",
+                             "build:debug.log",
+                             "a|b&c.txt",
+                             "out(1).txt"}) {
         INFO(name);
         CHECK(fs::exists(repo / "tmp" / "lol" / name));
     }

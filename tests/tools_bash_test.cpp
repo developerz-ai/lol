@@ -1340,6 +1340,43 @@ TEST_CASE("a line that calls an external heavy stands there as it asked", "[tool
     CHECK(slurp(h.dir, "asked") == c.stands);
 }
 
+TEST_CASE("a reservation that only the shell knows is asked for as a number", "[tools][bash]") {
+    // It was dropped, and the build ran beside others that left no room for it.
+    lol::test::ToolHarness h;
+    h.services.bash.external_heavy = true;
+    const auto r = h.call(bash_tool(), cmd("mb=16000; heavy --mb \"$mb\" touch ran"));
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("not run: in `heavy --mb $mb` write the number itself."));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
+}
+
+TEST_CASE("a command that is done before anybody looked ran for its own time alone",
+          "[tools][bash][concurrency]") {
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    lol::test::TalkPipe gate(h.dir);
+    const lol::test::TempDir bin;
+    put_script(
+        bin, "heavy", std::format("shift 2\nread -r _ < '{}'\n\"$@\"\ntouch over", gate.path()));
+    put_script(h.dir, "build.sh", "echo built");
+    const auto path = std::format("{}:/usr/bin:/bin", bin.path().string());
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    h.services.bash.external_heavy = true;
+    h.services.bash.clock = clock.fn();
+    const auto call = h.start(bash_tool(), cmd("./build.sh"));
+    REQUIRE_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(50)));
+    clock.advance(std::chrono::minutes(3));
+    REQUIRE(gate.say("\n"));
+    // Nobody looks meanwhile: lol's own loop stands still.
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "over"); }));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK(r.content.contains("\nbuilt"));
+    CHECK(r.waited > std::chrono::minutes(2));
+    CHECK_FALSE(r.content.contains("(180"));
+}
+
 TEST_CASE("what an external heavy never started has not run for the time it waited",
           "[tools][bash][concurrency]") {
     lol::test::FakeSteadyClock clock;

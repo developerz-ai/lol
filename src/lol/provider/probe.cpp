@@ -234,13 +234,12 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
             if (!other && other.error().code == net::Code::cancelled) {
                 co_return std::unexpected(from_net(other.error(), endpoint.name));
             }
-            // A 429, a 5xx, a page or nothing at all does not say: Messages serves this run, and
+            // A 429, a 5xx, a page or nothing at all does not say, nor does a refused key: another
+            // one may be let in, and what is kept is the endpoint's. Messages serves this run, and
             // whether there is Chat for the models that are no Claude is asked again next time.
             std::optional<bool> chat{};
             if (other && is_2xx(*other) && other->body.contains("\"choices\"")) {
                 chat = true;
-            } else if (other && refuses_key(*other) && !refuses_key(*one)) {
-                chat = false; // Messages took it
             } else if (other) {
                 chat = has_path(*other);
             }

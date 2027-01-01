@@ -49,10 +49,10 @@ struct JobSpec {
     std::chrono::milliseconds pipe_drain{2'000};
     std::unique_ptr<HeavyLease> heavy{};         // held until the job settles, or share_slot() says
     std::chrono::milliseconds slot_idle{60'000}; // share_slot(): so long without work
-    // Behind a queue that is no lease (an external `heavy` in front of it): whether the command
-    // itself has begun. Until it has, no silence counts and no time of its own passes. Empty: it
-    // begins at once.
-    std::function<bool()> begun{};
+    // Behind a queue that is no lease (an external `heavy` in front of it): how long ago the
+    // command itself has begun. Until it has, no silence counts and no time of its own passes.
+    // Empty: it begins at once.
+    std::function<std::optional<std::chrono::milliseconds>()> begun{};
     // That it waits there, two seconds after it was put in; then `false`, once that is over.
     std::function<void(bool waits)> on_queue{};
     std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for its output
