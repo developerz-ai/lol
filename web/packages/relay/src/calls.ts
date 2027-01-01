@@ -86,7 +86,12 @@ export const calls: Handlers = {
     const { files } = member.host(box);
     return page.large(() => files.names(dir));
   },
-  'files.read': ({ member }, { box, path, near }) => member.host(box).files.read(path, near),
+  'files.read': ({ member, page }, { box, path, near, seen }) => {
+    const { files } = member.host(box);
+    const read = () => files.read(path, near, seen);
+    // For any other place than its beginning a server may have to count through gigabytes.
+    return near === undefined || near === 1 ? read() : page.large(read);
+  },
   'files.bytes': ({ member, page }, { box, path, ...part }) => {
     const { files } = member.host(box);
     return page.large(() => whenRead(page, () => files.bytes(path, part)));

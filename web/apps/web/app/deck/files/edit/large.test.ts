@@ -148,6 +148,49 @@ const parts = (it: Driver): void => {
     expect([first(), marked(), top()]).toEqual([lineOf(1), undefined, 1]);
   });
 
+  test('two parts that read the same are told apart: its lines have their own numbers', async () => {
+    // Sixteen bytes each, so every part from the middle of it has the same text.
+    file.now = `${'x'.repeat(15)}\n`.repeat(60_000);
+    await open({ line: 20_000 });
+    await it.until(() => marked() === '20000');
+    const was = code();
+    await go(40_000);
+    await it.until(() => marked() === '40000');
+    expect([code() === was, numbers().includes('20000')]).toEqual([true, false]);
+  });
+
+  test('written on all the time it is read once at a time, and from what is known of it', async () => {
+    file.change = state('new');
+    file.now = LARGE;
+    await open();
+    await it.until(() => first() === lineOf(1));
+    await it.press('Go to the end');
+    await it.until(() => last() === lineOf(LINES));
+    const from = (Number(numbers()[0]) - 1) * 20;
+    const reads = ask('files.read');
+    const { promise, resolve } = Promise.withResolvers<void>();
+    file.late = promise;
+    for (const by of [1, 2, 3]) {
+      await tell(state('new', { at: 1 + by }), `${file.now}${lineOf(LINES + by)}\n`);
+    }
+    expect(ask('files.read')).toBe(reads + 1);
+    expect(it.asked('files.read').at(-1)).toMatchObject({
+      near: 'end',
+      seen: { line: from / 20 + 1, from, to: LARGE.length, stamp: `of ${LARGE.slice(from)}` },
+    });
+    // It took this long, and is left alone for ten times that.
+    await Bun.sleep(40);
+    const began = performance.now();
+    file.late = undefined;
+    resolve();
+    await it.until(() => ask('files.read') > reads + 1);
+    expect(performance.now() - began).toBeGreaterThan(400);
+    // What came meanwhile comes then, in one go.
+    await it.until(() => last() === lineOf(LINES + 3));
+    await it.settle();
+    expect(ask('files.read')).toBe(reads + 2);
+  });
+
   test('left and opened again it is where somebody was, in the part with that line', async () => {
     file.now = LARGE;
     await open();

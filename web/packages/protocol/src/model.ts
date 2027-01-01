@@ -235,6 +235,20 @@ export interface TextPart {
   readonly size: number;
 }
 
+/** One that a page has, and the stamp it came with. */
+export interface SeenPart extends Omit<TextPart, 'size'> {
+  readonly stamp: string;
+}
+
+export interface TextWanted {
+  readonly box: string;
+  readonly path: string;
+  /** Of a text that is too large to go at once: a line, or the end. */
+  readonly near?: number | 'end';
+  /** Lines are counted from there on while it is as it was, and not from the start of the file. */
+  readonly seen?: SeenPart;
+}
+
 /** A part of a file as it is. */
 export interface FilePart {
   /** In base64; fewer than were asked for at the end of the file. */

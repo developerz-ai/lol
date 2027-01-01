@@ -9,6 +9,7 @@ import {
   type TextPart,
 } from '@web/protocol';
 import { createSignal, flush, onCleanup, untrack } from 'solid-js';
+import { SHARE } from '../../git/repos';
 import { problemOf } from '../../store/error';
 import type { Deck, DeckId } from '../../store/types';
 import { type Draft, draftOf, keepDraft, saved as savedBefore, saving } from '../drafts';
@@ -68,6 +69,13 @@ export interface Holding {
 
 const NO_TEXT: ReadonlySet<string> = new Set(['not_text', 'too_big']);
 
+const PLACE = ['line', 'from', 'to', 'size'] as const;
+/** The same text stands in many places of a log. */
+const isSame = (a: Known, b: Known | undefined): boolean =>
+  a.stamp === b?.stamp &&
+  a.text === b.text &&
+  PLACE.every((each) => a.part?.[each] === b.part?.[each]);
+
 export const createHeld = (
   deck: Pick<Deck, 'call'>,
   { box, path, near: begin, still, onSaved, onNoText, tooLarge }: Holding,
@@ -108,8 +116,11 @@ export const createHeld = (
   const ask = (instead: Draft | undefined): Promise<Output<'files.read'>> => {
     const mine = draftOf(box, path);
     // What somebody has typed is a whole file: a part says nothing of how the two differ.
-    const isWhole = mine !== undefined && mine !== instead;
-    return deck.call(box, 'files.read', { box, path, ...(isWhole ? {} : { near }) });
+    if (mine !== undefined && mine !== instead) return deck.call(box, 'files.read', { box, path });
+    // The server counts lines from what is known of it, and not through gigabytes each time.
+    const { part, stamp = '' } = texts.of(box, path) ?? {};
+    const seen = part && { line: part.line, from: part.from, to: part.to, stamp };
+    return deck.call(box, 'files.read', { box, path, near, ...(seen && { seen }) });
   };
   const hear = async (isQuiet: boolean, instead?: Draft, isElsewhere = false): Promise<void> => {
     if (!isQuiet) setBusy(true); // one save at a time, also of a window that is closed by now
@@ -137,10 +148,8 @@ export const createHeld = (
         isTold = true;
         const { part, stamp } = got;
         const now: Known = { ...readText(got.text), stamp, ...(part && { part, ends: null }) };
-        const was = untrack(known);
         // The same as before is not drawn anew.
-        const isSame = now.stamp === was?.stamp && now.text === was.text;
-        if (isSame && part?.size === was.part?.size) setIsOld(false);
+        if (isSame(now, untrack(known))) setIsOld(false);
         else still(() => learn(now), isElsewhere);
         // It can be read again: what was said of that is over. A save that was refused is not.
         if (isQuiet && untrack(why)?.code !== 'changed') setWhy(undefined);
@@ -159,6 +168,24 @@ export const createHeld = (
       if (untrack(isOld) || isQuiet) setKnown(undefined);
       setWhy(problem);
     }
+  };
+
+  let isFollowing = false;
+  let isMissed = false;
+  const follow = async (): Promise<void> => {
+    const now = untrack(known);
+    // A small one, or the beginning of any.
+    if (near === 1 || (now !== undefined && now.part === undefined)) return hear(true);
+    // For another place the server may count through gigabytes, and a log is written on and on. So as
+    // git is asked: one at a time, and for a small share of the time.
+    isMissed = isFollowing;
+    if (isFollowing) return;
+    isFollowing = true;
+    const began = performance.now();
+    await hear(true);
+    await new Promise((go) => setTimeout(go, (performance.now() - began) * SHARE));
+    isFollowing = false;
+    if (isMissed && !closed) await follow();
   };
 
   /** A relay closes the connection on what is far larger. */
@@ -244,7 +271,7 @@ export const createHeld = (
       return mine !== undefined && theirs !== undefined && !isOld() && mine.stamp !== theirs.stamp;
     },
     read: (instead) => hear(false, instead),
-    follow: () => hear(true),
+    follow,
     seek: async (to) => {
       const now = known();
       // It is on its way, or here.

@@ -102,7 +102,8 @@ export const serve = (
     const all = new TextEncoder().encode(text);
     if (near === undefined || all.length <= MAX_FILE_BYTES) return { text, stamp: `of ${text}` };
     const { bytes, part } = partNear(all, near);
-    return { text: new TextDecoder().decode(bytes), stamp: `of a part ${part.from}`, part };
+    const shown = new TextDecoder().decode(bytes);
+    return { text: shown, stamp: `of ${shown}`, part };
   });
   answer('files.write', ({ path, text, stamp }) => {
     if (stamp !== `of ${files.get(nameOf(path))}`) {

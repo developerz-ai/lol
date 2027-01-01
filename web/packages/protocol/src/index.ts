@@ -41,6 +41,7 @@ export type {
   RelayInfo,
   Repo,
   Sample,
+  SeenPart,
   Session,
   SessionKind,
   SessionState,

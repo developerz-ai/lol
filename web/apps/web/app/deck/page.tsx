@@ -30,8 +30,10 @@ export const config = defineRoute({
   // and by a line as well; what was typed in a file that is gone is saved as a new one; Ctrl+S and F7
   // for the whole window. Its download is the one of the viewers, who are not weighed here. Room:
   // 0.5 kB.
+  // measured: 1217115 B, 1.1 kB more: a command that had no answer stands over the field by itself,
+  // and is not sent as one text with the words typed since. Room: 0.4 kB.
   // What comes after that takes something away first, or this number is decided anew.
-  budget: { js: '1188kb' },
+  budget: { js: '1189kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),

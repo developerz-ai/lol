@@ -14,7 +14,7 @@
     "rest": "What comes after this cannot be read: it is cut or damaged.",
     "unpacked": "{size} unpacked"
   },
-  "beginning": "These are the first {size} of {all}. “Source” has the rest.",
+  "beginning": "These are the first {size} of {all}. “Download” has all of it.",
   "database": {
     "absent": "Not shown here: {what}. The file has no rows of them: only SQLite can work those out.",
     "far": "Not read: too much has to be read before it",

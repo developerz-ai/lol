@@ -1,5 +1,5 @@
 // What a member is told when something with their files does not work, and what counts as a path.
-import { MAX_FILE_BYTES } from '@web/protocol';
+import { MAX_FILE_BYTES, MAX_LOOK_BYTES } from '@web/protocol';
 import { refuse } from '../problem';
 import { MAX_PATH } from './read';
 import type { Line, Ran, RunOptions } from './ssh/line';
@@ -62,6 +62,8 @@ export const failed = ({ code, out, err }: Ran): ReturnType<typeof refuse> => {
       const [message = 'It has changed on the server meanwhile.', fix] = NOT_SEEN[out] ?? [];
       return refuse('changed', message, fix);
     }
+    case 18:
+      return refuse('too_big', `This shows text of up to ${MAX_LOOK_BYTES / 1024 ** 3} GB.`);
     default:
       break;
   }

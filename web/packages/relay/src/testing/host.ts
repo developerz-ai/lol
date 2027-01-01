@@ -204,8 +204,8 @@ export class FakeHost implements BoxHost {
       this.note('files.names', dir);
       return { names: [], more: false };
     },
-    read: async (path, near) => {
-      this.note('files.read', path, ...(near === undefined ? [] : [near]));
+    read: async (path, ...part) => {
+      this.note('files.read', path, ...part.filter((each) => each !== undefined));
       return { text: '', stamp: '0'.repeat(64) };
     },
     bytes: async (path, { at, length }) => {

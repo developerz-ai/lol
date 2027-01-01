@@ -145,7 +145,7 @@ export const openFile = (it: Driver) => {
         }
         const { bytes, part } = partNear(all, near);
         const text = new TextDecoder().decode(bytes);
-        return { text, stamp: `of ${part.from} ${text}`, part };
+        return { text, stamp: `of ${text}`, part };
       }
       return got;
     });

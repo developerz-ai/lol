@@ -62,7 +62,7 @@ Before its name stands the flag of its country. For that the server asks Cloudfl
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
-A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**. If you load the page anew while a message still says "on its way to lol", the message is back in the field. Look above it first: it may have arrived.
+A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**. If you load the page anew while a message still says "on its way to lol", the message is back in the field. Look above it first: it may have arrived. A command such as `/effort high` is not mixed with what you have typed since: it stands over the field, with **Send again**.
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
@@ -112,7 +112,7 @@ Press a file to see its changes. The button at the right end of the page's head,
 | see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a blue bar or a wedge for the old lines. To have them back, tell lol |
 | go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list. A file without lines to compare, a picture for example, is one stop on the way |
 | change a file | **Edit**, or `E`, then `Ctrl+S`, wherever in the window you are. If an agent has written the file meanwhile, nothing is overwritten and you are told. If it was deleted or renamed, **Save as a new file** puts your text back in its place. What you typed and did not save is still there when you open the file again |
-| read a large file, a log | a text over 256 KB shows its first part and says so. **Go to the end**, or `Ctrl+End`, shows the last lines, and the newest ones when you press it again. `server.log:42` and a line from the search open the part around that line. Such a file can be read and downloaded, not changed |
+| read a large file, a log | a text over 256 KB, up to 4 GB, shows its first part and says so. **Go to the end**, or `Ctrl+End`, shows the last lines, and the newest ones when you press it again. `server.log:42` and a line from the search open the part around that line. Such a file can be read and downloaded, not changed |
 | find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
 | find a word | `Ctrl+F` in this file (of a large one, in the part you see), `Ctrl+Shift+F` in all of them |
 | make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |

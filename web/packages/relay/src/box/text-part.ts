@@ -5,6 +5,8 @@ import type { TextPart } from '@web/protocol';
 /** A cut line that is longer than this stays: where a whole file is one, nothing else would be there. */
 const SHORT = 8 * 1024;
 const LINE_END = 10;
+/** What a line of Windows has before that. */
+const RETURN = 13;
 
 /** In UTF-8: a byte that goes on with a letter. */
 const isInside = (byte: number | undefined): boolean =>
@@ -38,6 +40,7 @@ export const cutOf = (
     const last = all.lastIndexOf(LINE_END);
     // Without the end of that line: after it there would be one more, with nothing in it.
     end = last >= Math.max(begin, end - SHORT) ? last : endOfLetters(all);
+    if (all[end - 1] === RETURN) end -= 1;
   }
   return {
     bytes: all.subarray(begin, end),

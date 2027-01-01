@@ -23,6 +23,7 @@ import type {
   Sort,
   SshKey,
   TextPart,
+  TextWanted,
   Vitals,
 } from './model';
 
@@ -138,7 +139,7 @@ export interface Calls {
    * drops it) and beyond `MAX_LOOK_BYTES` it is refused with `too_big`.
    */
   'files.read': {
-    in: { readonly box: string; readonly path: string; readonly near?: number | 'end' };
+    in: TextWanted;
     out: { readonly text: string; readonly stamp: string; readonly part?: TextPart };
   };
   /**

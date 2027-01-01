@@ -53,7 +53,7 @@ test('of a very large one the beginning is drawn, and how much that is', async (
   const line = `- ${'ü'.repeat(40)}`;
   const large = `# Changes\n\n${`${line}\n`.repeat(6000)}`;
   const { page, texts, asked } = await shown(large);
-  expect(texts('p')).toEqual(['These are the first 256kB of 486kB. “Source” has the rest.']);
+  expect(texts('p')).toEqual(['These are the first 256kB of 486kB. “Download” has all of it.']);
   const items = texts('li');
   expect([items.length > 3000, new Set(items).size]).toEqual([true, 1]);
   expect(page.textContent).not.toContain('\ufffd');

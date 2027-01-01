@@ -55,6 +55,35 @@ test('a part of a text is asked for by a line or as its end, and by nothing else
   expect(world.ssh.at(box).calls).toHaveLength(before + 4);
 });
 
+test('a page counts through one large text at a time, and the first part of another waits for none', async () => {
+  await using world = await makeWorld();
+  const page = await world.page();
+  const { id: box } = await page.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const host = world.ssh.at(box);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  host.search = () => promise.then(() => ({ lines: [], more: false }));
+  const seen = { line: 7, from: 90, to: 180, stamp: 'a'.repeat(64) };
+  const reads = () => host.calls.filter((call) => call.startsWith('files.read'));
+  const all = [
+    page.ask('files.search', { box, dir: '/w', text: 'a' }),
+    page.ask('files.read', { box, path: '/w/a', near: 'end', seen }),
+    page.ask('files.read', { box, path: '/w/a', near: 42 }),
+  ];
+  await page.ask('files.read', { box, path: '/w/a', near: 1 });
+  await page.ask('files.read', { box, path: '/w/b' });
+  expect(reads()).toEqual(['files.read "/w/a" 1', 'files.read "/w/b"']);
+  resolve();
+  await Promise.all(all);
+  expect(reads().slice(2)).toEqual([
+    `files.read "/w/a" "end" ${JSON.stringify(seen)}`,
+    'files.read "/w/a" 42',
+  ]);
+  for (const wrong of [{ line: 0 }, { from: -1 }, { to: 2 ** 40 }, { stamp: '$(id)' }]) {
+    const asked = { box, path: '/w/a', near: 'end', seen: { ...seen, ...wrong } } as const;
+    expect((await page.refused('files.read', asked)).code).toBe('invalid');
+  }
+});
+
 test('what is done to a file is done on the server that was named', async () => {
   await using world = await makeWorld();
   const page = await world.page();
