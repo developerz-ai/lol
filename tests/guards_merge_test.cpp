@@ -9,13 +9,14 @@
 #include <format>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <variant>
-#include <vector>
 
 using namespace lol::guards;
 
 namespace {
+
+constexpr std::string_view kRefused =
+    "not run: merge a PR with pr_write {action: \"merge\", pr: <number>}";
 
 std::string refusal(std::string_view command) {
     const auto v = inspect_command(command, {.repo_root = "/r", .cwd = "/r"});
@@ -60,14 +61,9 @@ TEST_CASE("guards: a PR is not merged through the shell, which looks at nothing 
              "watch -d 'gh pr merge 7'",
          }) {
         CAPTURE(merges);
-        const auto why = refusal(merges);
-        const std::string_view call = "not run: merge a PR with pr_write {action: \"merge\", pr: 7";
-        CHECK(why.starts_with(call));
-        CHECK((why.substr(call.size()).starts_with("}") ||
-               why.substr(call.size()).starts_with(", dir: "))); // `-R o/r`
-        CHECK_FALSE(why.contains("although")); // what stands against it, pr_write has to look first
+        CHECK(refusal(merges).starts_with(kRefused));
     }
-    // Which PR it is, only the shell or GitHub knows.
+    // Also where only the shell or GitHub knows which PR it is.
     for (const auto* merges : {
              "gh pr merge",
              "gh pr merge --squash --delete-branch",
@@ -95,91 +91,56 @@ EOF)j",
 EOF)j",
          }) {
         CAPTURE(merges);
-        CHECK(refusal(merges).starts_with(
-            "not run: merge a PR with pr_write {action: \"merge\", pr: <number>"));
+        CHECK(refusal(merges).starts_with(kRefused));
     }
 }
 
-TEST_CASE("guards: the refusal of a merge in another repository names its checkout", "[guards]") {
-    // Failure first: it said to `cd` there in a call of its own, which lasts one command.
+TEST_CASE("guards: the refusal of a merge guesses neither the PR nor its repository", "[guards]") {
+    // Failure first: it named both, and a `cd "$W"`, an exported GH_REPO or a commit's text made
+    // them another one's, which `pr_write` would then have merged.
     const lol::test::TempDir dir;
     const auto root = std::filesystem::canonical(dir.path()) / "repo";
-    const auto other = std::filesystem::canonical(dir.path()) / "other";
     std::filesystem::create_directories(root / ".git");
     std::filesystem::create_directories(root / "src");
-    std::filesystem::create_directories(other / ".git");
-    std::filesystem::create_directories(other / "src");
+    std::filesystem::create_directories(root.parent_path() / "other" / ".git");
     const auto said = [&root](std::string_view line) {
         const auto verdict = lol::guards::inspect_command(
             line, {.repo_root = root, .cwd = root, .scratch = root / "tmp" / "lol"});
         const auto* const redirect = std::get_if<lol::guards::Redirect>(&verdict);
         return redirect == nullptr ? std::string() : redirect->message;
     };
-    for (const auto& [line, where] : std::vector<std::pair<std::string, std::string>>{
-             {"cd ../other && gh pr merge 7 --squash", other.string()},
-             {"cd ../other/src; gh pr merge 7", other.string()},
-             {std::format("bash -c 'cd {} && gh pr merge 7'", other.string()), other.string()},
-             {"gh pr merge 7 -R o/r", "<a checkout of o/r>"},
-             {"gh pr merge --repo=o/r 7", "<a checkout of o/r>"},
-             {"GH_REPO=o/r gh pr merge 7", "<a checkout of o/r>"},
-             {"gh pr merge https://github.com/o/r/pull/7/files -s", "<a checkout of o/r>"},
-             {"gh pr merge https://git.corp.test/o/r/pull/7", "<a checkout of git.corp.test/o/r>"},
-             {"gh pr merge -R o/x https://github.com/o/r/pull/7", "<a checkout of o/r>"},
-             {"gh api -X PUT repos/o/r/pulls/7/merge", "<a checkout of o/r>"},
-             {"gh api -X PUT https://api.github.com/repos/o/r/pulls/7/merge",
-              "<a checkout of o/r>"},
-             {"gh api -X PUT https://git.corp.test/api/v3/repos/o/r/pulls/7/merge",
-              "<a checkout of git.corp.test/o/r>"},
-             // Names that the addresses have words of their own for.
-             {"gh pr merge https://github.com/acme/pull/pull/7", "<a checkout of acme/pull>"},
-             {"gh api -X PUT repos/acme/pulls/pulls/7/merge", "<a checkout of acme/pulls>"},
-             {"gh api -X PUT https://api.github.com/repos/acme/pull/pulls/7/merge",
-              "<a checkout of acme/pull>"},
-             {"gh pr merge 7 -Ro/r", "<a checkout of o/r>"},
-             // Only where the call goes, whatever a field in front of it holds.
-             {"gh api -X PUT -f commit_message=repos/o/x/pulls/8/merge repos/o/r/pulls/7/merge",
-              "<a checkout of o/r>"},
-             {"gh api -X PUT --input x/pulls/8/merge repos/o/r/pulls/7/merge",
-              "<a checkout of o/r>"},
-             {"gh api -X PUT /repos/o/r/pulls/7/merge -f merge_method=squash",
-              "<a checkout of o/r>"},
-             {"gh pr list -q '.[].number' | xargs -n1 gh -R o/r pr merge", "<a checkout of o/r>"},
+    const auto plain = said("gh pr merge 7 --squash");
+    INFO(plain);
+    CHECK(plain.starts_with(kRefused));
+    CHECK(plain.contains("For a PR of another repository add `dir`, a checkout of it"));
+    CHECK(plain.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
+    CHECK(plain.contains("only the user merges past"));
+    for (const std::string_view line : {
+             "cd ../other && gh pr merge 7",
+             "cd src; cd - && gh pr merge 7",
+             "W=../other; cd \"$W\" && gh pr merge 7",
+             "env -C ../other gh pr merge 7",
+             "bash -c 'cd ../other && gh pr merge 7'",
+             "export GH_REPO=o/r; gh pr merge 7",
+             "gh pr merge 7 -R $(cat r)",
+             "gh pr merge 7 -sdRo/r",
+             "gh pr merge -sR o/r -- 7",
+             "gh pr merge 7 --subject '-Ro/x'",
+             "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
+             "gh pr merge 7 --disable-auto=false --squash",
+             "gh pr merge 7 --body --help",
+             "gh pr merge https://github.com/acme/pull/pull/7",
+             "gh pr merge pulls/7/merge", // a branch of that name
+             "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
+             "gh api --method=put https://git.corp.test/api/v3/repos/o/r/pulls/7/merge",
+             "gh api -X PUT repos/acme/pulls/pulls/7/merge",
+             "EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP",
+             "M=PUT; gh api -X \"$M\" repos/o/r/pulls/7/merge",
+             "Q='mutation { mergePullRequest(input: {}) { id } }'; gh api graphql -f query=\"$Q\"",
+             "gh api /graphql -f query='mutation { mergePullRequest(input: {}) { id } }'",
          }) {
         CAPTURE(line);
-        const auto why = said(line);
-        INFO(why);
-        CHECK(why.contains(std::format(", dir: \"{}\"}}", where)));
-        CHECK(why.contains(line.contains("xargs") ? "pr: <number>," : "pr: 7,"));
-        CHECK(why.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
-        CHECK(why.contains("only the user merges past"));
-    }
-    // A number means nothing without its repository: where that is not known, neither is given.
-    for (const std::string_view line : {"gh pr merge pulls/7/merge", // a branch of that name
-                                        "gh pr merge repos/o/r/pulls/7/merge",
-                                        "gh pr merge 7/fix",
-                                        "gh api -X PUT \"repos/$R/pulls/7/merge\"",
-                                        "gh api -X PUT \"repos/$O/r/pulls/7/merge\"",
-                                        "gh api -X PUT repos/{owner}/x/pulls/7/merge",
-                                        "gh api -X PUT repos/o/{repo}/pulls/7/merge",
-                                        "gh api -X PUT repositories/12/pulls/7/merge"}) {
-        CAPTURE(line);
-        CHECK(said(line).contains("pr_write {action: \"merge\", pr: <number>},"));
-    }
-    for (const std::string_view line :
-         {"gh pr merge 7",
-          "cd src && gh pr merge 7",
-          // What is written into the commit says nothing of where it goes.
-          "gh api -XPUT repos/{owner}/{repo}/pulls/7/merge -f m=https://github.com/o/r/pull/3",
-          "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
-          "gh api -XPUT repos/:owner/:repo/pulls/7/merge",
-          "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
-          "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'"}) {
-        CAPTURE(line);
-        const auto why = said(line);
-        CHECK(why.contains("pr_write {action: \"merge\", pr: 7},"));
-        CHECK(why.contains("add `dir`, a checkout of it"));
-        CHECK(why.contains("only the user merges past"));
-        CHECK_FALSE(why.contains("`cd` there"));
+        CHECK(said(line) == plain);
     }
 }
 
@@ -191,6 +152,8 @@ TEST_CASE("guards: what only speaks of a merge, or takes one back, runs", "[guar
              "find . -name '*.md' -exec grep -l 'gh pr merge' {} +",
              "gh pr merge 7 --disable-auto",
              "gh api repos/o/r/pulls/7/merge", // asks whether it is merged
+             "gh api repos/o/r/pulls/7/merge -H 'X-Note: -XPUT'",
+             "gh api -X PUT repos/o/r/contents/a -f message=repos/o/r/pulls/7/merge",
              "gh api -X PUT repos/o/r/pulls/7/update-branch",
              "gh pr view 7 --json state,mergeCommit,mergeable",
              "gh pr list --search 'is:merged merge'",

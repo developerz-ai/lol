@@ -180,7 +180,7 @@ TEST_CASE("e2e: a goal over two repositories lands the green PR of the other one
     INFO(there);
     CHECK(there.contains("pr merge 12 --squash --match-head-commit "));
     CHECK_FALSE(gh_calls(world).contains("pr merge"));
-    CHECK((*provider)->posts_with(std::format(R"(pr: 12, dir: \"{}\")", dir)) > 0);
+    CHECK((*provider)->posts_with("For a PR of another repository add `dir`") > 0);
     CHECK((*provider)->posts_with("PR #12 merged: merge sha def") > 0);
     CHECK((*provider)->posts_with(kNotGreen) > 0);
     CHECK(ran->out.contains(

@@ -348,165 +348,106 @@ std::string_view lines_of(const Redir& here) {
     return end == here.target ? body.substr(0, last) : body;
 }
 
-// What a `gh api graphql` line sends as its query, and not what it filters the answer by or gives a
-// variable: `-f query=…`, `-F query=@-` and the body of `--input -`, which the here-document has.
-std::vector<std::string> graphql_sent(std::span<const std::string> args, std::string_view input) {
-    static constexpr std::array<std::string_view, 4> kField{"--raw-field", "--field", "-f", "-F"};
-    constexpr std::string_view kQuery = "query=";
-    std::vector<std::string> out;
+// The words of a `gh` line, its options apart from them, read as gh does: the value of one is none
+// itself, whatever it looks like.
+struct GhLine {
+    struct Option {
+        std::string_view name{}; // `R` of `-R`, and `--repo`
+        std::string_view value{};
+    };
+
+    std::vector<std::string_view> words{};
+    std::vector<Option> options{};
+
+    [[nodiscard]] bool is_on(std::string_view name) const {
+        return std::ranges::any_of(options, [name](const Option& option) {
+            return option.name == name && (option.value.empty() || option.value == "true");
+        });
+    }
+
+    // The last one counts.
+    [[nodiscard]] std::string_view value(std::string_view letter, std::string_view name) const {
+        std::string_view out;
+        for (const auto& option : options) {
+            out = option.name == letter || option.name == name ? option.value : out;
+        }
+        return out;
+    }
+};
+
+GhLine read_gh(std::span<const std::string> args) {
+    // Those with a value, of `gh pr merge` and of `gh api`: no letter means two things there.
+    static constexpr std::string_view kLetters = "RbFtAXfHqp";
+    static constexpr std::string_view kNames =
+        " --repo --body --body-file --subject --author-email --match-head-commit --method "
+        "--raw-field --field --header --input --jq --template --hostname --preview --cache ";
+    GhLine out;
+    bool words_only = false; // behind `--`
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view arg = args[i];
-        if (arg.starts_with("--input")) {
+        const auto next = [&] { return ++i < args.size() ? std::string_view(args[i]) : ""; };
+        if (words_only || arg.size() < 2 || arg[0] != '-') {
+            out.words.emplace_back(arg);
+        } else if (arg == "--") {
+            words_only = true;
+        } else if (arg.starts_with("--")) {
+            const auto end = arg.find('=');
+            const auto name = arg.substr(0, end);
+            if (end != arg.npos) {
+                out.options.push_back({.name = name, .value = arg.substr(end + 1)});
+            } else {
+                const bool has_value = kNames.contains(std::format(" {} ", name));
+                out.options.push_back({.name = name, .value = has_value ? next() : ""});
+            }
+        } else {
+            for (std::size_t k = 1; k < arg.size(); ++k) { // `-sdR o/r`, `-Ro/r`, `-R=o/r`
+                const auto letter = arg.substr(k, 1);
+                if (!kLetters.contains(letter)) {
+                    out.options.push_back({.name = letter});
+                    continue;
+                }
+                auto value = arg.substr(k + 1);
+                value.remove_prefix(value.starts_with('=') ? 1 : 0);
+                out.options.push_back(
+                    {.name = letter, .value = k + 1 < arg.size() ? value : next()});
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// What a `gh api graphql` line sends as its query, and not what it filters the answer by or gives a
+// variable: `-f query=…`, `-F query=@-` and the body of `--input -`, which the here-document has.
+std::vector<std::string> graphql_sent(const GhLine& line, std::string_view input) {
+    static constexpr std::array<std::string_view, 4> kField{"f", "F", "--raw-field", "--field"};
+    constexpr std::string_view kQuery = "query=";
+    std::vector<std::string> out;
+    for (const auto& [name, value] : line.options) {
+        if (name == "--input") {
             boost::system::error_code failed;
             const auto body = boost::json::parse(input, failed);
             const auto* const query = failed ? nullptr : body.find_pointer("/query", failed);
             out.emplace_back(query != nullptr && query->is_string()
                                  ? std::string_view(query->get_string())
                                  : input); // no JSON that can be read: all of it
-            continue;
-        }
-        const auto* const option = std::ranges::find_if(
-            kField, [arg](std::string_view name) { return arg.starts_with(name); });
-        if (option == kField.end()) {
-            continue;
-        }
-        auto value = arg.substr(option->size());
-        if (value.empty()) {
-            value = ++i < args.size() ? std::string_view(args[i]) : value;
-        } else {
-            value.remove_prefix(value.starts_with('=') ? 1 : 0);
-        }
-        if (value.starts_with(kQuery)) {
-            value.remove_prefix(kQuery.size());
-            out.emplace_back(value == "@-" ? input : value);
+        } else if (std::ranges::contains(kField, name) && value.starts_with(kQuery)) {
+            const auto query = value.substr(kQuery.size());
+            out.emplace_back(query == "@-" ? input : query);
         }
     }
     return out;
 }
 
-// What a `gh` line merges. A number is given only where it is known whose it is.
-struct Merged {
-    std::string_view pr{}; // "7"; "": only the shell, or the branch, says which
-    std::string repo{};    // as its address has it, `o/r`; "": gh takes its own
-};
-
-bool is_number(std::string_view text) {
-    return !text.empty() && text.find_first_not_of("0123456789") == std::string_view::npos;
-}
-
-// The words of an address between its slashes, its host first when it has one.
-struct Address {
-    bool has_host = false;
-    std::vector<std::string_view> parts{};
-};
-
-Address address_of(std::string_view text) {
-    Address out;
-    const auto scheme = text.find("://");
-    out.has_host = scheme != text.npos;
-    text.remove_prefix(out.has_host ? scheme + 3 : 0);
-    for (const auto part : text.substr(0, text.find_first_of("?#")) | std::views::split('/')) {
-        if (!part.empty()) {
-            out.parts.emplace_back(part);
-        }
-    }
-    return out;
-}
-
-// `o/r`, with its host where that is not the `usual` one.
-std::string repo_at(const Address& address,
-                    std::string_view owner,
-                    std::string_view name,
-                    std::string_view usual) {
-    const auto repo = std::format("{}/{}", owner, name);
-    return address.has_host && address.parts[0] != usual
-               ? std::format("{}/{}", address.parts[0], repo)
-               : repo;
-}
-
-// What `gh pr merge <which>` merges: a number, `https://github.com/o/r/pull/7/files`, or a branch.
-Merged merged_by_name(std::string_view which) {
-    const auto there = address_of(which);
-    if (const auto& at = there.parts;
-        there.has_host && at.size() > 4 && at[3] == "pull" && is_number(at[4])) {
-        return {.pr = at[4], .repo = repo_at(there, at[1], at[2], "github.com")};
-    }
-    which.remove_prefix(which.starts_with('#') ? 1 : 0);
-    return {.pr = is_number(which) ? which : std::string_view()};
-}
-
-// What a PUT to `endpoint` merges, `repos/o/r/pulls/7/merge`, also with its host. nullopt: nothing.
-// Read from its end: a repository can be called `pulls`, and the shell may fill in what is before.
-std::optional<Merged> merged_by_endpoint(std::string_view endpoint) {
-    const auto there = address_of(endpoint);
-    const auto& at = there.parts;
-    const auto n = at.size();
-    if (n < 3 || at[n - 1] != "merge" || at[n - 3] != "pulls") {
-        return std::nullopt;
-    }
-    const auto owner = n < 6 ? std::string_view() : at[n - 5];
-    const auto name = n < 6 ? std::string_view() : at[n - 4];
-    const bool is_own = (owner == "{owner}" && name == "{repo}") ||
-                        (owner == ":owner" && name == ":repo"); // gh fills them in
-    const auto is_open = [](std::string_view word) {
-        return word.contains('$') || word.contains('{') || word.starts_with(':');
-    };
-    if (n < 6 || at[n - 6] != "repos" || (!is_own && (is_open(owner) || is_open(name)))) {
-        return Merged{}; // in a repository that only the shell knows, or GitHub by its number
-    }
-    return Merged{.pr = is_number(at[n - 2]) ? at[n - 2] : std::string_view(),
-                  .repo = is_own ? std::string() : repo_at(there, owner, name, "api.github.com")};
-}
-
-// What a `gh` line merges, by its words behind `gh`. nullopt: nothing. `input`: the here-document
-// it reads.
-std::optional<Merged> merged_by(std::span<const std::string> args, std::string_view input) {
-    // Of `gh pr merge` and of `gh api`.
-    static constexpr auto kWithValue = std::to_array<std::string_view>({"-R",
-                                                                        "--repo",
-                                                                        "-b",
-                                                                        "--body",
-                                                                        "-F",
-                                                                        "--body-file",
-                                                                        "-t",
-                                                                        "--subject",
-                                                                        "-A",
-                                                                        "--author-email",
-                                                                        "--match-head-commit",
-                                                                        "-X",
-                                                                        "--method",
-                                                                        "-f",
-                                                                        "--raw-field",
-                                                                        "--field",
-                                                                        "-H",
-                                                                        "--header",
-                                                                        "--input",
-                                                                        "-q",
-                                                                        "--jq",
-                                                                        "--template",
-                                                                        "--hostname",
-                                                                        "-p",
-                                                                        "--preview",
-                                                                        "--cache"});
-    std::vector<std::string_view> named; // the words that are no option, nor the value of one
-    std::vector<std::string_view> options;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        if (std::ranges::contains(kWithValue, args[i])) {
-            ++i;
-        } else {
-            (args[i].starts_with('-') ? options : named).emplace_back(args[i]);
-        }
-    }
+// Whether a `gh` line merges a PR, by its words behind `gh`. `input`: the here-document it reads.
+bool merges_pr(const GhLine& line, std::string_view input) {
+    const auto& named = line.words;
     if (named.size() > 1 && named[0] == "pr" && named[1] == "merge") {
         // These take one back, or ask how.
-        static constexpr std::array<std::string_view, 3> kNone{"--disable-auto", "--help", "-h"};
-        if (std::ranges::find_first_of(options, kNone) != options.end()) {
-            return std::nullopt;
-        }
-        return merged_by_name(named.size() > 2 ? named[2] : std::string_view());
+        return !line.is_on("--disable-auto") && !line.is_on("--help") && !line.is_on("h");
     }
     if (named.empty() || named[0] != "api") {
-        return std::nullopt;
+        return false;
     }
     // By its call, `mergePullRequest (input: …)`: a comment or a filter may have the name too.
     static constexpr std::array<std::string_view, 3> kMutations{
@@ -523,93 +464,34 @@ std::optional<Merged> merged_by(std::span<const std::string> args, std::string_v
             return false;
         });
     };
-    if (std::ranges::contains(named, "graphql")) {
-        return std::ranges::any_of(graphql_sent(args, input), mutates) ? std::optional(Merged{})
-                                                                       : std::nullopt;
+    const auto is_graphql = [](std::string_view word) {
+        return word == "graphql" || word.ends_with("/graphql");
+    };
+    if (std::ranges::any_of(named, is_graphql)) {
+        return std::ranges::any_of(graphql_sent(line, input), mutates);
     }
-    std::string method;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        for (const std::string_view option : {"-X", "--method"}) {
-            if (args[i] == option && i + 1 < args.size()) {
-                method = args[i + 1];
-            } else if (args[i].starts_with(option)) {
-                method = args[i].substr(option.size() + (args[i][option.size()] == '=' ? 1 : 0));
-            }
-        }
-    }
+    std::string method(line.value("X", "--method"));
     std::ranges::transform(method, method.begin(), [](unsigned char c) {
         return static_cast<char>(std::toupper(c)); // gh does, too
     });
-    if (method != "PUT") { // a GET asks whether it is merged
-        return std::nullopt;
-    }
-    for (const auto word : named) {
-        if (auto merged = merged_by_endpoint(word)) {
-            return merged;
-        }
-    }
-    return std::nullopt;
+    const auto lands = [](std::string_view word) { // `repos/o/r/pulls/7/merge?…`
+        const auto path = word.substr(0, word.find('?'));
+        return path.contains("pulls/") && path.ends_with("/merge");
+    };
+    return method == "PUT" && std::ranges::any_of(named, lands); // a GET asks whether it is merged
 }
 
 // `gh pr merge` merges all the same past a red check, an open thread or changes requested, where no
-// rule of the branch stands against it.
-// `dir`: the checkout of another repository that the line goes to; empty: of none.
-Redirect use_pr_write(std::string_view pr, std::string_view dir, const Where& where) {
-    const auto scratch = where.scratch.string();
+// rule of the branch stands against it. The answer names neither the PR nor its repository: a `cd`,
+// a variable or a commit's text can make either another one, and who wrote the line knows both.
+Redirect use_pr_write(const Where& where) {
     return Redirect{std::format(
-        "not run: merge a PR with pr_write {{action: \"merge\", pr: {}{}}}, not in the shell: it "
-        "looks at the checks, the review and the base first, then merges (squash; `method` for "
-        "another way). A red check or an open thread only the user merges past, with a command "
-        "that its refusal names. {}",
-        pr.empty() ? "<number>" : pr,
-        dir.empty() ? std::string() : std::format(", dir: \"{}\"", dir),
-        dir.empty()
-            ? std::format("For a PR of another repository add `dir`, a checkout of it (none "
-                          "here: clone it into {} first).",
-                          scratch)
-            : std::format("`dir` is a checkout of the PR's repository: with none here, "
-                          "clone it into {} first.",
-                          scratch))};
-}
-
-// The checkout of another repository that a `gh` line with the words `args` goes to, by the
-// repository in the PR's address (`repo`), the one it names or the `cd` in front of it. Empty: to
-// none that is known.
-std::string other_checkout(std::string_view repo,
-                           std::span<const std::string> before,
-                           std::span<const std::string> args,
-                           std::span<const Where> places,
-                           const std::filesystem::path& home) {
-    const auto of = [](std::string_view name) { return std::format("<a checkout of {}>", name); };
-    if (!repo.empty()) {
-        return of(repo);
-    }
-    constexpr std::string_view kRepo = "GH_REPO=";
-    for (const std::string_view word : before) {
-        if (word.starts_with(kRepo)) {
-            return of(word.substr(kRepo.size()));
-        }
-    }
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        const std::string_view arg = args[i];
-        if ((arg == "-R" || arg == "--repo") && i + 1 < args.size()) {
-            return of(args[i + 1]);
-        }
-        if (arg.starts_with("--repo=")) {
-            return of(arg.substr(arg.find('=') + 1));
-        }
-        if (arg.starts_with("-R") && arg.size() > 2) {
-            return of(arg.substr(arg[2] == '=' ? 3 : 2));
-        }
-    }
-    std::error_code ec;
-    const auto here = std::filesystem::weakly_canonical(home, ec);
-    for (const auto& place : places) {
-        if (const auto top = config::repo_root(place.cwd); top && *top != here) {
-            return top->string();
-        }
-    }
-    return {};
+        "not run: merge a PR with pr_write {{action: \"merge\", pr: <number>}}, not in the shell: "
+        "it looks at the checks, the review and the base first, then merges (squash; `method` for "
+        "another way). For a PR of another repository add `dir`, a checkout of it, also where a "
+        "`cd` of this line goes there (none here: clone it into {} first). A red check or an open "
+        "thread only the user merges past, with a command that its refusal names.",
+        where.scratch.string())};
 }
 
 // Where the programs stand that the one at `at` of `w` starts: `xargs -n1 gh`, `find … -exec gh`,
@@ -649,7 +531,7 @@ std::vector<std::size_t> started_by(const Words& w, std::size_t at) {
 // it starts.
 std::optional<Redirect> check_merge(const Parsed& parsed,
                                     std::size_t at,
-                                    std::span<const Where> places,
+                                    const Variables& known,
                                     const Where& start,
                                     std::size_t from = 0) {
     const auto& w = parsed.commands[at];
@@ -660,18 +542,20 @@ std::optional<Redirect> check_merge(const Parsed& parsed,
     }
     if (basename(w[i]) == "gh") {
         const auto* const input = here_document(parsed, at);
-        const auto args = std::span(w).subspan(i + 1);
-        const auto merged =
-            merged_by(args, input == nullptr ? std::string_view() : lines_of(*input));
-        if (!merged) {
-            return std::nullopt;
+        // `EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP`
+        Words args(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
+        for (auto& arg : args) {
+            if (arg.contains('$')) {
+                arg = only_text(known, arg, start.cwd).value_or(arg);
+            }
         }
-        const auto dir =
-            other_checkout(merged->repo, std::span(w).first(i), args, places, start.repo_root);
-        return use_pr_write(merged->pr, dir, start);
+        const auto line = read_gh(args);
+        return merges_pr(line, input == nullptr ? std::string_view() : lines_of(*input))
+                   ? std::optional(use_pr_write(start))
+                   : std::nullopt;
     }
     for (const auto k : started_by(w, i)) {
-        if (auto r = check_merge(parsed, at, places, start, std::min(k, w.size()))) {
+        if (auto r = check_merge(parsed, at, known, start, std::min(k, w.size()))) {
             return r;
         }
     }
@@ -679,7 +563,7 @@ std::optional<Redirect> check_merge(const Parsed& parsed,
         // `parallel 'gh pr merge {}'` is one word, and a shell's line too.
         const auto inner = parse_commands(w[i].contains(' ') ? w[i] : inner_line(parsed, at, i));
         for (std::size_t n = 0; n < inner.commands.size(); ++n) {
-            if (auto r = check_merge(inner, n, places, start)) {
+            if (auto r = check_merge(inner, n, known, start)) {
                 return r;
             }
         }
@@ -836,7 +720,7 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             continue;
         }
         if (whole.rules != Rules::places) {
-            if (auto r = check_merge(parsed, at, wheres, start)) {
+            if (auto r = check_merge(parsed, at, known, start)) {
                 return *r;
             }
             if (auto r = check_gh(parsed, at, wheres, known)) {
