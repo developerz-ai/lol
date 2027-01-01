@@ -425,7 +425,9 @@ Result<std::string> Maintenance::scratch() {
             if (stop_.stop_requested()) {
                 return std::unexpected(found.error()); // before anything is deleted
             }
-            walked = walked ? std::move(found) : std::move(walked);
+            if (walked) {
+                walked = std::unexpected(found.error());
+            }
         }
     }
     if (auto asked = spare_referenced(dirs, old.files); !asked) {
