@@ -490,6 +490,31 @@ TEST_CASE("leftover processes in the command's group are stopped when it exits",
     CHECK(all_dead(pids_in(r.content)));
 }
 
+TEST_CASE("a leftover that makes a group of its own only after the command has exited is stopped",
+          "[tools][bash]") {
+    // `timeout 600 npm run dev & echo started`: the shell was gone before `timeout` ran, and the
+    // server outlived the call, then lol.
+    lol::test::ToolHarness h;
+    const auto late = h.dir / "late";
+    const auto r = h.call(bash_tool(),
+                          cmd(std::format("(sleep 0.05; set -m; sleep 30 & echo pid=$! > '{}') & "
+                                          "echo started",
+                                          late.string())));
+    INFO(r.content);
+    CHECK(r.content.contains("started"));
+    std::ifstream in(late);
+    const std::string said{std::istreambuf_iterator<char>(in), {}};
+    INFO(said); // empty: it was stopped before it got that far
+    const auto left = pids_in(said);
+    const bool dead = all_dead(left);
+    CHECK(dead);
+    for (const auto pid : left) {
+        if (!dead) {
+            ::kill(pid, SIGKILL);
+        }
+    }
+}
+
 TEST_CASE("cancelling a foreground call leaves no process of it alive",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
@@ -1139,6 +1164,43 @@ void put_script(const lol::test::TempDir& dir, std::string_view name, std::strin
 }
 
 } // namespace
+
+TEST_CASE("a background command that waits for a heavy slot takes no place from another",
+          "[tools][bash][concurrency]") {
+    // Failure first: with sixteen builds in the queue a dev server was refused, as "16 background
+    // tasks are running", when none was.
+    OneSlot gate;
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    h.services.heavy = &gate;
+    gate.holder = "another lol's";
+    const auto tool = bash_tool();
+    const auto in_background = [](std::string command) {
+        auto args = cmd(std::move(command));
+        args["background"] = true;
+        return args;
+    };
+    std::vector<std::unique_ptr<lol::test::ToolHarness::Running>> queued;
+    for (int i = 0; i < 16; ++i) {
+        queued.push_back(h.start(tool, in_background("make -q x; sleep 30")));
+    }
+    h.io.restart();
+    h.io.run_for(milliseconds(50)); // all of them stand in line now
+    CHECK(h.tasks.running() == 0);
+    for (int i = 0; i < 16; ++i) {
+        const auto r = h.call(tool, in_background("sleep 30"));
+        INFO(r.content);
+        REQUIRE(r.content.starts_with("task bg_"));
+    }
+    gate.holder.clear(); // its turn comes, and there is no room
+    h.io.restart();
+    h.io.run_for(std::chrono::seconds(5));
+    for (auto& call : queued) {
+        REQUIRE(call->done());
+        CHECK(call->result.get().content.starts_with("not started: 16 background tasks are "));
+    }
+    CHECK(h.tasks.running() == 16);
+}
 
 TEST_CASE("the user is told which command waits for a heavy slot, and when that is over",
           "[tools][bash][concurrency]") {
@@ -1799,14 +1861,30 @@ TEST_CASE("a foreground command moved to the background at the task cap keeps ru
         args["background"] = true;
         REQUIRE(h.call(bash_tool(), args).content.starts_with("task bg_"));
     }
-    auto refused = cmd("sleep 30");
+    // Not that it ran for the window in which a bad flag shows, and was ended in the middle of it.
+    auto refused = cmd("touch ran; sleep 30");
     refused["background"] = true;
-    CHECK(h.call(bash_tool(), refused).content.find("(the cap)") != std::string::npos);
+    const auto no = h.call(bash_tool(), refused);
+    CHECK(no.is_error);
+    CHECK(no.content.starts_with("not started: 16 background tasks are running (the cap)."));
+    CHECK(no.content.contains("Nothing of this call ran."));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
     h.services.bash.foreground_window = milliseconds(20);
     const auto r = h.call(bash_tool(), cmd("sleep 30"));
     INFO(r.content);
     CHECK(r.content.find("moved to the background as") != std::string::npos);
     CHECK(h.tasks.running() == 17);
+}
+
+TEST_CASE("a background command that ended, or never started, leaves its place to the next",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = std::chrono::seconds(60);
+    auto args = cmd("exit 2");
+    args["background"] = true;
+    for (int i = 0; i < 17; ++i) {
+        REQUIRE(h.call(bash_tool(), args).content.starts_with("exit=2"));
+    }
 }
 
 TEST_CASE("session exit stops its background tasks side by side, not one after the other",
@@ -2466,6 +2544,75 @@ TEST_CASE("heavy: words in arguments never make a command heavy", "[tools][bash]
                               "python -m playwright install-deps",
                               "npx playwright --version",
                               "npx cypress verify"}) {
+        INFO(light);
+        CHECK(weigh(light, {}) == Weight::light);
+    }
+}
+
+TEST_CASE("heavy: the test runners of other languages, and a repo's own, are seen",
+          "[tools][bash]") {
+    // Failure first: 22 of 27 ways to run tests were none to lol. A red one was not in the report,
+    // no gate for a PR, and ran beside every other instead of in the queue.
+    for (const auto* suite : {"python3 -m unittest",
+                              "python3 -m unittest discover -s tests",
+                              "python3 -W error -m unittest -v",
+                              "coverage run -m pytest",
+                              "python3 -m nose2",
+                              "python3 manage.py test",
+                              "./manage.py test",
+                              "python3 setup.py build",
+                              "python3 tests/run.py",
+                              "python3 runtests.py",
+                              "node --test",
+                              "node --import tsx --test",
+                              "rake",
+                              "bundle exec rake",
+                              "rake test",
+                              "rails test",
+                              "bundle exec rails test",
+                              "bin/rails test",
+                              "ruby -Itest test/all.rb",
+                              "composer test",
+                              "composer run test",
+                              "php artisan test",
+                              "php vendor/bin/phpunit",
+                              "just test",
+                              "task test",
+                              "lein test",
+                              "stack test",
+                              "cabal test",
+                              "dune runtest",
+                              "meson compile -C out",
+                              "nx run-many -t test",
+                              "cargo nextest run",
+                              "bash test.sh",
+                              "bash -e ./test.sh"}) {
+        INFO(suite);
+        CHECK(weigh(suite, {}) == Weight::heavy);
+    }
+    for (const auto* one : {"prove -r t",
+                            "node --test test/a.test.js",
+                            "python3 tests/test_api.py",
+                            "ruby -Itest test/user_test.rb",
+                            "rails test test/models/user_test.rb",
+                            "python3 -m unittest tests.test_api"}) {
+        INFO(one);
+        CHECK(weigh(one, {}) == Weight::small);
+    }
+}
+
+TEST_CASE("heavy: what only has the name of a suite near it is none", "[tools][bash]") {
+    for (const auto* light : {"mkdir -p tests",        "rm -rf build",
+                              "mv test.sh tools/",     "chmod +x test.sh",
+                              "docker build .",        "helm test release",
+                              "python3 app.py",        "python3 tests/fixtures/make.py",
+                              "python3 latest/run.py", "python3 -c 'import test; test.main()'",
+                              "python3 - test",        "node -e 'run()' test",
+                              "node server.js",        "perl -pe s/test/check/ notes",
+                              "bash -n test.sh",       "./deploy.sh build-7",
+                              "just --list",           "rake -T",
+                              "rake db:migrate",       "rails server",
+                              "php artisan migrate",   "composer install"}) {
         INFO(light);
         CHECK(weigh(light, {}) == Weight::light);
     }

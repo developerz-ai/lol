@@ -1,9 +1,12 @@
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
+#include "lol/store/sql.hpp"
 
+#include "support/process_state.hpp"
 #include "support/store_fakes.hpp"
 #include <spawn.h>
 #include <sqlite3.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,7 +15,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -320,6 +325,57 @@ TEST_CASE("a lol.db that cannot be written is named, with a fix", "[store]") {
     CHECK(db.error().message.contains(path.string()));
     CHECK(db.error().message.contains("cannot be written"));
     CHECK(db.error().fix.contains("chown"));
+}
+
+TEST_CASE("the reason that a lol.db cannot be opened is the system's own", "[store]") {
+    // Failure first: a full disk was "disk I/O error" and everything else "unable to open database
+    // file", without a word on what to do.
+    const TempDir dir;
+    const auto path = dir.path() / "home" / ".lol" / "lol.db";
+    {
+        const lol::test::ScopedSignal no_sigxfsz(SIGXFSZ, SIG_IGN);
+        const lol::test::ScopedRlimit files(RLIMIT_FSIZE, 0);
+        REQUIRE(files.ok());
+        const auto db = Db::open(path);
+        REQUIRE_FALSE(db);
+        CHECK(db.error().message ==
+              std::format("{} cannot be written: File too large", path.string()));
+    }
+    // No probe is left behind.
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+        CHECK_FALSE(entry.path().string().contains("probe"));
+    }
+    {
+        const auto first_free = ::dup(0);
+        REQUIRE(first_free > 0);
+        ::close(first_free);
+        const lol::test::ScopedRlimit files(RLIMIT_NOFILE, static_cast<rlim_t>(first_free));
+        REQUIRE(files.ok());
+        const auto db = Db::open(path);
+        REQUIRE_FALSE(db);
+        CHECK(db.error().message.ends_with("Too many open files"));
+        CHECK(db.error().fix.contains("ulimit -n"));
+    }
+    REQUIRE(Db::open(path).has_value());
+    if (::geteuid() != 0) { // root opens any file
+        std::filesystem::remove(path);
+        std::filesystem::permissions(path.parent_path(), std::filesystem::perms::owner_exec);
+        const auto db = Db::open(path);
+        std::filesystem::permissions(path.parent_path(), std::filesystem::perms::owner_all);
+        REQUIRE_FALSE(db);
+        CHECK(db.error().message.ends_with("Permission denied"));
+        CHECK(db.error().fix.contains("chown"));
+    }
+
+    const auto full = detail::cannot_open(path, {.error = ENOSPC});
+    CHECK(full.code == Code::full);
+    CHECK(full.fix.contains("df -h"));
+    CHECK(detail::cannot_open(path, {.error = EROFS}).fix.contains("export HOME="));
+    // Else it was "another lol is writing to it".
+    const auto no_locks = detail::cannot_open(path, {.error = ENOLCK, .locks = true});
+    CHECK(no_locks.code == Code::io);
+    CHECK(no_locks.message.contains("has no file locks"));
+    CHECK(no_locks.fix.contains("local disk"));
 }
 
 TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency]") {

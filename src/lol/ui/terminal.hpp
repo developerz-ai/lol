@@ -84,6 +84,10 @@ private:
     termios saved_;
 };
 
+// Whether a terminal in the mode `now` is as a RawMode leaves it. The line editors of shells turn
+// echo and lines off as well, but not the keys that send a signal. Async-signal-safe.
+[[nodiscard]] bool set_by_lol(const termios& now) noexcept;
+
 // While alive, a fatal signal (TERM, HUP, INT, QUIT, SEGV, BUS, FPE, ILL, ABRT) or exit() first
 // puts the terminal back as it was when the guard was made: termios, cursor, colours, bracketed
 // paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;

@@ -5,6 +5,7 @@
 // #ifdef; what both kernels answer alike (fork, kill, waitid, poll) is called there directly.
 
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -103,6 +105,21 @@ struct Process {
            std::ranges::any_of(group, [](const auto& p) { return !p.second.zombie; });
 }
 
+// The groups of those who still run in the session `leader` leads: `timeout` and a shell with job
+// control each make one of their own, and a signal to the leader's group never gets there.
+[[nodiscard]] inline std::set<pid_t> groups_of_session(pid_t leader) {
+    std::set<pid_t> out;
+    for (const auto& [pid, process] : session_of(leader)) {
+        out.insert(process.pgrp);
+    }
+    return out;
+}
+
+// Sends `signal` (0: none, it only looks) to everyone in a session that one of `leaders` leads but
+// the members of that leader's own group, which kill(-leader) reaches at once. Whether there was
+// anyone. Async-signal-safe: for a fork of lol, which outlives it.
+bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept;
+
 // What a process has used so far, the children it waited for included.
 struct Usage {
     std::chrono::nanoseconds cpu{};
@@ -129,6 +146,16 @@ struct Usage {
 [[nodiscard]] std::vector<std::string> listening_on(std::span<const pid_t> pids);
 
 // --- lol itself ----------------------------------------------------------------------------------
+
+// As the first process of a container (pid 1: docker without `--init`), lol is handed every process
+// whose parent has ended. Nobody else waits for those: each stays a zombie, until the container may
+// start no more. So lol goes on in a child, and this process does what an init does: it waits for
+// every process that ends, and passes signals on, until the child has ended. Not what the keyboard
+// sends, which the child gets itself, and not what would stop it, as nobody there could wake it.
+// The status to end with, in that first process (128 + the signal that ended the child); nullopt:
+// this is lol, go on. Before anything else in main: a fork has one thread.
+// `pid`: this process's own; a test says 1. Linux only: on macOS the first process is never lol.
+[[nodiscard]] std::optional<int> stand_in_for_init(pid_t pid = ::getpid()) noexcept;
 
 // What this system calls itself, in the words of /etc/os-release: `ID=macos`, `VERSION_ID=15.8`.
 [[nodiscard]] std::string release();

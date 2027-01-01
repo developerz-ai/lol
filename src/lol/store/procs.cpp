@@ -19,10 +19,11 @@ enum class Group : std::uint8_t {
     other, // the number now names someone else's group: settle the row, never signal it
 };
 
-// What the recorded group is now. The kernel never hands out a pid still in use as a pgid, so
-// within one boot a live group whose leader is gone or still the recorded one is the recorded
-// group. A leader with another start time is a new process that took the number after the group
-// ended; EPERM is another user's group, which no lol of ours started.
+// What the recorded group is now, with what is left of its session (`timeout` makes a group of its
+// own there). The kernel never hands out a pid still in use as a pgid or a session, so within one
+// boot a live one whose leader is gone or still the recorded one is the recorded one. A leader with
+// another start time is a new process that took the number after the group ended; EPERM is another
+// user's group, which no lol of ours started.
 Group group_of(const Proc& p, TimePoint booted) {
     if (p.pgid <= 1 || p.child.start == 0 || p.started_at < booted) {
         return Group::other;
@@ -36,7 +37,9 @@ Group group_of(const Proc& p, TimePoint booted) {
         return Group::other;
     }
     // What answers may be zombies alone, which nobody has to end.
-    return alive(p.child) || (signalled && os::group_runs(p.pgid)) ? Group::ours : Group::gone;
+    const bool runs =
+        alive(p.child) || (signalled && os::group_runs(p.pgid)) || !os::session_of(p.pgid).empty();
+    return runs ? Group::ours : Group::gone;
 }
 
 } // namespace

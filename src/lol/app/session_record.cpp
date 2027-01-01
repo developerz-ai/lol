@@ -401,8 +401,20 @@ std::expected<void, Error> Session::open_record() {
         saved_last_ = history_.back();
         saved_last_id_ = stored->back().id;
     }
-    if (!work.message.empty()) { // no lol wrote its end
-        agent::add_user_text(history_, cut_off_note(CutOff::closed));
+    plan_ = std::move(work.plan);
+    if (unfinished_) {
+        unfinished_->under_way = work.under_way;
+    }
+    // Until the line that names them is saved.
+    under_way_ = std::move(work.under_way);
+    // No lol wrote its end; or the end of a turn that news began, which is no line's.
+    if (!work.message.empty() || (!unfinished_ && !under_way_.empty())) {
+        agent::add_user_text(history_, cut_off_note(CutOff::closed, under_way_));
+    } else if (!unfinished_ && !history_.empty()) {
+        if (work.last.report.empty() && history_.back().role == provider::Role::assistant) {
+            work.last.report = provider::text_of(history_.back());
+        }
+        last_ = std::move(work.last);
     }
     return launch_.run.model.empty() ? resume_model(still->model) : std::expected<void, Error>{};
 }
@@ -595,6 +607,54 @@ void Session::keep_plan_status() {
                });
 }
 
+void Session::note_plan(std::string_view goal) {
+    const auto plan = facts_->plan();
+    const auto& root = repo_root_.empty() ? cwd_ : repo_root_;
+    std::string dir;
+    if (!plan.dir.empty() && !plan.built) {
+        // That of a file it wrote may lie below the plan's own.
+        const auto own = plan_dir_of(repo_root_, cwd_, plan.dir, {});
+        dir = (own ? own->lexically_relative(root.lexically_normal()) : fs::path{plan.dir})
+                  .generic_string();
+    }
+    const std::scoped_lock lock(agent_mutex_);
+    if (plan.built && !plan_.empty() && goal.contains(plan_)) {
+        plan_.clear();
+    }
+    if (!plan.dir.empty()) {
+        plan_ = std::move(dir);
+    }
+}
+
+std::string Session::plan_to_build() const {
+    const std::scoped_lock lock(agent_mutex_);
+    std::error_code gone;
+    const auto& root = repo_root_.empty() ? cwd_ : repo_root_;
+    return !plan_.empty() && fs::is_directory(root / plan_, gone) ? plan_ + "/" : std::string{};
+}
+
+std::optional<LastReport> Session::last_report() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return last_;
+}
+
+void Session::keep_report(std::string report, ui::Report measured, std::size_t width) {
+    if (unfinished()) {
+        return; // what it is waiting for is said then
+    }
+    measured.running.reset(); // true of this lol alone
+    measured = app::scrubbed(std::move(measured),
+                             [this](std::string_view text) { return scrubber_->scrub(text); });
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        last_ = LastReport{.report = scrubber_->scrub(std::move(report)),
+                           .rows = ui::render_report(measured, width, ui::Style{})};
+    }
+    if (end_saved_) { // else it goes with the end, into the next save
+        save_work();
+    }
+}
+
 void Session::set_unfinished(std::optional<Unfinished> run) {
     // The same goal, or it with what the user added below ("go on"): still the resumed run.
     const auto goes_on = [&run](std::string_view goal) {
@@ -623,6 +683,11 @@ WorkState Session::work_state() {
         if (!state.run && user_work_) {
             state.user_work = *user_work_;
         }
+        if (!state.run && state.message.empty()) {
+            state.last = last_.value_or(LastReport{});
+        }
+        state.plan = plan_;
+        state.under_way = under_way_;
     }
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     scrub(state.message);
@@ -647,9 +712,50 @@ WorkState Session::work_state() {
     return state;
 }
 
+std::optional<std::string> Session::saving_news(const store::Result<void>& saved, bool at_end) {
+    if (saved.has_value() == !save_fails_) {
+        return std::nullopt;
+    }
+    save_fails_ = !saved;
+    if (saved) {
+        return "this session is saved again, with all that was missing";
+    }
+    if (at_end) {
+        return std::nullopt; // save_end() says it
+    }
+    const auto& [code, why, fix] = saved.error();
+    return std::format("this session cannot be saved: {}. The work goes on, but a resume would "
+                       "begin at the last saved step{}",
+                       why,
+                       code == store::Code::full ? std::format(" (fix: {})", fix) : "");
+}
+
+void Session::note_under_way(const provider::ToolCall& call) {
+    auto line = call_line(call, *scrubber_);
+    if (line.empty()) {
+        return;
+    }
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        under_way_.push_back(std::move(line));
+    }
+    const bool fails = [this] {
+        const std::scoped_lock lock(db_mutex_);
+        return save_fails_;
+    }();
+    if (!fails) { // else each call would wait for a locked lol.db, and the user knows
+        save_work();
+    }
+}
+
+void Session::none_under_way() {
+    const std::scoped_lock lock(agent_mutex_);
+    under_way_.clear();
+}
+
 void Session::save_work(std::string_view status) {
     auto work = work_state();
-    const std::scoped_lock lock(db_mutex_);
+    std::unique_lock lock(db_mutex_);
     work.sent = saved_sent_; // the stored messages' own, whatever was sent since
     const auto save = [&]() -> store::Result<void> {
         auto txn = store::Txn::begin(*db_);
@@ -662,11 +768,18 @@ void Session::save_work(std::string_view status) {
         }
         return ok ? txn->commit() : ok;
     };
-    if (const auto ok = save(); !ok) {
+    const auto ok = save();
+    if (ok) {
+        store_typed();
+    } else {
         log::warn("saving the run: {}", ok.error().message);
-        return;
     }
-    store_typed();
+    // A small write can fit where the messages do not: theirs alone says that it works again.
+    const auto news = ok ? std::nullopt : saving_news(ok);
+    lock.unlock(); // the screen has a lock of its own
+    if (news) {
+        fanout_.on_notice(*news);
+    }
 }
 
 void Session::typed(std::span<const ui::Pastes::Piece> line) {
@@ -766,8 +879,13 @@ void Session::save_end(std::string status) {
     end_status_ = std::move(status);
     end_saved_ = save_messages(history_, work_state(), end_status_);
     if (!end_saved_) {
-        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
-                          "step that was (see ~/.lol/logs/)");
+        const auto why = [this] {
+            const std::scoped_lock lock(db_mutex_);
+            return save_error_;
+        }();
+        fanout_.on_notice(std::format("the end of this run could not be saved ({}): a resume goes "
+                                      "on from the last step that was",
+                                      why));
     }
 }
 
@@ -778,7 +896,7 @@ bool Session::keep_end() {
 bool Session::save_messages(const provider::Messages& history,
                             std::optional<WorkState> work,
                             std::string_view status) {
-    const std::scoped_lock lock(db_mutex_);
+    std::unique_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
     auto last_id = saved_last_id_;
     auto as_sent = compacted_ || saved_as_sent_;
@@ -846,8 +964,17 @@ bool Session::save_messages(const provider::Messages& history,
     };
     const auto ok = save();
     saved_all_ = ok.has_value();
+    const auto news = saving_news(ok, !status.empty() && status != "active");
+    const auto tell = [&] {
+        lock.unlock(); // the screen has a lock of its own
+        if (news) {
+            fanout_.on_notice(*news);
+        }
+    };
     if (!ok) {
         log::warn("saving messages: {}", ok.error().message);
+        save_error_ = ok.error().message;
+        tell();
         return false; // the next save retries from the same place
     }
     saved_last_id_ = last_id;
@@ -859,6 +986,7 @@ bool Session::save_messages(const provider::Messages& history,
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;
     store_typed();
+    tell();
     return true;
 }
 

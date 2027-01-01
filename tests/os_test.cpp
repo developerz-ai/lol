@@ -3,6 +3,7 @@
 #include "lol/os/file.hpp"
 #include "lol/os/process.hpp"
 
+#include "support/children.hpp"
 #include "support/platform.hpp"
 #include "support/temp_dir.hpp"
 #include <arpa/inet.h>
@@ -11,9 +12,13 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -360,6 +365,36 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));
 }
 
+TEST_CASE("os: signal_sessions reaches who left the leader's group, and nobody else", "[os]") {
+    std::array<int, 2> ready{-1, -1};
+    REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
+    const os::Fd told{ready[0]};
+    os::Fd tell{ready[1]}; // held by the member as long as it runs
+    const Forked leader([&] {
+        ::setsid();
+        const pid_t member = ::fork();
+        ::setpgid(member, member);
+        if (member == 0) {
+            (void)!::write(tell.get(), "x", 1);
+            ::alarm(60); // should nobody end it
+        } else {
+            tell.reset();
+        }
+        ::pause();
+    });
+    tell.reset();
+    char word = 0;
+    REQUIRE(::read(told.get(), &word, 1) == 1);
+    const std::array leaders{leader.pid()};
+    CHECK(os::groups_of_session(leader.pid()).size() == 2);
+    CHECK_FALSE(os::signal_sessions(std::array{pid_t{0x3ffffffe}}, 0)); // above pid_max
+    CHECK(os::signal_sessions(leaders, 0));                             // it only looks
+    CHECK_FALSE(readable_within(told.get(), 50));
+    CHECK(os::signal_sessions(leaders, SIGKILL));
+    CHECK(readable_within(told.get(), 3000));
+    CHECK(os::start_time(leader.pid()));
+}
+
 TEST_CASE("os: who leaves a group or a session while it is read is not in it", "[os]") {
     // Listed with the group it had gone to, it was signalled there.
 #if defined(__linux__)
@@ -404,6 +439,99 @@ TEST_CASE("os: who leaves a group or a session while it is read is not in it", "
     }
 #endif
 }
+
+#if defined(__linux__)
+TEST_CASE("os: the first process of a container waits for orphans and passes signals on", "[os]") {
+    // As pid 1 lol left each command's orphans zombies: a container with a limit of 60 processes
+    // could start none after 16 steps.
+    REQUIRE_FALSE(os::stand_in_for_init()); // any other process is none
+    const bool killed = GENERATE(false, true);
+    CAPTURE(killed);
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const os::Fd told{ends[0]};
+    os::Fd tell{ends[1]};
+    const pid_t first = ::fork();
+    REQUIRE(first >= 0);
+    if (first == 0) {
+        ::prctl(PR_SET_CHILD_SUBREAPER, 1); // what being pid 1 means for orphans
+        if (const auto status = os::stand_in_for_init(1)) {
+            ::_exit(*status);
+        }
+        ::alarm(20); // its end when no signal comes
+        sigset_t term{};
+        sigemptyset(&term);
+        sigaddset(&term, SIGTERM);
+        ::pthread_sigmask(SIG_BLOCK, &term, nullptr);
+        for (int i = 0; i < 20; ++i) {
+            const pid_t parent = ::fork();
+            if (parent == 0) {
+                const pid_t soon_gone = ::getpid();
+                if (::fork() == 0) {
+                    while (::getppid() == soon_gone) {
+                        ::usleep(100); // until it is an orphan
+                    }
+                }
+                ::_exit(0);
+            }
+            ::waitpid(parent, nullptr, 0);
+        }
+        const pid_t self = ::getpid();
+        (void)!::write(tell.get(), &self, sizeof self);
+        int got = 0;
+        ::sigwait(&term, &got);
+        ::_exit(7);
+    }
+    tell.reset();
+    pid_t second = 0; // where lol goes on
+    REQUIRE(::read(told.get(), &second, sizeof second) == static_cast<ssize_t>(sizeof second));
+    const auto give_up = std::chrono::steady_clock::now() + 10s;
+    while (lol::test::children_of(first).size() > 1 && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(lol::test::children_of(first) == std::vector{second});
+    ::kill(killed ? second : first, killed ? SIGKILL : SIGTERM);
+    int status = 0;
+    REQUIRE(::waitpid(first, &status, 0) == first);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == (killed ? 128 + SIGKILL : 7));
+}
+
+TEST_CASE("os: the first process of a container ends where SIGCHLD was ignored before it", "[os]") {
+    // Failure first: a child that ended before the signal had its default back was reaped by the
+    // kernel, and the first process waited for it for ever.
+    const pid_t first = ::fork();
+    REQUIRE(first >= 0);
+    if (first == 0) {
+        (void)::signal(SIGCHLD, SIG_IGN);
+        // fork() returns here only once the child is over.
+        ::pthread_atfork(
+            nullptr,
+            [] {
+                siginfo_t over{};
+                while (::waitid(P_ALL, 0, &over, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+                       over.si_pid == 0) {
+                    ::usleep(100);
+                }
+            },
+            nullptr);
+        ::_exit(os::stand_in_for_init(1).value_or(7)); // 7: in the child, at once
+    }
+    int status = 0;
+    const auto give_up = std::chrono::steady_clock::now() + 10s;
+    pid_t ended = 0;
+    while ((ended = ::waitpid(first, &status, WNOHANG)) == 0 &&
+           std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(5ms);
+    }
+    if (ended == 0) {
+        ::kill(first, SIGKILL);
+        ::waitpid(first, &status, 0);
+    }
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 7);
+}
+#endif
 
 TEST_CASE("os: a process has the name of the program it runs", "[os]") {
     // Until its exec it has this one's.

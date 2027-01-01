@@ -553,24 +553,38 @@ void Job::share_slot() {
     });
 }
 
+TaskTable::Place::~Place() {
+    if (table_ != nullptr) {
+        const std::scoped_lock lock(table_->mutex_);
+        --table_->reserved_;
+    }
+}
+
+std::size_t TaskTable::live() const {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(tasks_, [](const auto& kv) { return !kv.second.job->settled(); }));
+}
+
+std::expected<TaskTable::Place, std::string> TaskTable::reserve() {
+    const std::scoped_lock lock(mutex_);
+    const auto taken = live() + reserved_;
+    if (taken >= max_running_) {
+        return std::unexpected(std::format("not started: {} background tasks are running (the "
+                                           "cap). Nothing of this call ran. Stop one first: kill "
+                                           "-TERM -<pgid>",
+                                           taken));
+    }
+    ++reserved_;
+    return Place{*this};
+}
+
 std::expected<void, std::string> TaskTable::adopt(std::string id,
                                                   std::shared_ptr<Job> job,
                                                   std::string description,
                                                   std::shared_ptr<Reminders> notify,
-                                                  Origin origin) {
+                                                  std::optional<Place> place) {
     {
         const std::scoped_lock lock(mutex_);
-        std::size_t live = 0;
-        for (const auto& [k, e] : tasks_) {
-            if (!e.job->settled()) {
-                ++live;
-            }
-        }
-        if (live >= max_running_ && origin == Origin::started) {
-            return std::unexpected(std::format(
-                "{} background tasks are running (the cap); stop one first (kill -TERM -<pgid>)",
-                live));
-        }
         while (tasks_.size() >= kKeepSettled) {
             const auto it = std::ranges::find_if(
                 tasks_, [](const auto& kv) { return kv.second.job->settled(); });
@@ -583,6 +597,9 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
             return std::unexpected(std::format("task id {} is already in use", id));
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
+        if (place && std::exchange(place->table_, nullptr) != nullptr) {
+            --reserved_; // the task counts from here on
+        }
     }
     job->keep_log(); // before the reminder below names the log
     job->share_slot();
@@ -646,8 +663,7 @@ std::string TaskTable::output_of(const std::string& id) const {
 
 std::size_t TaskTable::running() const {
     const std::scoped_lock lock(mutex_);
-    return static_cast<std::size_t>(
-        std::ranges::count_if(tasks_, [](const auto& kv) { return !kv.second.job->settled(); }));
+    return live();
 }
 
 void TaskTable::kill_all() noexcept {

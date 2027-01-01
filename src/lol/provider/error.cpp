@@ -577,33 +577,6 @@ Said said_by(const boost::json::value& v, int status) {
     return said;
 }
 
-// One line that cannot move the cursor: control characters (C0, DEL, C1) become spaces, runs of
-// spaces one.
-std::string one_line(std::string_view text) {
-    std::string out{};
-    out.reserve(text.size());
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        const bool c1 = c == 0xC2 && i + 1 < text.size() &&
-                        static_cast<unsigned char>(text[i + 1]) >= 0x80 &&
-                        static_cast<unsigned char>(text[i + 1]) < 0xA0;
-        if (c1) {
-            ++i;
-        }
-        if (c1 || c <= 0x20 || c == 0x7F) {
-            if (!out.empty() && out.back() != ' ') {
-                out += ' ';
-            }
-        } else {
-            out += text[i];
-        }
-    }
-    if (out.ends_with(' ')) {
-        out.pop_back();
-    }
-    return out;
-}
-
 std::string body_line(const Error& error) {
     constexpr std::size_t kCut = 300;
     boost::system::error_code ec{};
@@ -629,6 +602,31 @@ std::string body_line(const Error& error) {
 }
 
 } // namespace
+
+std::string one_line(std::string_view text) {
+    std::string out{};
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        const bool c1 = c == 0xC2 && i + 1 < text.size() &&
+                        static_cast<unsigned char>(text[i + 1]) >= 0x80 &&
+                        static_cast<unsigned char>(text[i + 1]) < 0xA0;
+        if (c1) {
+            ++i;
+        }
+        if (c1 || c <= 0x20 || c == 0x7F) {
+            if (!out.empty() && out.back() != ' ') {
+                out += ' ';
+            }
+        } else {
+            out += text[i];
+        }
+    }
+    if (out.ends_with(' ')) {
+        out.pop_back();
+    }
+    return out;
+}
 
 std::string describe(const Error& error) {
     std::string out = error.provider;

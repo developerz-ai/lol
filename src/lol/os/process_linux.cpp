@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -176,16 +177,16 @@ Fd open_proc(pid_t pid) {
     return Fd(::open(std::format("/proc/{}", pid).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 }
 
-// The numbers in /proc: every process there is.
-std::vector<pid_t> pids() {
-    std::vector<pid_t> out;
+// Calls `each` with every number in /proc: every process there is. Async-signal-safe if `each` is.
+template <typename Each>
+void each_pid(Each each) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open
     const Fd proc(::open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     alignas(8) std::array<char, 32UZ * 1024> buf; // NOLINT(*-member-init): read_entries fills it
     while (proc) {
         const auto got = read_entries(proc.get(), buf);
         if (got <= 0) {
-            break;
+            return;
         }
         for (std::size_t at = 0; at < static_cast<std::size_t>(got);) {
             const auto entry = entry_at(buf.data(), at);
@@ -194,10 +195,15 @@ std::vector<pid_t> pids() {
             pid_t pid = 0;
             const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
             if (r.ec == std::errc{} && r.ptr == name.data() + name.size()) {
-                out.push_back(pid);
+                each(pid);
             }
         }
     }
+}
+
+std::vector<pid_t> pids() {
+    std::vector<pid_t> out;
+    each_pid([&out](pid_t pid) { out.push_back(pid); });
     return out;
 }
 
@@ -249,6 +255,17 @@ std::map<pid_t, Process> group_of(pid_t pgid) {
 std::map<pid_t, Process> session_of(pid_t leader) {
     return processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; },
                         [leader](const Process& p) { return p.session == leader && !p.zombie; });
+}
+
+bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept {
+    bool any = false;
+    each_pid([&](pid_t pid) {
+        const pid_t session = ::getsid(pid);
+        if (std::ranges::contains(leaders, session) && ::getpgid(pid) != session) {
+            any = ::kill(pid, signal) == 0 || any;
+        }
+    });
+    return any;
 }
 
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {
@@ -411,6 +428,38 @@ std::vector<std::string> listening_on(std::span<const pid_t> pids) {
         }
     }
     return {found.begin(), found.end()};
+}
+
+std::optional<int> stand_in_for_init(pid_t pid) noexcept {
+    if (pid != 1) {
+        return std::nullopt;
+    }
+    sigset_t all{};
+    sigset_t was{};
+    sigfillset(&all);
+    ::pthread_sigmask(SIG_SETMASK, &all, &was); // none is lost before it is waited for
+    // Inherited as ignored, nobody is told how a child ended: before there is one.
+    (void)::signal(SIGCHLD, SIG_DFL);
+    const pid_t child = ::fork();
+    if (child <= 0) { // lol; or no process to be had: then lol as it is
+        ::pthread_sigmask(SIG_SETMASK, &was, nullptr);
+        return std::nullopt;
+    }
+    for (;;) {
+        int status = 0;
+        for (pid_t ended = 0; (ended = ::waitpid(-1, &status, WNOHANG)) > 0;) {
+            if (ended == child) {
+                return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            }
+        }
+        siginfo_t info{};
+        const int signal = ::sigwaitinfo(&all, &info);
+        const bool keyboard = info.si_code == SI_KERNEL && signal != SIGHUP;
+        const bool stops = signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU;
+        if (signal > 0 && signal != SIGCHLD && !keyboard && !stops) {
+            (void)::kill(child, signal);
+        }
+    }
 }
 
 std::string release() {

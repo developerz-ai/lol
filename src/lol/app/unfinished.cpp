@@ -1,5 +1,6 @@
 #include "lol/app/unfinished.hpp"
 
+#include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
@@ -9,6 +10,7 @@
 #include <boost/json/value_from.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <format>
@@ -357,11 +359,21 @@ std::string to_json(const WorkState& state) {
         todo.push_back(std::move(entry));
     }
     o["todo"] = std::move(todo);
+    if (!state.under_way.empty()) {
+        o["under_way"] = array_of(state.under_way);
+    }
     if (!state.sent.model.empty()) {
         o["sent"] = to_json(state.sent);
     }
     if (state.estimated) {
         o["estimated"] = true;
+    }
+    if (state.last != LastReport{}) {
+        o["last"] =
+            json::object{{"report", state.last.report}, {"rows", array_of(state.last.rows)}};
+    }
+    if (!state.plan.empty()) {
+        o["plan"] = state.plan;
     }
     // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
     return simd::valid_utf8(json::serialize(o));
@@ -414,6 +426,11 @@ WorkState work_state_from(std::string_view text) {
     state.message = text_at(*o, "message");
     state.user_work = user_work_at(*o);
     state.estimated = flag_at(*o, "estimated");
+    if (const auto* v = o->if_contains("last"); v != nullptr && v->is_object()) {
+        state.last = {.report = text_at(v->get_object(), "report"),
+                      .rows = list_at(v->get_object(), "rows")};
+    }
+    state.plan = text_at(*o, "plan");
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {
@@ -426,6 +443,7 @@ WorkState work_state_from(std::string_view text) {
             }
         }
     }
+    state.under_way = list_at(*o, "under_way");
     if (const auto* v = o->if_contains("sent"); v != nullptr) {
         state.sent = sent_from(*v);
     }
@@ -440,7 +458,36 @@ bool awaits_judge(const Unfinished& run) {
 
 } // namespace
 
-std::string cut_off_note(CutOff by) {
+std::string call_line(const provider::ToolCall& call, const config::Scrubber& scrubber) {
+    constexpr auto kChangeNothing = std::to_array<std::string_view>(
+        {"read", "grep", "glob", "web", "skill", "todo", "done_when", "ask"});
+    constexpr std::size_t kMost = 600; // bytes
+    if (std::ranges::contains(kChangeNothing, call.name)) {
+        return {};
+    }
+    // Scrubbed before the cut: half a key is no longer one the scrubber knows.
+    return agent::opening(
+        scrubber.scrub(std::format("{} {}", call.name, json::serialize(call.args))), kMost);
+}
+
+namespace {
+
+// Of calls that a resume cannot know the end of; empty for none.
+std::string cut_calls(std::span<const std::string> under_way) {
+    if (under_way.empty()) {
+        return {};
+    }
+    std::string out = "These calls were under way and their results are lost. Each may have run, "
+                      "whole or in part: look at what it was to change before you send it again.\n";
+    for (const auto& call : under_way) {
+        out += std::format("- {}\n", call);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string cut_off_note(CutOff by, std::span<const std::string> under_way) {
     constexpr std::string_view kGoOn = "Go on with it only if the user's next message says so.";
     switch (by) {
     case CutOff::esc:
@@ -449,8 +496,10 @@ std::string cut_off_note(CutOff by) {
     case CutOff::closed:
         return std::format(
             "<lol-reminder>lol was closed here, before you were done: what your last step did may "
-            "be missing above, and its background commands and subagents ended with it. "
+            "be missing above, and its background commands and subagents ended with it.{}{} "
             "{}</lol-reminder>",
+            under_way.empty() ? "" : "\n",
+            cut_calls(under_way),
             kGoOn);
     case CutOff::failed:
         break;
@@ -483,7 +532,8 @@ std::string after_resume(const Unfinished& run, std::string_view line, std::stri
         "Its background commands and subagents ended with it; their files, branches and "
         "worktrees are still there (`git worktree list`, `gh pr list`). Start again what is still "
         "needed.\n"
-        "Goal:\n{}\n",
+        "{}Goal:\n{}\n",
+        cut_calls(run.under_way),
         run.goal);
     const auto add = [&out](std::string_view title, const std::vector<std::string>& items) {
         if (items.empty()) {

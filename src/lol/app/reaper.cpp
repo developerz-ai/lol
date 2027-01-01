@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstddef>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -62,14 +64,19 @@ std::expected<void, std::string> reap_orphans(store::Db& db, std::chrono::millis
     if (!orphans) {
         return std::unexpected(orphans.error().message);
     }
-    std::vector<pid_t> groups;
-    groups.reserve(orphans->size());
+    // Each with the groups its processes made in its session (`timeout` makes one).
+    std::vector<std::set<pid_t>> of_orphan;
+    std::set<pid_t> groups;
     for (const auto& p : *orphans) {
-        groups.push_back(p.pgid);
+        auto& its = of_orphan.emplace_back(os::groups_of_session(p.pgid));
+        its.insert(p.pgid);
+        groups.insert(its.begin(), its.end());
     }
-    const auto left = end_groups(std::move(groups), grace);
-    for (const auto& p : *orphans) {
-        if (std::ranges::contains(left, p.pgid)) {
+    const auto left = end_groups({groups.begin(), groups.end()}, grace);
+    for (std::size_t i = 0; i < orphans->size(); ++i) {
+        const auto& p = (*orphans)[i];
+        const auto& its = of_orphan[i];
+        if (std::ranges::any_of(left, [&its](pid_t group) { return its.contains(group); })) {
             log::warn("reap: group {} ({}) survived SIGKILL", p.pgid, p.cmd);
             continue; // keep the row: the next start tries again
         }
