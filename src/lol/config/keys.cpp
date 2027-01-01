@@ -256,8 +256,8 @@ KeyResolver::KeyResolver(EnvLookup env, CommandRunner run, std::chrono::millisec
     : env_{std::move(env)}, run_{std::move(run)}, rest_{rest} {
 }
 
-bool KeyResolver::rests(const Command& command) const {
-    return command.late && std::chrono::steady_clock::now() - command.late_at < rest_;
+std::optional<Error> KeyResolver::rests(const Command& command) const {
+    return std::chrono::steady_clock::now() - command.late_at < rest_ ? command.late : std::nullopt;
 }
 
 std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
@@ -320,8 +320,8 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
         if (entry->value && (*entry->value != refused || entry->runs != runs)) {
             return *entry->value;
         }
-        if (rests(*entry)) {
-            return std::unexpected(*entry->late);
+        if (auto late = rests(*entry)) {
+            return std::unexpected(std::move(*late));
         }
     }
     auto output = run_(command);

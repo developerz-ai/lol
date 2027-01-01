@@ -102,9 +102,10 @@ export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
 ];
 
 /** How many test cases a Catch2 run's summary says ran: "All tests passed (… in N test cases)" or
- * "test cases: N | …"; 0 when it says neither (a crash before the summary). */
+ * "test cases: N | …"; 0 when it says neither (a crash before the summary). The last one counts: a
+ * process that a test forked, and a signal ended, prints one of its own before. */
 export function casesRun(output: string): number {
-  const match = /in (\d+) test cases?\)|test cases:\s+(\d+)/.exec(output);
+  const match = [...output.matchAll(/in (\d+) test cases?\)|test cases:\s+(\d+)/g)].at(-1);
   return Number(match?.[1] ?? match?.[2] ?? 0);
 }
 

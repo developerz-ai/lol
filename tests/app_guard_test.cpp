@@ -225,6 +225,7 @@ TEST_CASE("guard: it ends what a listed command runs in a group of its own", "[a
     REQUIRE(leader >= 0);
     if (leader == 0) {
         ::setsid();
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
         const pid_t member = ::fork();
         ::setpgid(member, member); // in both, whichever runs first
         if (member == 0) {
@@ -262,7 +263,8 @@ TEST_CASE("guard: a lol inside a command of lol keeps its guard until that is do
     REQUIRE(inner >= 0);
     if (inner == 0) {
         ::setsid();
-        const pid_t tool = ::fork(); // before the guard, whose pipe it would hold
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
+        const pid_t tool = ::fork();      // before the guard, whose pipe it would hold
         if (tool == 0) {
             ::setsid();
             (void)::signal(SIGTERM, SIG_IGN);

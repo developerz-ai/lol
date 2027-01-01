@@ -195,6 +195,7 @@ TEST_CASE("reaper: what a command ran in a group of its own is ended, its leader
     os::Fd held{ends[1]}; // by the member alone, as long as it runs
     const Child leader([&held] {
         ::setsid();
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
         const pid_t member = ::fork();
         ::setpgid(member, member); // in both, whichever runs first
         if (member == 0) {

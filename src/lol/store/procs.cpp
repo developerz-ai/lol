@@ -33,7 +33,8 @@ Group group_of(const Proc& p, TimePoint booted) {
         return Group::other;
     }
     const bool signalled = ::kill(-p.pgid, 0) == 0;
-    if (!signalled && errno == EPERM) {
+    // macOS answers so for a group of zombies alone, too.
+    if (!signalled && errno == EPERM && os::group_runs(p.pgid)) {
         return Group::other;
     }
     // What answers may be zombies alone, which nobody has to end.

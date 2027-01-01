@@ -70,8 +70,8 @@ private:
         std::chrono::steady_clock::time_point late_at;
     };
 
-    // With mutex_ held: that it is not to be run again yet.
-    [[nodiscard]] bool rests(const Command& command) const;
+    // With mutex_ held: why it is not to be run again yet.
+    [[nodiscard]] std::optional<Error> rests(const Command& command) const;
 
     [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command,
                                                              std::string_view refused = {});
