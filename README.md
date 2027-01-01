@@ -29,9 +29,9 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
 lol "/goal add discount codes to the checkout"
 ```
-The script checks the release's signature, then helps you pick a model. You need:
+The script checks the release's signature, then helps you pick a model. If your shell does not find `lol` afterwards, run the line the script printed last. You need:
 - Linux (x86_64 or aarch64), or macOS 15 or newer on Apple silicon, with `git`;
-- a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks the OpenAI or the Anthropic API, a local server too;
+- a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks the OpenAI or the Anthropic API, a local server too. A Claude or ChatGPT plan is no key: it needs [a router](docs/guide/providers.md#pool-your-subscriptions-and-keys) in between;
 - for pull requests, a repo on GitHub and [`gh`](https://cli.github.com), logged in.
 
 > [!WARNING]

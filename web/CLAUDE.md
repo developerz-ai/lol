@@ -15,19 +15,19 @@ queries, jobs, MCP tools, published operations and tests it touches, each with p
 
 | Rule | Detail | Refused by |
 |---|---|---|
-| One gate | `bun run verify` — `bunx x verify`, which builds what its `budgets` step weighs. Green means shippable; never merge red. CI runs the same gate, cut into parts: `bun run verify plan --json` names them, each runner runs `bun run setup && bun run verify --only <steps>`, and `bun run verify merge` is the verdict | the gate itself, and `.github/workflows/ci.yml` on every push and PR; `.github/workflows/web-images.yml` publishes only a commit it passed |
+| One gate | `bun run verify` — `bunx x verify`, which builds what its `budgets` step weighs. Green means shippable; never merge red. The repository's gate runs it as `../bin/check --only web`; CI runs that, cut into the parts of `../.github/workflows/ci.yml` (`web-*`), and its `web-verdict` makes them one verdict | the gate itself, and that workflow when something `web/` reads changed; `../.github/workflows/web-images.yml` publishes only a commit it passed |
 | Coverage | the unit suite covers 95% of the lines and functions of this app's own source — every file under `apps/` and `packages/`, one no test loads counted at 0%. A floor, not the goal: a test added to raise it is proven by mutation — break the source, watch it go red, restore | `X_COVERAGE_BELOW_FLOOR` on the `unit` step; `coverage` in `x.verify.json` states the floor, and it only rises |
 | Many agents | a worker: `bun test ./<file>`, `bunx x test --filter <path>`; the coordinator: the gate, once | review |
 | One way | generators, not hand-rolled files: `bunx x g resource`, `bunx x g action`, `bunx x g route` | review |
-| Surfaces | `site/` is 0kb JS and may not import `app/`; `shared/` is a leaf | `X_BOUNDARY_SITE_TO_APP` |
+| Surfaces | a page of `site/` states in its `budget` how much JS it may send, and may not import `app/`; `shared/` is a leaf | `X_BOUNDARY_SITE_TO_APP` |
 | Data | routes call actions and queries; only `repo.ts` touches the database | `X_BOUNDARY_ROUTE_TO_DB` |
 | Repos | a `repo.ts` reads through the typed handle, never a `sql` literal it can express; reported, not refused: an `await` per loop turn outside `expectedQueryLoop('<why>', fn)`, a bare `.all()` (it stops at 50 rows: say `.limit(n)`) | `repo-raw-sql`, `repo-await-in-loop`, `repo-unbounded` |
 | Fan-out | a database call per element of a list runs through `mapBounded(rows, fn, { width })` from `@ultimat3/core` — never `Promise.all(rows.map(async …))`, one statement per row at once; a `// why:` on the line admits a list bounded where it is built | `unbounded-fanout` |
 | Jobs | a job's `.enqueue()` is awaited, so a refused one is never lost | `unawaited-enqueue` |
 | Vendors | a server `fetch(` carries a `signal` in its own options — better, it is `outbound()` from `@ultimat3/core/outbound`: a deadline, the caller's signal, safe-only retry | `raw-fetch` |
-| Runtime | every Bun pin — `packageManager`, `.bun-version`, CI's `bun-version:`, the image's `FROM oven/bun:` — names the version `engines.bun` declares, and an image builds on a digest | `runtime-pin` |
+| Runtime | every Bun pin — CI's `bun-version:`, the image's `FROM oven/bun:` — names the version `engines.bun` declares, and an image builds on a digest | `runtime-pin` |
 | Env | declared in `envSchema` | `undeclared-env` |
-| Polling | an island re-reads a query on a timer with `useQuery(ref, input, { poll: pollEvery(ms) })` (`@ultimat3/realtime`), anything else with `visibleInterval(run, ms)` from `@ultimat3/core/page` — no call while the tab is hidden, none after a lost session — never a bare `setInterval(`; a `// why:` on the line admits a tick that is not a read | `raw-interval` |
+| Polling | an island reads again on a timer with `visibleInterval(run, ms)` from `@ultimat3/core/page` — no call while the tab is hidden, none after a lost session — never a bare `setInterval(`; a `// why:` on the line admits a tick that is not a read | `raw-interval` |
 | Confirmation | a destructive act asks through `ConfirmDialog` from `@ultimat3/ui` — Cancel focused, a native post, stays open on a refusal — never `confirm(`; a `// why:` on the line admits a call that is not that question | `native-confirm` |
 | Errors | never `throw new Error` — declare each code once, `defineError({ code, title, status, cause, fix })` from `@ultimat3/core/page`, and throw its class; never a handwritten `UltimateError` subclass | `bare-error`, `error-declared` |
 | Money | `{ minor, currency }`, never a float — `money()` on the column | the type: `price: 19.99` is TS2322, `number` is not `MoneyInput` |
@@ -39,9 +39,9 @@ queries, jobs, MCP tools, published operations and tests it touches, each with p
 | Layers | a `z-index` is a named layer, never a number | `raw-z-index` |
 | Shadows | a shadow comes off the shadow scale, never a hand-written offset and blur | `raw-shadow` |
 | Timing | a duration and an easing curve come off the motion scale — `motionTiming()` from `@ultimat3/ui/motion` in TypeScript — never a literal | `raw-motion`, `raw-motion-script` |
-| Motion adapter | animation through `@ultimat3/ui/motion` and `@ultimat3/effects`, never an animation or shader library | `motion-adapter` |
+| Motion adapter | animation through `@ultimat3/ui/motion`, never an animation or shader library; `guards/shipped.json` allows three.js for 3D files | `motion-adapter` |
 | Frame loops | `frameLoop(tick, { el })` from `@ultimat3/ui/motion`, never a bare `requestAnimationFrame(`; a `// why:` admits one | `raw-frame-loop` |
-| Effects | a `<canvas>` or WebGL context only inside `EffectCanvas` (`@ultimat3/effects`), whose `fallback` is required | `effect-without-fallback` |
+| Effects | none here: no `<canvas>`, WebGL context or `navigator.gpu` in a page or component | `effect-without-fallback` |
 | Classes | a class a component reads off its stylesheet is one that sheet compiles | `undefined-style-class` |
 | Native attributes | a native JSX tag spells DOM attributes in lowercase (`minlength`, `tabindex`), never Solid 1's camelCase | `legacy-jsx-attribute` |
 | Properties | a custom property a stylesheet reads is one the app declares | `undeclared-custom-property` |
@@ -81,8 +81,8 @@ browser-only mount, a container entry point — carries its `why`, and is printe
 Every test the scaffold and the generators write is the idiom to copy. A `*.live.test.ts` runs
 on a real Postgres, a `*.e2e.test.ts` in a real browser; the rest on `unit`, in memory.
 
-A suite that needs a real server reads it from `docker/test-services.env`: Postgres 18, Redis, NATS
-and S3 from `docker/docker-compose.test.yml`, in RAM, with durability and logging off.
+A suite that needs a real database reads it from `docker/test-services.env`: Postgres 18 from
+`docker/docker-compose.test.yml`, in RAM, with durability and logging off.
 `bun run verify` starts it itself when nothing answers at `TEST_DATABASE_URL` and Docker is
 there; by hand it is `docker compose -f docker/docker-compose.test.yml up -d --wait` then
 `set -a; . docker/test-services.env; set +a`. A resource a test opens is held with
@@ -91,12 +91,12 @@ the test ends:
 
 | What | How its test runs it | Copy from |
 |---|---|---|
-| a page | `renderRoute(page, { url, actor })` — `load`, `meta` and the page on one resolution; assert on `view.text`, `view.html`, `view.meta`, `view.islands` | `apps/web/app/dashboard/page.test.ts` |
-| a component | `renderView(Component, props)` | `apps/web/shared/shell.test.ts` |
-| an island | `mountIsland`, once per state its `*.island.states.ts` declares | `apps/web/shared/theme-toggle.island.test.ts` |
+| a page | `renderRoute(page, { url, actor })` — `load`, `meta` and the page on one resolution; assert on `view.text`, `view.html`, `view.meta`, `view.islands` | `apps/web/app/deck/page.test.ts` |
+| a component | `renderView(Component, props)` | `apps/web/app/deck/parts/kit.test.ts` |
+| an island | `mountIsland`, once per state its `*.island.states.ts` declares | `apps/web/site/copy.island.test.ts` |
 | an action or a query | `target.as(actor, input)` — the refusal first, then what it answers | `apps/web/api/health.test.ts` |
 | a job, a task, a backfill | `test('…', async ({ runJobs }) => …)` — a worker in this process; assert on `trace.steps` and each run's `outcome` | what `bunx x g job` writes |
-| a repo, a seed | as an actor, `runWithContext(ctxOf({ actor }), …)`, with `driver.reset?.()` after each | `packages/db/src/seed.test.ts` |
+| a repo | as an actor, `runWithContext(ctxOf({ actor }), …)` | `packages/db/src/client.test.ts` |
 
 Money is the one row with no guard, deliberately: a float has no static signature a text rule can
 see, and the type already fires — measured, `price: 19.99` in a seed is
@@ -124,8 +124,8 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 | Rule | Refused by |
 |---|---|
 | every colour pair a theme changes meets WCAG 2.2 AA | `defineTheme`: `X_UI_CONTRAST_INSUFFICIENT` |
-| motion is optional: loops and effects stop for reduced motion, a hidden tab and `MotionToggle` | `raw-frame-loop`, `motion-adapter` |
-| an effect's static frame renders first, so `site/` stays 0kb JS | `effect-without-fallback`, the `budgets` step |
+| motion is optional: none with reduced motion, no loop in a hidden tab | `motion-reduced` (reported), `raw-frame-loop` |
+| a page sends no more JS than its `budget` says | the `budgets` step |
 | a look is matched by measurement: `bunx x shot <route> --against .x/design/<slug>` | recorded, never gating |
 
 ## Agent tools
@@ -135,7 +135,6 @@ Commands: `bun run setup`, `bun run dev`, `bun run verify`, `bunx x g <primitive
 | `x.manifest.json` | every route, action, query, job and policy, generated — read it before searching the tree | `bunx x manifest` rewrites it |
 | `bunx x impact <file|primitive> --json` · `bunx x graph --json` | what an edit reaches, and the app as one graph (declared, import and observed edges) | rebuilt on every call |
 | `.mcp.json` | the dev tools over MCP: routes, schema, policies, the database, tests, the gate — `bunx x mcp tools` lists them | a client that reads `.mcp.json` starts it; from any other, run `bunx @ultimat3/cli mcp serve --transport stdio` here |
-| `POST /mcp` | this app's own tools — every action declaring `mcp: { expose: true }` — for a remote agent | `apps/web/mcp.ts`; under `bun run dev`, `Authorization: Bearer dev-agent.admin`, else an API key |
 | `.claude/skills/` | `feature` (hive, one PR, done when merged), `planx`, `verify`, `upgrade`, `design-research` | plain markdown any agent can follow; `bunx x kit` keeps them current |
 
 Notes for web:

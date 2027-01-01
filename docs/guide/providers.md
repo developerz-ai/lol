@@ -7,6 +7,8 @@ lol [finds the rest itself](../idea/02-providers-and-profiles.md#everything-else
 ## Pool your subscriptions and keys
 Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) is a server you run yourself: you add the accounts to it once, and it gives you one address and one key. When a plan reaches its limit, the router sends the next request to another account that has the model. The logins stay on your server. Pool accounts that are yours to use that way: each plan has its own terms.
 
+Read Anthropic's before you add a Claude plan. Its [legal page](https://code.claude.com/docs/en/legal-and-compliance) says, `As of 2027-01-01`, that the sign-in of a plan "is designed to support ordinary use of Claude Code and other native Anthropic applications", and that third-party developers may not "route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users". It may enforce that "without prior notice". Whether a router you host for yourself falls under it is for you to settle with Anthropic.
+
 **Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), then give lol its address:
 ```
 $ lol connect router.example.com
