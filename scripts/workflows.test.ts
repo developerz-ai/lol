@@ -1065,6 +1065,11 @@ esac`,
   // Failure first: v1.18.0 was out 28 minutes before the run with the long tests and macOS's
   // end-to-end ones began, and that one ended red.
   test('a run of every job has passed on the same files, on main or on the branch before', async () => {
+    // What makes a run by hand one of every job: it cannot be told to warm caches only. A run that
+    // warm.yml calls is listed as one of warm.yml's.
+    expect((Bun.YAML.parse(ci) as { on: Record<string, unknown> }).on['workflow_dispatch']).toBe(
+      null,
+    );
     const graded = async (whole: readonly string[] | null) =>
       preflight('v1.2.0', '6 completed success', 'no', undefined, undefined, whole);
     for (const whole of [
