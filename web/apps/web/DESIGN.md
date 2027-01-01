@@ -105,9 +105,13 @@ By its own room and not by the window: a task's row, one line instead of two fro
 
 **The files are a window over the page**, with a rim of 12 px that says what lies below and a title no higher than its button; on a phone it is the page. At its left the tree, what changed, or what was looked for; beside it the file. A file that changed can be seen as it is, with a mark in its margin at each place, or beside what it was: lines that came on green, lines that went on red, long stretches that are the same folded away. What is typed looks as what is read: the same letters, margin and colours.
 
+**Keys** stand where they help and weigh nothing: `micro`, `fg-muted`, no edge and no ground, at the right of what they do. Never a second line for one, and none under a finger (`hover: none`). Where no file is open five of them stand in the middle of the empty pane, and that is all that is there. A menu has one only where the key does the same on the row itself.
+
+**A low window**, under 30 rem: a phone on its side, a page enlarged to 400 %. Head, tabs and plan would leave a task a line or none. They stand still no longer but scroll away with what lol wrote, in one page with one scrollbar; the line to write in stays at the bottom from 22 rem on and below that is the end of the page. A terminal keeps 12 rem under its tabs.
+
 The same places at every width. Heights in `dvh`; everything at an edge adds `t.safe-area-inset`. A page scrolls in `main`, never sideways; a long name is cut with its whole text in `title`.
 
-**Under a finger** (`pointer: coarse`): 44 px for what is pressed, 36 for small ones with space around them, inputs in 16 px (iOS zooms below). Nothing needs a hover, a swipe or a right click.
+**Under a finger** (`pointer: coarse`): 44 px for what is pressed, 36 for small ones with space around them, inputs in 16 px (iOS zooms below). Nothing needs a hover, a swipe or a right click. Under a mouse what is pressed is at least 24 px in both directions, whatever its picture measures.
 
 ## States
 
@@ -116,6 +120,14 @@ Everything has them: hover (only `hover: hover`), pressed (1 px down), focus-vis
 - **Old data is shown, not hidden**: after a reload or offline the last known state is on screen at once, its age in words, its figures grey. No spinner over a page that knows something, no skeleton. A page that wakes with its laptop connects at once and says nothing of it unless that fails.
 - **A problem stands where the thing is**: an offline server in its block, a lost relay as one line on top. A toast only for what has no place, three at a time, the rest in line.
 - **What cannot be taken back is asked once more**, in a dialog (`Confirm`) that names the thing, says what is lost and has the focus on the way out: ending a task, or a terminal in which something runs, taking off a server, a relay or a provider, a new key, the account, a server or a relay that shows another identity than before. It closes when it is done; when it is refused it stays, with the reason.
+
+**For who does not see it, or not in these colours:**
+
+- What lol writes is a log and is not read out as it comes. A state that needs somebody is: one line for the task in view, `role="status"`, when it asks, is stuck or is done.
+- The name of a control holds the words that stand on it, first: who says "click Switch" means that one.
+- A list of tabs holds tabs and a tree holds rows. The cross of a tab stands beside the list for a screen reader, though the eye has it in the tab.
+- Under forced colours there are no grounds and no shadows: `global.scss` puts a line of the system's own around what is picked or in view, once for all of it, and `t.marked` keeps its yellow.
+- What goes away hands its focus to its neighbour: a closed tab to the one that comes to the front, the last one to the tree.
 
 ## Motion
 
@@ -127,7 +139,7 @@ Installed, it is one window: a tapped message and a second press on its icon go 
 
 ## Parts
 
-In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu` · `Splitter` (the edge of a sidebar), `Part` (`app/deck/aside/`: a part of the right one, which folds) · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
+In `app/deck/parts/`; take them before you make one. `Button`, `LinkButton`, `IconButton` · `TextField`, `SelectField`, `Choice`, `Switch` · `Sheet`, `Confirm` · `PageHeader`, `Tabs`, `Menu`, `Keys` (by what it does, never spelled out: `keys-of.ts`) · `Splitter` (the edge of a sidebar), `Part` (`app/deck/aside/`: a part of the right one, which folds) · `Meter`, `Bar`, `SessionStateView` · `Count` (how many wait), `SessionWords` (a task or terminal on two lines), `PathText` (a folder, cut in its middle) · `Empty`, `Trouble`, `useToast` · `CopyCode`, `Keys` · `format.ts` for every number a user reads.
 
 They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does at least as much for a keyboard and a screen reader. A class of ours on a part of the kit goes through `t.on-kit`: the kit's sheets come after ours and weigh the same.
 

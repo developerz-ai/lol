@@ -14,6 +14,19 @@
     padding-inline: t.space(2);
     padding-block-end: max(#{t.space(2)}, #{t.safe-area-inset(block-end)});
   }
+
+  [data-flows] & {
+    @include t.low {
+      position: sticky;
+      inset-block-end: 0;
+      z-index: t.z(raised);
+      background: t.role('bg');
+    }
+
+    @include t.low($even: true) {
+      position: static;
+    }
+  }
 }
 
 .box {

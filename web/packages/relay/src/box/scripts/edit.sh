@@ -1,5 +1,6 @@
-# Makes, moves and deletes for the page: make <file or dir> <path>, move <from> <to>, or
-# delete <file or dir> <path> [when it was last written, in milliseconds].
+# Makes, moves and deletes for the page: make <file or dir> <path>, move <from> <to>,
+# delete <file or dir> <path> [when it was last written, in milliseconds], or put <path> <bytes> [over]
+# with a file on stdin, which takes the place of another one only with `over`.
 # 3: not there. 4: not allowed. 12: that name is taken. 13: it will not, and says a word for why.
 # 14: a file has the name of a folder on the way. 15: some of it is still there. 17: it is not what was
 # asked about, and a word for that.
@@ -55,6 +56,34 @@ case $1 in
       set -C
       : >"$at"
     fi || { ! is "$at" || exit 12 && exit 1; }
+    ;;
+  put)
+    real "$2" || exit 14
+    [[ $at/ != */.git/* ]] || no git
+    to=$at
+    if is "$at"; then
+      # Of a link it is the file it leads to. What is no file is not taken the place of.
+      [[ ${4-} ]] && IFS= read -rd '' to < <(realpath -ez -- "$at" 2>/dev/null) && [[ -f $to ]] || exit 12
+      [[ -w $to ]] || exit 4
+    fi
+    # It can take a phone minutes: until all of it is there nothing of it stands in the folder, where an
+    # agent may commit it.
+    whole=$(mktemp) && trap 'rm -f -- "$whole" ${part:+"$part"}' EXIT || exit 1
+    head -c "$3" >"$whole" || exit 1
+    [[ $(stat -c %s "$whole") == "$3" ]] || { echo 'It was cut off on its way.' >&2 && exit 1; }
+    mkdir -p -- "${to%/*}/" && [[ -w ${to%/*}/ ]] || exit 4
+    part=$(mktemp "${to%/*}/.lol.XXXXXX") && cat -- "$whole" >"$part" || exit 1
+    if [[ ! ${4-} ]] || ! is "$to"; then
+      chmod "$(printf %o $((0666 & ~$(umask))))" "$part"
+      # It fails when somebody was faster.
+      ln -T -- "$part" "$to" || { ! is "$to" || exit 12 && exit 1; }
+    # As a save does it: with the owner and the rights of the old one, or else into that one.
+    elif [[ $(stat -c %h "$to") == 1 ]] && cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
+      mv -fT -- "$part" "$to" || exit 1
+    else
+      cat -- "$part" >"$to" || exit 1
+    fi
+    printf %s "$to"
     ;;
   move)
     real "$2" && is "$at" || exit 3

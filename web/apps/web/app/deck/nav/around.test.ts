@@ -134,6 +134,13 @@ describeStage('keys', (it) => {
     await press('x');
     await press('?');
     expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
+    const titles = () =>
+      it
+        .page()
+        .all('dialog h3')
+        .map((one) => one.textContent);
+    await it.until(() => titles().length > 0);
+    expect(titles()).toEqual(['Panes, also from inside a terminal', 'In the files window']);
     // Over a sheet letters do nothing, the switcher still opens.
     await press('h');
     await press('k', { ctrlKey: true });

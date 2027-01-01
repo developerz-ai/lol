@@ -41,7 +41,7 @@ export function RelaySettings(): JSX.Element {
             </div>
           }
         >
-          <h3 class={styles.name}>{t('setup.relay.add')}</h3>
+          <h2 class={styles.name}>{t('setup.relay.add')}</h2>
           <p class={form.words}>{t('setup.relay.is')}</p>
           <RelayForm onJoined={() => setAdding(false)} />
         </Show>
@@ -72,7 +72,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
     <section class={styles.group}>
       <div class={styles.head}>
         <div class={styles.words}>
-          <h3 class={styles.name}>{props.relay.name}</h3>
+          <h2 class={styles.name}>{props.relay.name}</h2>
           <span class={styles.sub}>
             <span class={styles.address}>{hostOf(props.relay.address)}</span>,{' '}
             {stateWord(t, props.relay.state())}

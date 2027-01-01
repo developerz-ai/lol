@@ -2,6 +2,7 @@
 // nothing goes that is more than a person means.
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { problemIn } from '../problem';
+import { editOf } from './edit';
 import script from './scripts/edit.sh' with { type: 'text' };
 import { code, REPO, startFiles, startScript } from './testing/files';
 import { closeLeft } from './testing/sshd';
@@ -44,6 +45,77 @@ test('a new file or folder, with the folders on the way, and never over another 
   expect(await at.sshd.shell(`${made} && echo yes`)).toBe('yes\n');
 });
 
+/** What a browser sends of a file, in two parts. */
+const sent = (text: string, size = text.length) => {
+  const bytes = new TextEncoder().encode(text);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 2));
+      controller.enqueue(bytes.slice(2));
+      controller.close();
+    },
+  });
+  return [body, size] as const;
+};
+
+test('a file from elsewhere is whole or not there, and takes the place of another only when told to', async () => {
+  await using at = await start(`mkdir x && cd x && echo old >file && chmod 750 file && mkdir dir
+    echo far >far && ln -s far link && ln -s nowhere dead && mkfifo pipe && git init -q repo
+    mkdir locked && chmod 555 locked && echo mine >shut && chmod 444 shut`);
+  const put = (name: string, isOver = false, text = 'new text') =>
+    code(at.files.put(`${at.home}/x/${name}`, ...sent(text), isOver));
+  const before = await at.all();
+  for (const taken of ['file', 'dir', 'link', 'dead', 'pipe', 'file/in'])
+    expect([taken, await put(taken)]).toEqual([taken, 'exists']);
+  // A folder, a pipe and what leads nowhere are no files that another could be.
+  for (const taken of ['dir', 'dead', 'pipe', 'file/in'])
+    expect([taken, await put(taken, true)]).toEqual([taken, 'exists']);
+  for (const isOver of [false, true]) {
+    expect(await put('repo/.git/hooks/post-commit', isOver)).toBe('not_allowed');
+    for (const none of ['a/..', 'a/', '', 'up/../other'])
+      expect(await put(none, isOver)).toBe('invalid');
+  }
+  expect(await put('repo/.git/config', true)).toBe('not_allowed');
+  if (!isRoot) {
+    expect(await put('locked/in')).toBe('not_allowed');
+    expect(await put('shut', true)).toBe('not_allowed');
+  }
+  // Cut off on its way, with what was there still there.
+  expect(await code(at.files.put(`${at.home}/x/cut`, ...sent('half', 9), false))).toBe(
+    'box_failed',
+  );
+  expect(await code(at.files.put(`${at.home}/x/file`, ...sent('half', 9), true))).toBe(
+    'box_failed',
+  );
+  expect(await at.all()).toBe(before);
+
+  const { path } = await at.files.put(`${at.home}/x/a b/$(id)/it's.ts`, ...sent('new text'), false);
+  expect(path).toBe(`${at.home}/x/a b/$(id)/it's.ts`);
+  expect(await put('file', true)).toBe('it worked');
+  expect(await put('link', true, 'through')).toBe('it worked');
+  const says = await at.sshd.shell(`cd x && new=$(find . -name "it's.ts") && cat "$new" && echo &&
+    touch plain && [[ $(stat -c %a "$new") == $(stat -c %a plain) ]] && rm plain &&
+    stat -c %a file && cat file && echo && cat far && echo && readlink link && ls -A`);
+  expect(says.split('\n')).toEqual([
+    ...['new text', '750', 'new text', 'through', 'far'],
+    ...['a b', 'dead', 'dir', 'far', 'file', 'link', 'locked', 'pipe', 'repo', 'shut', ''],
+  ]);
+});
+
+test('a file that is on its way for minutes takes no turn of what is read meanwhile', async () => {
+  const asked: string[] = [];
+  const told = (who: string) => ({
+    run: async () => {
+      asked.push(who);
+      return { code: 0, out: '/w/a', err: '' };
+    },
+  });
+  const edit = editOf(told('a turn') as never, told('the line') as never);
+  await edit.put('/w/a', ...sent('ab'), false);
+  await edit.make('/w/b', 'file');
+  expect(asked).toEqual(['the line', 'a turn']);
+});
+
 test('of many who want one name at the same time one gets it', async () => {
   await using at = await start(
     'mkdir x && cd x && touch from-1 from-2 from-3 && mkdir from-4 && touch from-4/in',
@@ -54,6 +126,10 @@ test('of many who want one name at the same time one gets it', async () => {
     const ends = await Promise.all(all);
     expect(ends.toSorted()).toEqual([...Array(5).fill('exists'), 'it worked']);
   }
+  const puts = Array.from({ length: 6 }, () =>
+    code(at.files.put(`${dir}/put`, ...sent('it'), false)),
+  );
+  expect((await Promise.all(puts)).toSorted()).toEqual([...Array(5).fill('exists'), 'it worked']);
   const moves = [1, 2, 3, 4].map((n) => code(at.files.move(`${dir}/from-${n}`, `${dir}/to`)));
   expect((await Promise.all(moves)).toSorted()).toEqual([...Array(3).fill('exists'), 'it worked']);
   // The others are where they were.

@@ -2,7 +2,7 @@
 // place where Alt is held, as a Mac types another letter then.
 import type { KeyPress } from '../nav/shortcut-of';
 
-export type WindowKey = 'file' | 'side' | 'search' | 'close';
+export type WindowKey = 'file' | 'side' | 'search' | 'tree' | 'changes' | 'new' | 'keys' | 'close';
 
 /** `isTyping`: in a field, where a key that writes something writes it. */
 export const windowKey = (press: KeyPress, isTyping = false): WindowKey | undefined => {
@@ -10,11 +10,13 @@ export const windowKey = (press: KeyPress, isTyping = false): WindowKey | undefi
   const mod = press.ctrlKey || press.metaKey;
   const key = press.key.toLowerCase();
   if (altKey) {
-    const isClose = !mod && !shiftKey && press.code === 'KeyW' && (!isTyping || key === 'w');
-    return isClose ? 'close' : undefined;
+    if (mod || shiftKey) return undefined;
+    const letter = press.code === 'KeyW' ? 'w' : press.code === 'KeyN' ? 'n' : undefined;
+    if (letter === undefined || (isTyping && key !== letter)) return undefined;
+    return letter === 'w' ? 'close' : 'new';
   }
-  if (!mod) return undefined;
-  if (shiftKey) return key === 'f' ? 'search' : undefined;
+  if (!mod) return key === '?' && !isTyping ? 'keys' : undefined;
+  if (shiftKey) return ({ f: 'search', e: 'tree', g: 'changes' } as const)[key];
   if (key === 'p') return 'file';
   return key === 'b' ? 'side' : undefined;
 };

@@ -124,7 +124,7 @@ export class Host implements BoxHost {
     this.#reader = {
       run: (script, run) => this.#share.use(() => this.#line.run(script, run)),
     };
-    this.files = filesOf(this.#reader);
+    this.files = filesOf(this.#reader, this.#line);
     this.pr = prsOf(this.#reader);
     this.#listDirs = once(() => listDirs(this.#reader, this.#sessions.home));
     this.#sessions = new Sessions({

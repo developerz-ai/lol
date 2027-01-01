@@ -13,7 +13,7 @@ import { answerIn, inputOut, relayPart, wireId } from './ids';
 import { quiet, Relay } from './relay';
 import { type HubCode, spokenHub } from './spoken-hub';
 import { createCell, createTable, sameList } from './table';
-import type { Deck, DeckId, HubRelay } from './types';
+import type { Deck, DeckId, HubRelay, Sending } from './types';
 import { type UploadCode, upload } from './upload';
 
 export type DeckWords = (
@@ -50,6 +50,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     };
     const me = createCell<Me | undefined>(undefined);
     const ready = createCell(false);
+    const hubWhy = createCell<Problem | undefined>(undefined);
     const relays = createCell<readonly Relay[]>([]);
     const keysLeft = createCell<readonly KeptKeys[]>([]);
     const now = createCell(host.now());
@@ -182,12 +183,14 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
             return known;
           }),
         );
+        hubWhy.write(undefined);
         ready.write(true);
         // At once: a draft that is typed now has an owner.
         keepNow();
       } catch (error) {
         if (stopped || problemOf(error).code === 'signed_out') return;
         // Without the hub there is no new token, but a relay may still be there.
+        hubWhy.write(problemOf(error));
         ready.write(true);
         hubLater = host.later(() => void begin(), HUB_AGAIN_MS);
       }
@@ -304,6 +307,25 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       return answerIn(relay.id, name, out) as typeof out;
     };
 
+    const send = (
+      at: DeckId,
+      to: Readonly<Record<string, string>>,
+      file: File,
+      options: Sending | undefined,
+    ): Promise<string> => {
+      const relay = sure(at);
+      return upload({
+        address: relay.address,
+        to,
+        file,
+        token: () => relay.connection.token(),
+        host,
+        words: (code) => words(code, { address: hostOf(relay.address) }),
+        onProgress: options?.onProgress,
+        signal: options?.signal,
+      });
+    };
+
     const drop = async (id: string): Promise<void> => {
       linkOf(id)?.stop();
       left.add(id);
@@ -350,6 +372,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     return {
       me: me.read,
       ready: ready.read,
+      hubWhy: hubWhy.read,
+      askHub: begin,
       relays: relays.read,
       relayOf: (id) => {
         const relay = relayPart(id);
@@ -407,18 +431,25 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         return quiet;
       },
       terminal: (session, size, sink) => sure(session).terminals.add(session, size, sink),
-      upload: (session, file, options) => {
-        const relay = sure(session);
-        return upload({
-          address: relay.address,
-          session: wireId(session),
-          file,
-          token: () => relay.connection.token(),
-          host,
-          words: (code) => words(code, { address: hostOf(relay.address) }),
-          onProgress: options?.onProgress,
-          signal: options?.signal,
-        });
+      upload: (session, file, options) =>
+        send(session, { session: wireId(session), name: file.name }, file, options),
+      put: async (box, path, file, options) => {
+        let isTaken = false;
+        const to = { box: wireId(box), path, ...(options?.isOver === true && { over: '1' }) };
+        try {
+          return await send(box, to, file, {
+            ...options,
+            onProgress: (sent) => {
+              isTaken = true;
+              options?.onProgress?.(sent);
+            },
+          });
+        } catch (error) {
+          const problem = problemOf(error);
+          // A relay of before 1.18 knows of files for a session alone, and looks for that.
+          if (isTaken || problem.code !== 'not_found') throw error;
+          throw relayError({ ...problem, code: 'invalid' });
+        }
       },
       now: now.read,
       forget,

@@ -5,6 +5,7 @@ import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconArrowRightLeft } from '@ultimat3/ui/icons/arrow-right-left';
 import { iconChevronDown } from '@ultimat3/ui/icons/chevron-down';
+import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPanelLeft } from '@ultimat3/ui/icons/panel-left';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconSettings } from '@ultimat3/ui/icons/settings';
@@ -44,6 +45,7 @@ export function Sidebar(): JSX.Element {
     <aside
       class={[styles.sidebar, { [styles.narrow ?? '']: side.narrow() }] as string[]}
       style={{ '--side': `${width()}rem` }}
+      data-sidebar
     >
       <Show when={side.narrow()} fallback={<Whole />}>
         <Rail />
@@ -116,12 +118,12 @@ function Whole(): JSX.Element {
         </Home>
         <button type="button" class={styles.switch} onClick={() => nav.open({ name: 'switch' })}>
           <span class={styles.name}>{t('deck.switch.short')}</span>
-          <Keys combo="mod+k" />
+          <Keys of="switch" />
         </button>
         <IconButton
           icon={iconPanelLeft}
           label={t('deck.side.fold')}
-          keys="alt+shift+b"
+          keys="side"
           onClick={() => side.toggle()}
         />
       </div>
@@ -130,7 +132,8 @@ function Whole(): JSX.Element {
           wide
           kind="primary"
           icon={iconPlus}
-          title={`${on(t('deck.newTask'))} (N)`}
+          title={on(t('deck.newTask'))}
+          keys="newTask"
           onClick={() => nav.open(startHere(deck, nav.place()))}
         >
           {t('deck.newTask')}
@@ -138,7 +141,8 @@ function Whole(): JSX.Element {
         <Button
           wide
           icon={iconTerminal}
-          title={`${on(t('deck.newTerminal'))} (T)`}
+          title={on(t('deck.newTerminal'))}
+          keys="newTerminal"
           busy={opener.opening() !== undefined}
           onClick={() => opener.open()}
         >
@@ -165,6 +169,7 @@ function Whole(): JSX.Element {
           <span class={styles.name}>{t('deck.nav.settings')}</span>
           <span class={styles.dim}>{deck.me()?.login}</span>
         </a>
+        <KeysButton />
       </div>
     </>
   );
@@ -226,6 +231,23 @@ function Waiting(): JSX.Element {
   );
 }
 
+/** The one way to the sheet of keys for a hand that does not know of it; a finger has no keys. */
+function KeysButton(): JSX.Element {
+  const t = useT();
+  const nav = useNav();
+  return (
+    <span class={styles.keys}>
+      <IconButton
+        small
+        icon={iconKeyboard}
+        label={t('deck.keys.title')}
+        keys="keys"
+        onClick={() => nav.open({ name: 'keys' })}
+      />
+    </span>
+  );
+}
+
 function Rail(): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -244,25 +266,25 @@ function Rail(): JSX.Element {
       <IconButton
         icon={iconPanelLeft}
         label={t('deck.side.unfold')}
-        keys="alt+shift+b"
+        keys="side"
         onClick={() => side.toggle()}
       />
       <IconButton
         icon={iconArrowRightLeft}
         label={t('deck.switch.open')}
-        keys="mod+k"
+        keys="switch"
         onClick={() => nav.open({ name: 'switch' })}
       />
       <IconButton
         icon={iconPlus}
         label={t('deck.newTask')}
-        keys="alt+shift+n"
+        keys="newTask"
         onClick={() => nav.open(startHere(deck, nav.place()))}
       />
       <IconButton
         icon={iconTerminal}
         label={t('deck.newTerminal')}
-        keys="alt+shift+t"
+        keys="newTerminal"
         disabled={opener.opening() !== undefined}
         onClick={() => opener.open()}
       />
@@ -282,6 +304,7 @@ function Rail(): JSX.Element {
         </For>
       </div>
       <span class={styles.below}>
+        <KeysButton />
         <IconButton
           icon={iconSettings}
           label={t('deck.nav.settings')}

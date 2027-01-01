@@ -1,5 +1,5 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
-import { Database } from 'bun:sqlite';
+import { Database, SQLiteError } from 'bun:sqlite';
 import { existsSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { defineError } from '@ultimat3/core/page';
 import type { Me, Millis } from '@web/protocol';
@@ -27,6 +27,23 @@ export interface Listed {
   readonly boxes: number;
 }
 
+const BUSY_MS = 5000;
+
+/** A file becomes a WAL one once. SQLite does not wait for others who do that, whatever its timeout. */
+const beginWal = (db: Database): void => {
+  const end = performance.now() + BUSY_MS;
+  for (;;) {
+    try {
+      db.run('PRAGMA journal_mode = WAL');
+      return;
+    } catch (error) {
+      const isBusy = error instanceof SQLiteError && error.code?.startsWith('SQLITE_BUSY') === true;
+      if (!isBusy || performance.now() > end) throw error;
+      Bun.sleepSync(10);
+    }
+  }
+};
+
 export class Store {
   private readonly seal: Seal;
   private version = 0;
@@ -43,8 +60,8 @@ export class Store {
   static open(path: string, secret: string): Store {
     const db = new Database(path, { create: true, strict: true });
     // Before all that another program may hold: a command can start at the same moment as the relay.
-    db.run('PRAGMA busy_timeout = 5000');
-    db.run('PRAGMA journal_mode = WAL');
+    db.run(`PRAGMA busy_timeout = ${BUSY_MS}`);
+    beginWal(db);
     db.run('PRAGMA synchronous = NORMAL');
     db.run('PRAGMA foreign_keys = ON');
     // What is deleted is written over in the file, not only left out of the tables.

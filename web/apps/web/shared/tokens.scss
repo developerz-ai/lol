@@ -15,11 +15,39 @@
 @mixin marked {
   background: mark();
   color: rgb(var(--color-mark-fg));
+  // It is its ground, which a system that forces its own colours takes away.
+  forced-color-adjust: none;
+}
+
+/// The focus of what fills its place, where a ring around it would be cut off: a line over it, as the
+/// tab in front has one under it. Beside an `outline: none`.
+@mixin focus-line {
+  box-shadow: 0 calc(-1 * #{ui.stroke(thick)}) 0 ui.role('focus');
+
+  // There are no shadows then.
+  @media (forced-colors: active) {
+    outline: ui.stroke(thick) solid;
+    outline-offset: calc(-1 * #{ui.stroke(thick)});
+  }
 }
 
 /// A hairline between things: quieter than an edge one can press.
 @mixin rule($edge: block-end) {
   border-#{$edge}: ui.stroke(hairline) solid ui.role('line', 0.65);
+}
+
+/// A window in which what stands still around a task would leave it a line or none: a phone on its
+/// side, a page enlarged to 400 % (DESIGN.md, Layout). `$even`: and not even the line to write in.
+@mixin low($even: false) {
+  @if $even {
+    @media (max-height: 22rem) {
+      @content;
+    }
+  } @else {
+    @media (max-height: 30rem) {
+      @content;
+    }
+  }
 }
 
 /// What a machine says: a path, a branch, a host, a command.

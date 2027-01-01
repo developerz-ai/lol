@@ -55,6 +55,21 @@ describe('a relay that sends what does not fit', () => {
     expect(deck.session('home/s1')?.prs).toEqual([]);
   });
 
+  test('what a server or a task is called shows the signs that hide in it, a path stays what it is', async () => {
+    const { deck, welcome } = open();
+    await settle();
+    const odd = 'web\u202e\u200bbew';
+    const dir = { path: `/w/${odd}`, name: odd };
+    await welcome({
+      boxes: [{ ...aBox('b1'), name: odd, recent: [dir] } as never],
+      sessions: [{ ...aSession('s1', 'b1'), name: odd, dir: dir.path }],
+    });
+    const shown = 'web\ufffd\ufffdbew';
+    expect([deck.box('home/b1')?.name, deck.session('home/s1')?.name]).toEqual([shown, shown]);
+    expect(deck.box('home/b1')?.recent).toEqual([{ path: dir.path, name: shown }]);
+    expect(deck.session('home/s1')?.dir).toBe(dir.path);
+  });
+
   test('a bad row that an older page kept is not drawn, nor does it stop the rest', async () => {
     const host = await visited();
     const kept = host.read('lol.deck') ?? '';

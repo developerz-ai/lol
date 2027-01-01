@@ -9,6 +9,8 @@ export interface Target {
   readonly more: string;
   /** The server it is on. */
   readonly on: string;
+  /** The key that leads there from anywhere. */
+  readonly keys?: string | undefined;
   readonly run: () => void;
 }
 

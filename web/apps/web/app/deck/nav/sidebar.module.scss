@@ -206,6 +206,10 @@
 }
 
 .below {
+  @include t.column(t.space(1));
+
+  justify-items: center;
+  align-items: center;
   margin-block-start: auto;
 }
 
@@ -386,8 +390,24 @@
 
 .foot {
   @include t.rule(block-start);
-  @include t.column(t.space(2));
 
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
   padding: t.space(3) t.space(2) t.space(2);
+
+  > .link {
+    flex: 1;
+    min-inline-size: 0;
+  }
+}
+
+// A finger has no keys to press.
+.keys {
+  display: contents;
+
+  @media (hover: none) {
+    display: none;
+  }
 }

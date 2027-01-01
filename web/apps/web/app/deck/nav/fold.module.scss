@@ -4,9 +4,13 @@
   @include t.focus-ring($offset: 0);
 
   flex: none;
+  position: relative;
+  z-index: t.z(raised);
   display: grid;
   place-items: center;
-  inline-size: t.space(5);
+  // The least a hand can be asked to hit, over the edges of its place: nothing moves for it.
+  inline-size: t.space(6);
+  margin-inline: t.rem(-2px);
   block-size: t.rem(28px);
   padding: 0;
   border: 0;
@@ -27,6 +31,7 @@
   @media (pointer: coarse) {
     inline-size: t.rem(36px);
     block-size: t.touch(target);
+    margin-inline: 0;
   }
 }
 

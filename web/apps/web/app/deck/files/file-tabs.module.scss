@@ -10,6 +10,10 @@
   scrollbar-width: none;
 }
 
+.list {
+  @include t.visually-hidden;
+}
+
 .cell {
   position: relative;
   flex: none;
@@ -80,9 +84,10 @@
   display: grid;
   place-items: center;
   position: relative;
-  inline-size: t.space(5);
-  block-size: t.space(5);
-  margin-inline: t.space(1);
+  // The least a hand can be asked to hit.
+  inline-size: t.space(6);
+  block-size: t.space(6);
+  margin-inline: t.rem(2px);
   padding: 0;
   border: 0;
   border-radius: t.radius(sm);

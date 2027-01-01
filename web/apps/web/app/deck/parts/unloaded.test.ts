@@ -1,10 +1,81 @@
 // The script with the menus, dialogs and notices does not come: no network, or a newer deck has
 // taken its place on the server.
 import { spyOn } from 'bun:test';
-import { expect, test } from '@ultimat3/testing';
+import { afterAll, beforeAll, expect, test } from '@ultimat3/testing';
 import { describeStage } from '../../../test/stage';
 
 const NO_LOAD = 'This part of the page did not load.';
+
+const lolOver = async () => {
+  throw new TypeError('Failed to fetch');
+};
+
+/** A page that is online, and how often it has loaded itself anew. */
+const online = () => {
+  const kept = new Map<string, string>();
+  const page = { reloads: 0, fields: [] as readonly object[] };
+  /** For the tests it is called among. */
+  const hold = (): void => {
+    beforeAll(() => {
+      Object.defineProperty(navigator, 'onLine', { value: true, configurable: true });
+      // The small document of a test lists nothing.
+      Object.assign(document, { querySelectorAll: () => page.fields });
+    });
+    afterAll(() => {
+      Reflect.deleteProperty(navigator, 'onLine');
+    });
+  };
+  const globals = {
+    lolOver,
+    location: {
+      href: 'https://lol.example.com/deck',
+      reload: () => {
+        page.reloads += 1;
+      },
+    },
+    sessionStorage: {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    },
+  };
+  return { page, hold, globals };
+};
+
+const free = online();
+describeStage(
+  'box',
+  (it) => {
+    free.hold();
+    test('a sheet of a release that is gone: the page loads itself anew, and opens it then', async () => {
+      const console = spyOn(globalThis, 'reportError').mockImplementation(() => undefined);
+      it.stage().nav.open({ name: 'keys' });
+      await it.until(() => free.page.reloads > 0);
+      await it.settle();
+      console.mockRestore();
+      expect(free.page.reloads).toBe(1);
+      expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
+      expect(it.page().find('p[role="alert"]')).toBeNull();
+    });
+  },
+  { globals: free.globals },
+);
+
+const written = online();
+describeStage(
+  'box',
+  (it) => {
+    written.hold();
+    test('over something that is written it does not, and the notice has the button for it', async () => {
+      written.page.fields = [{ value: 'sk-', type: 'text', getAttribute: () => null }];
+      await it.press('More for this server');
+      await it.until(() => it.text('p[role="alert"]').includes(NO_LOAD));
+      expect(written.page.reloads).toBe(0);
+      await it.press('Load again');
+      expect(written.page.reloads).toBe(1);
+    });
+  },
+  { globals: written.globals },
+);
 
 describeStage(
   'box',
@@ -52,11 +123,5 @@ describeStage(
       expect(it.asked('distrust')).toEqual([]);
     });
   },
-  {
-    globals: {
-      lolOver: async () => {
-        throw new TypeError('Failed to fetch');
-      },
-    },
-  },
+  { globals: { lolOver } },
 );

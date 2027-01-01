@@ -22,11 +22,11 @@
       "url": "/deck",
       "render": "ssr",
       "offline": "precache",
-      "hydrate": "visible",
+      "hydrate": "idle",
       "revalidateTags": [],
       "surface": "app",
       "budget": {
-        "js": "1171kb"
+        "js": "1179kb"
       },
       "permissions": "public",
       "cache": "shared"

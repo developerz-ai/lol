@@ -6,9 +6,10 @@ import type { ChangedFile } from '@web/protocol';
 import { For, Show } from 'solid-js';
 import { ChangesList } from '../../git/changes-list';
 import { RepoHead } from '../../git/repo-head';
+import { asShown } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import type { DeckId } from '../../store/types';
-import { nameOf } from '../paths';
+import { shownName } from '../paths';
 import type { Told } from '../repos-here';
 import styles from './side.module.scss';
 
@@ -32,11 +33,11 @@ export function ChangesSide(props: {
     >
       <For each={props.repos} keyed={({ root }) => root}>
         {(one) => (
-          <section class={styles.repo} aria-label={nameOf(one().root)}>
+          <section class={styles.repo} aria-label={shownName(one().root)}>
             {/* Alone it is the one that the window is called by. */}
             <Show when={props.repos.length > 1}>
-              <h3 class={styles.name} title={one().root}>
-                {nameOf(one().root)}
+              <h3 class={styles.name} title={asShown(one().root)}>
+                {shownName(one().root)}
               </h3>
             </Show>
             <RepoHead box={props.box} said={one().said} />

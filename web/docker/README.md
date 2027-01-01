@@ -13,6 +13,10 @@ pushes them. By hand, from `web/`:
 docker buildx build -f docker/Dockerfile --build-arg BUILD_ID=$(git rev-parse HEAD) --load -t lol-web:try .
 ```
 
+Each image says what it holds of others in `/THIRD-PARTY-NOTICES`: the licence texts of the npm
+packages, of Bun, and in the relay's of the modules Caddy is made of. `notices.ts` makes it in the
+build, from the packages themselves; one without a text ends the build.
+
 ## Running the hub
 
 One image, two roles. `ROLE=migrate` applies the migrations that are missing and exits; it goes first

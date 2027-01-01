@@ -2,7 +2,7 @@
 // in it.
 import { afterEach, expect, test } from '@ultimat3/testing';
 import { type Driver, describeStage } from '../../../../test/stage';
-import { type Element, ID, treeGlobals, treePage } from '../../../../test/tree-page';
+import { ID, treeGlobals, treePage } from '../../../../test/tree-page';
 
 const tree = (it: Driver): void => {
   const {
@@ -15,19 +15,33 @@ const tree = (it: Driver): void => {
     fire,
     key,
     menu,
+    items,
+    entry,
     choose,
     stateOf,
+    held,
     isGone,
     field,
     type,
     enter,
+    lands,
+    openTab,
     fault,
     last,
     open,
     path,
+    asks,
     leave,
   } = treePage(it);
   afterEach(leave);
+  /** To the whole window, as the browser has it first. */
+  const hold = async (press: string, more: object = {}): Promise<void> => {
+    const none = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, code: '' };
+    dispatchEvent(
+      Object.assign(new Event('keydown', { cancelable: true }), { key: press, ...none, ...more }),
+    );
+    await it.settle();
+  };
 
   test('one row has the keys, and they walk, open, go in and come back', async () => {
     await open();
@@ -56,15 +70,76 @@ const tree = (it: Driver): void => {
     await key('src', 'ArrowLeft');
     expect(names()).toHaveLength(4);
     expect(await it.key('dialog [role="treeitem"]', 'F6')).toBe(false);
+    // A tree holds its rows and nothing else: the button of a row is in the row, which has its own name.
+    expect(held()).toEqual(['none', 'treeitem']);
+    expect(rows().map((each) => each.getAttribute('aria-label'))).toEqual(rows().map(nameOn));
+    expect(rows().every((each) => each.querySelector('button') !== null)).toBe(true);
   });
 
-  test('folders that hold nothing but the next one are one row', async () => {
+  test('a name that is made to read as another shows the sign, and is opened as what it is', async () => {
+    const odd = 'invoice\u202efdp.exe';
+    await open({ [`src/${odd}`]: 'x', 'src/two\u200b/c.ts': 'c' });
+    await key('src', 'ArrowRight');
+    await it.until(() => names().length > 4);
+    expect(names()).toContain(' invoice\ufffdfdp.exe');
+    expect(names()).toContain(' two\ufffd');
+    await fire(row('invoice\ufffdfdp.exe'), 'click');
+    await it.until(() => it.page().find('dialog [data-file]') !== null);
+    expect(last('files.read')).toMatchObject({ path: path(`src/${odd}`) });
+    // Nowhere in the window: not on its tab, over its text, or in what shows under the mouse.
+    const said = it
+      .page()
+      .all('dialog [title], dialog [aria-label]')
+      .flatMap((one) => [one.getAttribute('title'), one.getAttribute('aria-label')]);
+    const all = [it.text('dialog'), ...said].join('\n');
+    expect(all).toContain('invoice\ufffdfdp.exe');
+    expect(all).not.toMatch(/[\u200b\u202e]/);
+  });
+
+  test('a folder that holds one more alone is opened with it, and closed with it', async () => {
     await open();
     await key('lib', 'Enter');
-    await it.until(() => names().includes(' x.ts'));
-    expect(names()).toEqual(['docs', 'lib/deep/down', ' x.ts', 'src', 'notes.txt']);
-    await key('lib/deep/down', 'Enter');
-    expect(names()).toEqual(['docs', 'lib/deep/down', 'src', 'notes.txt']);
+    await it.until(() => names().includes('   x.ts'));
+    expect(names()).toEqual(['docs', 'lib', ' deep', '  down', '   x.ts', 'src', 'notes.txt']);
+    await key('lib', 'Enter');
+    expect(names()).toEqual(['docs', 'lib', 'src', 'notes.txt']);
+  });
+
+  test('something new goes where it is asked for, and the field says where that is', async () => {
+    await open({ 'tmp/omglol/a.ts': 'a' });
+    await key('tmp', 'Enter');
+    await it.until(() => names().includes('  a.ts'));
+    await menu('tmp');
+    await choose('New file');
+    await it.until(() => field() !== null);
+    expect(lands()).toBe('In tmp');
+    await type('notes/today.md');
+    expect(lands()).toBe('In tmp/notes');
+    await type('../today.md');
+    expect(lands()).toBe(`In ${server.root.slice(server.root.lastIndexOf('/') + 1)}`);
+    await type('today.md');
+    await enter();
+    await it.until(() => names().includes(' today.md'));
+    expect(last('files.make')).toMatchObject({ path: path('tmp/today.md'), kind: 'file' });
+    // By the key beside the row that has the keys, and with none by the folder on top.
+    await key('a.ts', 'ArrowUp');
+    await hold('n', { altKey: true, code: 'KeyN' });
+    await it.until(() => field() !== null);
+    expect([lands(), document.activeElement === (field() as never)]).toEqual([
+      'In tmp/omglol',
+      true,
+    ]);
+    expect(held()).toEqual(['none', 'treeitem']);
+    await fire(field() as never, 'keydown', { key: 'Escape' });
+    // Where there is no row it is the folder on top.
+    expect(await menu()).toEqual(['New file', 'New folder', 'Collapse all']);
+    await choose('New folder');
+    await it.until(() => field() !== null);
+    expect(lands()).toBe(`In ${server.root.slice(server.root.lastIndexOf('/') + 1)}`);
+    await type('made');
+    await enter();
+    await it.until(() => names().includes('made'));
+    expect(last('files.make')).toMatchObject({ path: path('made'), kind: 'dir' });
   });
 
   test('one press shows a file while the keys stay in the tree, a second one keeps it and goes there', async () => {
@@ -98,9 +173,7 @@ const tree = (it: Driver): void => {
     expect(last('files.make')).toMatchObject({ path: path('src/new/d.ts'), kind: 'file' });
     expect(field()).toBeNull();
     await it.until(() => it.page().find('dialog [data-file]') !== null);
-    expect(it.page().find('dialog [role="tab"][title]')?.getAttribute('title')).toBe(
-      path('src/new/d.ts'),
-    );
+    expect(openTab()).toBe(path('src/new/d.ts'));
     expect(row('d.ts').getAttribute('data-state')).toBe('new');
   });
 
@@ -139,9 +212,7 @@ const tree = (it: Driver): void => {
       from: path('notes.txt'),
       to: path('docs/read.txt'),
     });
-    expect(it.page().find('dialog [role="tab"][title]')?.getAttribute('title')).toBe(
-      path('docs/read.txt'),
-    );
+    expect(openTab()).toBe(path('docs/read.txt'));
     expect(focused()).toBe('read.txt');
     // Its own name again: nothing is asked.
     const moves = it.asked('files.move').length;
@@ -150,27 +221,6 @@ const tree = (it: Driver): void => {
     await enter();
     expect(field()).toBeNull();
     expect(it.asked('files.move')).toHaveLength(moves);
-  });
-
-  test('the last folder of a chain is called otherwise in the row of the chain', async () => {
-    await open();
-    // What is in it is known once it was open.
-    await it.press('lib');
-    await it.until(() => names().includes('lib/deep/down'));
-    await key('lib/deep/down', 'ArrowLeft');
-    expect(names()).toEqual(['docs', 'lib/deep/down', 'src', 'notes.txt']);
-    await key('lib/deep/down', 'F2');
-    await it.until(() => field() !== null);
-    expect([field().value, names()]).toEqual(['down', ['docs', 'src', 'notes.txt']]);
-    await type('up');
-    await enter();
-    // The last commit has it under the old name: that one is told of beside it.
-    await it.until(() => names().includes(' up'));
-    expect(isGone('down')).toBe(true);
-    expect(last('files.move')).toMatchObject({
-      from: path('lib/deep/down'),
-      to: path('lib/deep/up'),
-    });
   });
 
   test('what the server refuses stands under the name, and an older relay is told as that', async () => {
@@ -190,16 +240,21 @@ const tree = (it: Driver): void => {
     expect(fault()).toBe('This relay is older than the page and cannot do this yet. Update it.');
   });
 
-  test('the menu has what fits the row, and a changed file shows its changes or goes back', async () => {
+  test('the menu has what fits the row, and a changed file shows its changes', async () => {
     await open();
     expect(await menu('notes.txt')).toEqual([
       ...['New file', 'New folder', 'Rename', 'Delete', 'Copy path', 'Copy relative path'],
       ...['Open terminal here', 'New task about this'],
     ]);
     const list = () => it.page().find('dialog [role="menu"]');
-    const items = () => it.page().all('dialog [role="menuitem"]');
     const press = (key: string) => fire(list() as never, 'keydown', { key });
-    const on = (): string => (document.activeElement as never as Element).textContent;
+    const on = (): string => entry(document.activeElement as never)[0] ?? '';
+    // Each with its key beside it, where it has one.
+    expect(items().map(entry)).toEqual([
+      ...[['New file', 'Alt N'], ['New folder'], ['Rename', 'F2'], ['Delete', 'Del']],
+      ...[['Copy path', 'Ctrl C'], ['Copy relative path'], ['Open terminal here']],
+      ['New task about this'],
+    ]);
     expect(on()).toBe('New file');
     await press('ArrowUp');
     expect(on()).toBe('New task about this');
@@ -237,22 +292,12 @@ const tree = (it: Driver): void => {
     const box = it.stage().deck.session(ID)?.box ?? '';
     it.stage().nav.open({ name: 'files', box, of: ID, dir: server.root });
     await it.until(() => stateOf('notes.txt') === 'changed');
-    expect((await menu('notes.txt')).slice(-2)).toEqual(['Show changes', 'Roll back']);
-    expect(items()).toHaveLength(10);
-    await choose('Roll back');
-    await it.until(() => it.text('dialog').includes('Roll back notes.txt?'));
-    await it.press('Roll back');
-    await it.until(() => stateOf('notes.txt') === null);
-    expect(server.files.get('notes.txt')).toBe('notes');
-    // Of a file that is gone nothing is lost by it, and nobody is asked.
+    expect((await menu('notes.txt')).slice(-2)).toEqual(['New task about this', 'Show changes']);
+    expect(items()).toHaveLength(9);
+    await press('Escape');
     await it.press('docs');
     await it.until(() => names().includes(' web.md'));
-    expect(await menu('web.md')).toEqual([
-      ...['Copy path', 'Copy relative path', 'Show changes', 'Roll back'],
-    ]);
-    await choose('Roll back');
-    await it.until(() => server.files.has('docs/web.md'));
-    await it.until(() => row('web.md').getAttribute('data-gone') === null);
+    expect(await menu('web.md')).toEqual(['Copy path', 'Copy relative path', 'Show changes']);
   });
 
   test('a terminal opens in the folder of the row, a task is about it', async () => {
@@ -269,10 +314,92 @@ const tree = (it: Driver): void => {
     });
   });
 
+  /** As a browser tells of files that are dragged in from elsewhere: what they are only at the drop. */
+  const fromOutside = (...all: readonly (File | 'folder')[]) => ({
+    types: ['Files'],
+    files: all.map((each) => (each === 'folder' ? new File([], 'photos') : each)),
+    items: all.map((each) => ({
+      kind: 'file',
+      webkitGetAsEntry: () => ({ isDirectory: each === 'folder' }),
+    })),
+  });
+  const bringTo = async (name: string, ...all: readonly (File | 'folder')[]): Promise<void> => {
+    const root = it.page().find('dialog [role="tree"]') as never;
+    const dataTransfer = fromOutside(...all);
+    await fire(root, 'dragover', { target: row(name), dataTransfer });
+    expect(row(name).getAttribute('data-landing') ?? 'its folder').not.toBe('false');
+    await fire(root, 'drop', { target: row(name), dataTransfer });
+  };
+
+  test('files from this device are dropped on a folder, and show how far they are', async () => {
+    await open();
+    const arrive = server.hold();
+    await bringTo('docs', new File(['12345678'], 'a b.png'), new File(['n'], 'new.ts'));
+    const coming = (): readonly string[] =>
+      it
+        .page()
+        .all('dialog [role="treeitem"]')
+        .filter((each) => !each.hasAttribute('tabindex'))
+        .map((each) => each.textContent);
+    await it.until(() => coming()[0] === 'a b.png50 %');
+    expect(coming()).toEqual(['a b.png50 %', 'new.ts0 %']);
+    expect(held()).toEqual(['none', 'treeitem']);
+    // The second one waits for the first, and is given up meanwhile.
+    await it.press('Stop sending new.ts');
+    expect(coming()).toEqual(['a b.png50 %']);
+    arrive();
+    await it.until(() => names().includes(' a b.png'));
+    expect([coming(), names().includes(' new.ts')]).toEqual([[], false]);
+    expect(it.asked('put')).toEqual([{ path: path('docs/a b.png'), isOver: false }]);
+    expect(server.files.get('docs/a b.png')).toBe('12345678');
+    expect(row('a b.png').getAttribute('tabindex')).toBe('0');
+  });
+
+  test('what has such a name is replaced only when somebody says so, and never a folder', async () => {
+    await open();
+    const sent = () => it.asked('put').length;
+    const before = sent();
+    // On a file it is the folder that one is in.
+    await bringTo('notes.txt', new File(['mine'], 'notes.txt'), new File(['x'], 'x.ts'), 'folder');
+    await it.until(() => asks() !== '');
+    expect(asks()).toContain('Replace notes.txt?');
+    expect(it.text('dialog nav')).toContain('A folder cannot be dropped here.');
+    expect([server.files.get('notes.txt'), server.files.get('x.ts')]).toEqual(['notes', 'x']);
+    await it.press('Keep');
+    // Of what the folder is known to have nothing was sent before the question.
+    expect([server.files.get('notes.txt'), sent()]).toEqual(['notes', before + 1]);
+    await bringTo('notes.txt', new File(['mine'], 'notes.txt'), new File(['y'], 'x.ts'));
+    await it.until(() => asks() !== '');
+    expect(asks()).toMatch(/Replace 2 files in tree-\d+\?/);
+    expect(asks()).toContain('notes.txt, x.ts.');
+    await it.press('Replace');
+    await it.until(() => server.files.get('x.ts') === 'y');
+    expect(server.files.get('notes.txt')).toBe('mine');
+    expect(it.asked('put').slice(-2)).toEqual([
+      { path: path('notes.txt'), isOver: true },
+      { path: path('x.ts'), isOver: true },
+    ]);
+    // One that came meanwhile is known to the server alone.
+    server.files.set('since.ts', 'theirs');
+    await bringTo('notes.txt', new File(['mine'], 'since.ts'));
+    await it.until(() => asks().includes('Replace since.ts?'));
+    await it.press('Keep');
+    expect(server.files.get('since.ts')).toBe('theirs');
+    await bringTo('notes.txt', new File(['mine'], 'src'));
+    await it.until(() => asks() !== '');
+    await it.press('Replace');
+    await it.until(() => it.text('dialog nav').includes('src: Something of that name is there'));
+    expect(server.files.get('src/a.ts')).toBe('a');
+    // An older relay knows none of this.
+    server.refuse('put', 'invalid');
+    await bringTo('notes.txt', new File(['mine'], 'z.ts'));
+    await it.until(() => it.text('dialog nav').includes('z.ts: This relay is older'));
+  });
+
   test('a file is dropped on a folder, and a folder only when somebody says so', async () => {
     await open();
     const [root = ''] = ['dialog [role="tree"]'];
-    const line = (name: string) => row(name).parentNode as Element;
+    const line = row;
     const data = { setData: () => undefined, effectAllowed: '' };
     const drag = async (from: string, to: string | undefined): Promise<void> => {
       await fire(root, 'dragstart', { target: line(from), dataTransfer: data });
@@ -311,7 +438,8 @@ const tree = (it: Driver): void => {
     const { root } = server;
     await it.press('src');
     await it.until(() => names().includes(' in'));
-    await it.press('Collapse all');
+    await menu();
+    await choose('Collapse all');
     expect(names()).toHaveLength(4);
     it.stage().nav.close();
     await it.settle();

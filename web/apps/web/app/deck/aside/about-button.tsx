@@ -33,7 +33,7 @@ export function AboutButton(): JSX.Element {
     <IconButton
       icon={iconPanelRight}
       label={t('deck.about.label')}
-      keys="alt+shift+g"
+      keys="about"
       pressed={fits() ? !right.isHidden() : undefined}
       onClick={press}
     />

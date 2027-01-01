@@ -10,6 +10,7 @@
 !packages/*/package.json
 !packages/protocol/**
 !packages/relay/**
+!docker/notices.ts
 
 **/node_modules
 **/*.tsbuildinfo

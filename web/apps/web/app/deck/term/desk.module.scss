@@ -6,6 +6,10 @@
   min-inline-size: 0;
   block-size: 100%;
   min-block-size: 0;
+
+  @include t.low {
+    block-size: auto;
+  }
 }
 
 .strip {

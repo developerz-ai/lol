@@ -6,13 +6,27 @@ import type { JSX } from '@solidjs/web';
 import type { ToastStore } from '@ultimat3/ui';
 import { createContext, createSignal, onCleanup, onSettled, Show, useContext } from 'solid-js';
 import { problemOf } from '../store/error';
+import { Button } from './button';
 import { isUnloaded, loadOver, whenIdle } from './later';
+import { useRenew } from './renew';
 import { useT } from './text';
 import styles from './toast.module.scss';
 
+interface Action {
+  readonly label: string;
+  readonly run: () => void;
+}
+
+interface Notice {
+  readonly message: string;
+  readonly action?: Action | undefined;
+}
+
 export interface Toasts {
   /** Something went well: a fact, past tense. */
-  say(text: string, action?: { readonly label: string; readonly run: () => void }): void;
+  say(text: string, action?: Action): void;
+  /** It stays until it is pressed or put away. */
+  keep(text: string, action: Action): void;
   /** Something caught: its own words, and what to do. */
   fail(error: unknown): void;
 }
@@ -28,15 +42,16 @@ type Over = Awaited<ReturnType<typeof loadOver>>;
 
 export function ToastRegion(props: { readonly children: JSX.Element }): JSX.Element {
   const t = useT();
+  const renews = useRenew();
   const [region, setRegion] = createSignal<
     { readonly part: Over; readonly store: ToastStore } | undefined
   >();
   /** What is to be said while the kit's script cannot be had: in plain, one at a time. */
-  const [plain, setPlain] = createSignal<string | undefined>();
+  const [plain, setPlain] = createSignal<Notice | undefined>();
   let leaving: ReturnType<typeof setTimeout> | undefined;
-  const inPlain = (text: string): void => {
+  const inPlain = (notice: Notice): void => {
     clearTimeout(leaving);
-    setPlain(text);
+    setPlain(notice);
     leaving = setTimeout(() => setPlain(undefined), PLAIN_MS);
   };
   let made: Promise<ToastStore> | undefined;
@@ -69,38 +84,54 @@ export function ToastRegion(props: { readonly children: JSX.Element }): JSX.Elem
     live?.stop();
     clearTimeout(leaving);
   });
-  const show = (input: Parameters<ToastStore['show']>[0]): void => {
+  const show = (
+    { message, action }: Notice,
+    how: Partial<Parameters<ToastStore['show']>[0]> = {},
+  ): void => {
     void store().then(
-      (each) => each.show(input),
-      () => inPlain(input.message),
+      (each) =>
+        each.show({
+          ...how,
+          message,
+          action: action === undefined ? undefined : { label: action.label, onAction: action.run },
+        }),
+      () => inPlain({ message, action }),
     );
   };
   const toasts: Toasts = {
-    say: (message, action) =>
-      show({
-        message,
-        action: action === undefined ? undefined : { label: action.label, onAction: action.run },
-      }),
+    say: (message, action) => show({ message, action }),
+    keep: (message, action) => show({ message, action }, { dwell: 'sticky' }),
     fail: (error) => {
-      const { message, fix } = isUnloaded(error)
+      const isMissing = isUnloaded(error);
+      if (isMissing && renews()) return;
+      const { message, fix } = isMissing
         ? { message: t('deck.unloaded.title'), fix: t('deck.unloaded.words') }
         : problemOf(error);
+      const action = isMissing
+        ? { label: t('deck.reload'), run: () => location.reload() }
+        : undefined;
       // It has to be read, and may ask for something.
-      show({
-        message: fix === undefined ? message : `${message} ${fix}`,
-        tone: 'danger',
-        dwell: 'long',
-      });
+      show(
+        { message: fix === undefined ? message : `${message} ${fix}`, action },
+        { tone: 'danger', dwell: 'long' },
+      );
     },
   };
   return (
     <ToastContext value={toasts}>
       {props.children}
       <Show when={plain()}>
-        {(text) => (
-          <p class={styles.plain} role="alert">
-            {text()}
-          </p>
+        {(notice) => (
+          <div class={styles.plain}>
+            <p role="alert">{notice().message}</p>
+            <Show when={notice().action}>
+              {(action) => (
+                <Button small onClick={() => action().run()}>
+                  {action().label}
+                </Button>
+              )}
+            </Show>
+          </div>
         )}
       </Show>
       <Show when={region()} keyed>

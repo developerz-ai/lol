@@ -193,8 +193,8 @@ const handOn = (page: PageLike, logs: readonly string[]) => {
       use(
         'click',
         name,
-        `[...document.querySelectorAll('dialog nav button')]
-          .find((one) => one.lastElementChild?.textContent === '${name}')`,
+        `[...document.querySelectorAll('dialog [role="treeitem"]')]
+          .find((one) => one.children[1]?.textContent === '${name}')`,
       ),
     /** In the file that is open over the page. */
     reads: (words: string) =>

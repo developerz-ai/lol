@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { type Hunk, hunksOf, type Lines, linesOf } from './hunks';
-import { type Part, partsOf, type Row, wordsIn } from './rows';
+import { groupsOf, type Part, partsOf, type Row, wordsIn } from './rows';
 
 const text = (lines: readonly string[]): string => lines.map((line) => `${line}\n`).join('');
 const file = (size: number): readonly string[] =>
@@ -151,6 +151,26 @@ test('the changes of a text have one key each', () => {
   expect(new Set(all.map(({ key }) => key)).size).toBe(all.length);
   const [hunk] = all as [Extract<Part, { kind: 'hunk' }>];
   expect(hunk.hunk satisfies Hunk).toEqual({ was: [0, 1], now: [0, 1] });
+});
+
+test('thousands of small changes are laid out some hundred lines at a time, and stay where they are', () => {
+  const was = file(4000);
+  const now = was.map((line, n) => (n % 7 === 0 ? `${line}!` : line));
+  const all = (next: readonly string[]) => {
+    const own = parts(text(was), text(next));
+    return { own, groups: groupsOf(own) };
+  };
+  const { own, groups } = all(now);
+  expect(own.length).toBeGreaterThan(1000);
+  expect(groups.length).toBeLessThan(30);
+  expect(groups.flatMap((group) => group.parts)).toEqual([...own]);
+  // As many lines as there are on the page: 4,000, and one more for each change.
+  expect(groups.reduce((sum, { lines }) => sum + lines, 0)).toBe(4000 + Math.ceil(4000 / 7));
+  // Where one is depends on the text before alone: nothing is made anew for a line that came above.
+  const keys = (of: typeof groups) =>
+    of.map(({ key, parts: each }) => [key, each.filter(({ kind }) => kind === 'hunk').length]);
+  const next = all(['first', ...now]).groups;
+  expect(keys(next).slice(1)).toEqual(keys(groups).slice(1));
 });
 
 test('the colours of a line are cut where other words begin and end, and no letter is lost', () => {

@@ -79,7 +79,7 @@ export function FindBar(props: {
         small
         icon={iconChevronUp}
         label={t('edit.find.before')}
-        keys="shift+enter"
+        keys="previousMatch"
         disabled={finding.hits().length === 0}
         onClick={() => finding.step(-1)}
       />
@@ -87,7 +87,7 @@ export function FindBar(props: {
         small
         icon={iconChevronDown}
         label={t('edit.find.next')}
-        keys="enter"
+        keys="nextMatch"
         disabled={finding.hits().length === 0}
         onClick={() => finding.step(1)}
       />

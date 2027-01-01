@@ -206,6 +206,7 @@ export interface Calls {
     out: null;
   };
   /**
+   * Asked by a page of before 1.18 alone: who wants a file back tells lol.
    * As the last commit has it. What was changed in it since is lost, so it is only done to what the
    * person has seen, and else refused with `changed`: `seen` is the `stamp` of its text, or the `at`
    * that git's list had, or null for a file that is gone, in the folder and by git's own word. What is
@@ -437,12 +438,19 @@ export type Push =
  * with `Authorization: Bearer <hub token>`: one part, at most `UPLOAD_PART_BYTES`, in order.
  * The first has no `id`; the answer names it. A part sent twice is answered, not written twice.
  * In parts, because a proxy limits how long one request may take and a phone sends slowly.
+ *
+ * With `box=<id>&path=<where>` in place of `session` and `name` it is a file of that server, with the
+ * folders on the way; refused with `exists` when something has that name, unless it is a file and
+ * `over=1` says that the person was asked. A relay of before 1.18 answers `not_found`.
  */
 export interface Uploaded {
   readonly id: string;
   /** Bytes the relay has: where the next part starts. */
   readonly at: number;
-  /** With the last part: from the session's directory, ready to be named as `@path`. */
+  /**
+   * With the last part: from the session's directory, ready to be named as `@path`; of one for a path
+   * where it was written, which is another one where that is a link.
+   */
   readonly path: string | null;
 }
 

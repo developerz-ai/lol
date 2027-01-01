@@ -1,5 +1,4 @@
-// Where two texts differ, line by line. The gutter, the view of the changes and "Roll back" all go
-// by the same answer.
+// Where two texts differ, line by line. The gutter and the view of the changes go by the same answer.
 import { compare } from './compare';
 
 /** Lines `from` up to and without `to`, counted from 0. None when both are the same. */
@@ -23,8 +22,8 @@ export const linesOf = (text: string): readonly string[] =>
   text === '' ? [] : (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
 
 /**
- * As they are compared: a last line without an end is another one than the same line with it, or a
- * roll back would lose that. No line has an end in it, so this one gets one.
+ * As they are compared: a last line without an end is another one than the same line with it. No line
+ * has an end in it, so this one gets one.
  */
 const comparable = (text: string): readonly string[] => {
   const lines = text.split('\n');
@@ -165,17 +164,3 @@ export const markOf = ({ was, now }: Hunk): Mark => ({
   kind: was[0] === was[1] ? 'added' : now[0] === now[1] ? 'removed' : 'changed',
   lines: now,
 });
-
-/** Where a line begins in a text; past the last one it is the end. */
-const placeOf = (text: string, line: number): number => {
-  let at = 0;
-  for (let n = 0; n < line && at < text.length; n += 1)
-    at = text.indexOf('\n', at) + 1 || text.length;
-  return at;
-};
-
-/** The text now with this one change rolled back. */
-export const applied = (was: string, now: string, hunk: Hunk): string =>
-  now.slice(0, placeOf(now, hunk.now[0])) +
-  was.slice(placeOf(was, hunk.was[0]), placeOf(was, hunk.was[1])) +
-  now.slice(placeOf(now, hunk.now[1]));

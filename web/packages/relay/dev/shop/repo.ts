@@ -87,7 +87,9 @@ export class ScriptedRepo {
   }
 
   isDir(name: string): boolean {
-    return name === '' || this.empty.has(name) || this.names(name).length > 0;
+    return (
+      name === '' || this.empty.has(name) || this.dirs(name).length + this.names(name).length > 0
+    );
   }
 
   has(name: string): boolean {

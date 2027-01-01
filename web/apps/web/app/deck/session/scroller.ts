@@ -27,12 +27,14 @@ export interface Scroller {
   /** Something changed: puts the reader back. `report`: a run just ended with this block. */
   settle(report?: { readonly key: string; readonly row: ScrollRow }): void;
   toEnd(): void;
+  /** Something else scrolls it from now on, or it was not shown: that moved nobody. Before `settle`. */
+  returned(): void;
   box(): Box;
 }
 
 export const createScroller = (element: ScrollBox, rows: () => ArrayLike<ScrollRow>): Scroller => {
   let pinned = true;
-  let last = 0;
+  let last = element.scrollTop;
   let anchor: { readonly row: ScrollRow; readonly into: number } | undefined;
   /** Of the end, for when the block that was read is gone. */
   let fromEnd = 0;
@@ -104,6 +106,9 @@ export const createScroller = (element: ScrollBox, rows: () => ArrayLike<ScrollR
         move(Math.max(0, now.content - fromEnd + by));
       }
       note();
+    },
+    returned: () => {
+      last = element.scrollTop;
     },
     toEnd: () => {
       pinned = true;

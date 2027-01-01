@@ -28,10 +28,10 @@ export interface Files extends Edit, Find, Git {
 
 const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
-export const filesOf = (line: Runs): Files => {
+export const filesOf = (line: Runs, long: Runs = line): Files => {
   const run = runner(line, script, { max: ANSWER });
   return {
-    ...editOf(line),
+    ...editOf(line, long),
     ...findOf(line),
     ...gitOf(line),
     bytes: bytesOf(line),

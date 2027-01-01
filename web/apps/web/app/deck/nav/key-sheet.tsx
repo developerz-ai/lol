@@ -1,49 +1,72 @@
 import type { JSX } from '@solidjs/web';
-import { For } from 'solid-js';
+import { For, Show, untrack } from 'solid-js';
 import { Keys } from '../parts/keys';
+import { KEYS, type KeyOf } from '../parts/keys-of';
 import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
 import styles from './key-sheet.module.scss';
 
-export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
+/** In words what it does, and its keys. Two that belong together share a line. */
+type Row = readonly [does: string, ...keys: readonly KeyOf[]];
+
+/** Where one is: the keys for it come first. */
+export type KeysAt = 'panes' | 'files';
+
+export function KeySheet(props: {
+  readonly at?: KeysAt | undefined;
+  readonly onClose: () => void;
+}): JSX.Element {
   const t = useT();
-  /** The first of two does the same where nobody types; the other works everywhere. */
-  const rows = [
-    { combos: ['mod+k'], does: t('deck.switch.open') },
-    { combos: ['alt+1…9'], does: t('deck.keys.session') },
-    { combos: ['n', 'alt+shift+n'], does: t('deck.newTask') },
-    { combos: ['t', 'alt+shift+t'], does: t('deck.newTerminal') },
-    { combos: ['alt+shift+b'], does: t('deck.keys.side') },
-    { combos: ['h'], does: t('deck.nav.home') },
-    { combos: ['?'], does: t('deck.keys.title') },
+  const rows: readonly Row[] = [
+    [t('deck.switch.open'), 'switch'],
+    [t('deck.keys.session'), 'sessions'],
+    [t('deck.newTask'), 'newTask'],
+    [t('deck.newTerminal'), 'newTerminal'],
+    [t('deck.keys.side'), 'side'],
+    [t('deck.nav.home'), 'home'],
+    [t('deck.keys.title'), 'keys'],
   ];
-  const panes = [
-    { combos: ['alt+shift+r'], does: t('term.panes.right') },
-    { combos: ['alt+shift+d'], does: t('term.panes.down') },
-    { combos: ['alt+shift+arrows'], does: t('deck.keys.move') },
-    { combos: ['alt+shift+plus', 'alt+shift+minus'], does: t('deck.keys.grow') },
-    { combos: ['alt+shift+f'], does: t('deck.files.title') },
-    { combos: ['alt+shift+o'], does: t('deck.files.find') },
-    { combos: ['alt+shift+g'], does: t('deck.keys.about') },
-    { combos: ['alt+shift+x'], does: t('term.tabs.closeAction') },
+  const panes: readonly Row[] = [
+    [t('term.panes.right'), 'splitRight'],
+    [t('term.panes.down'), 'splitDown'],
+    [t('deck.keys.move'), 'movePane'],
+    [t('deck.keys.out'), 'leavePanes'],
+    [t('deck.keys.grow'), 'largerPane', 'smallerPane'],
+    [t('deck.files.title'), 'files'],
+    [t('deck.files.find'), 'fileFromPane'],
+    [t('deck.keys.about'), 'about'],
+    [t('term.tabs.closeAction'), 'closePane'],
   ];
-  const files = [
-    { combos: ['mod+p'], does: t('deck.keys.findFile') },
-    { combos: ['mod+f', 'mod+shift+f'], does: t('deck.keys.words') },
-    { combos: ['f7', 'shift+f7'], does: t('deck.keys.change') },
-    { combos: ['e', 'mod+s'], does: t('deck.keys.edit') },
-    { combos: ['f2', 'delete'], does: t('deck.keys.removes') },
-    { combos: ['mod+b'], does: t('deck.keys.list') },
-    { combos: ['alt+w'], does: t('deck.keys.closeTab') },
+  const files: readonly Row[] = [
+    [t('deck.keys.findFile'), 'goToFile'],
+    [t('deck.keys.words'), 'findHere', 'findInFiles'],
+    [t('deck.keys.ways'), 'tree', 'changes'],
+    [t('deck.keys.change'), 'nextChange', 'previousChange'],
+    [t('deck.keys.edit'), 'edit', 'save'],
+    [t('deck.keys.newFile'), 'newFile'],
+    [t('deck.keys.removes'), 'rename', 'delete'],
+    [t('deck.keys.copyPath'), 'copyPath'],
+    [t('deck.keys.list'), 'fileList'],
+    [t('deck.keys.closeTab'), 'closeTab'],
+    [t('deck.keys.closeWindow'), 'closeWindow'],
   ];
-  const List = (list: { readonly rows: typeof rows }): JSX.Element => (
+  const parts = {
+    everywhere: [t('deck.keys.everywhere'), rows],
+    panes: [t('deck.keys.panes'), panes],
+    files: [t('deck.keys.files'), files],
+  } as const;
+  const first = untrack(() => props.at) ?? 'everywhere';
+  const order = [first, 'everywhere', 'panes', 'files'] as const;
+  const List = (list: { readonly rows: readonly Row[] }): JSX.Element => (
     <dl class={styles.keys}>
       <For each={list.rows}>
-        {(row) => (
+        {([does, ...keys]) => (
           <div class={styles.row}>
-            <dt>{row.does}</dt>
+            <dt>{does}</dt>
             <dd class={styles.combo}>
-              <For each={row.combos}>{(combo) => <Keys combo={combo} />}</For>
+              <For each={keys.flatMap((of): readonly string[] => KEYS[of])}>
+                {(combo) => <Keys combo={combo} />}
+              </For>
             </dd>
           </div>
         )}
@@ -51,12 +74,20 @@ export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
     </dl>
   );
   return (
-    <Sheet title={t('deck.keys.title')} onClose={props.onClose}>
-      <List rows={rows} />
-      <h3 class={styles.title}>{t('deck.keys.panes')}</h3>
-      <List rows={panes} />
-      <h3 class={styles.title}>{t('deck.keys.files')}</h3>
-      <List rows={files} />
+    <Sheet title={t('deck.keys.title')} focus="[data-first]" onClose={props.onClose}>
+      {/* Longer than a small window, with nothing in it to press: the arrows scroll it from here. */}
+      <section class={styles.all} tabindex={0} aria-label={t('deck.keys.title')} data-first>
+        <For each={[...new Set(order)]}>
+          {(name) => (
+            <>
+              <Show when={name !== 'everywhere' || name !== first}>
+                <h3 class={styles.title}>{parts[name][0]}</h3>
+              </Show>
+              <List rows={parts[name][1]} />
+            </>
+          )}
+        </For>
+      </section>
     </Sheet>
   );
 }

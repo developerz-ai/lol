@@ -37,7 +37,7 @@ const start = async (page: PageLike) => {
   };
   const press = (words: string) =>
     run(
-      `[...document.querySelectorAll('dialog button')].find((one) => one.textContent.trim().endsWith('${words}')).click()`,
+      `[...document.querySelectorAll('dialog button, dialog [role="treeitem"]')].find((one) => one.textContent.trim().endsWith('${words}')).click()`,
     );
   if (relay === undefined) {
     relay = startFake({ port: 0, scenario: 'busy', join: false, pace: 0 });
@@ -141,7 +141,7 @@ e2eTest('from a path in a terminal to its line, by name to another', async ({ pa
     run<string>(`(() => {
       const row = ${ROWS}.find((one) => one.ariaSelected === 'true');
       const file = document.querySelector('dialog section section');
-      return [row?.children[1].textContent, file?.ariaLabel.split('/').at(-1),
+      return [row?.children[1].textContent, file?.ariaLabel.split(' ').at(-1),
         file === document.activeElement].join(' ');
     })()`);
   // It takes the keys by itself; before that a letter is a shortcut of the page.
@@ -260,7 +260,7 @@ e2eTest('the tree under the keys and the mouse, as a browser has them', async ({
   expect(await hasKeys(row('money.ts'))).toBe(true);
   expect(
     await run<string>(
-      `getComputedStyle(document.querySelector('dialog [title][role="tab"] span:last-child')).fontStyle`,
+      `getComputedStyle(document.querySelector('dialog [title^="/"][role="tab"] span:last-child')).fontStyle`,
     ),
   ).toBe('italic');
 
@@ -351,7 +351,7 @@ e2eTest(
       await until(`document.querySelector('[role="menu"]')`);
       if (does !== undefined)
         await run(`[...document.querySelectorAll('[role="menu"] button')]
-        .find((one) => one.textContent === '${does}').click()`);
+        .find((one) => one.textContent.startsWith('${does}')).click()`);
     };
     const hasKeys = (name: string) => until(`document.activeElement === ${row(name)}`);
     /** The way out has the keys: Enter presses it, and Escape is the browser's own. */

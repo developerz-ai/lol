@@ -26,7 +26,7 @@ export function InstallRow(): JSX.Element {
       <section class={styles.group}>
         <div class={styles.head}>
           <div class={styles.words}>
-            <h3 class={styles.name}>{isPhone ? t('setup.app.toHome') : t('setup.app.install')}</h3>
+            <h2 class={styles.name}>{isPhone ? t('setup.app.toHome') : t('setup.app.install')}</h2>
             <p class={form.words}>{t('setup.app.is')}</p>
           </div>
           <Show when={can()}>

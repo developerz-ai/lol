@@ -6,7 +6,7 @@ import { untrack } from 'solid-js';
 import { Confirm } from '../../parts/sheet';
 import { useT } from '../../parts/text';
 import type { Names } from '../names';
-import { inFolder, nameOf } from '../paths';
+import { inFolder, shownName } from '../paths';
 import type { ReposHere } from '../repos-here';
 import type { Deeds } from './deeds';
 import { goesWith } from './goes-with';
@@ -18,18 +18,11 @@ export type Question =
       readonly kind: 'dir' | 'file';
       /** What git said of this file when they were asked. */
       readonly change?: ChangedFile | undefined;
-      readonly isAgain?: boolean | undefined;
-    }
-  | {
-      readonly ask: 'restore';
-      readonly path: string;
-      /** When the one was written that is asked about; `null`: it is gone. */
-      readonly seen: number | null;
-      /** Another text of it is staged. */
-      readonly isStaged: boolean;
       /** They have said yes once, to one that was another by then. */
       readonly isAgain?: boolean | undefined;
     }
+  /** Files of this device whose names are taken in the folder at `path`. */
+  | { readonly ask: 'replace'; readonly path: string; readonly files: readonly File[] }
   | { readonly ask: 'move'; readonly path: string; readonly to: string };
 
 export function Questions(props: {
@@ -48,10 +41,10 @@ export function Questions(props: {
     ...{ question: props.question, deeds: props.deeds, here: props.here },
     ...{ names: props.names, dir: props.dir },
   }));
-  const name = nameOf(question.path);
+  const name = shownName(question.path);
   const typed = untrack(() => deeds.drafts(question.path)).length;
   const draft = typed === 0 ? '' : ` ${t('tree.ask.draft', { count: typed })}`;
-  const again = question.ask !== 'move' && question.isAgain ? `${t('tree.ask.again')} ` : '';
+  const again = question.ask === 'delete' && question.isAgain ? `${t('tree.ask.again')} ` : '';
   if (question.ask === 'move') {
     return (
       <Confirm
@@ -64,18 +57,20 @@ export function Questions(props: {
       </Confirm>
     );
   }
-  if (question.ask === 'restore') {
+  if (question.ask === 'replace') {
+    const files = question.files.map((file) => shownName(`/${file.name}`));
+    const [first = ''] = files;
     return (
       <Confirm
-        title={t('tree.ask.restore', { name })}
-        action={t('tree.restore')}
+        title={t('tree.ask.replace', {
+          count: files.length,
+          name: files.length === 1 ? first : name,
+        })}
+        action={t('tree.ask.replaceIt')}
         onConfirm={() => props.onYes()}
         onClose={props.onClose}
       >
-        {again +
-          t('tree.ask.restored') +
-          (question.isStaged ? ` ${t('tree.ask.staged')}` : '') +
-          draft}
+        {`${files.length === 1 ? '' : `${files.join(', ')}. `}${t('tree.ask.replaced')}`}
       </Confirm>
     );
   }

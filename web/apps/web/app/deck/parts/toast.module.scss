@@ -49,6 +49,9 @@
   inset-inline: t.space(3);
   inset-block-end: calc(#{t.space(16)} + #{t.safe-area-inset(block-end)});
   z-index: t.z(toast);
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
   max-inline-size: t.rem(560px);
   margin: 0 auto;
   padding: t.space(3) t.space(4);
@@ -57,4 +60,9 @@
   background: t.role('surface-raised');
   box-shadow: t.shadow(lg);
   color: t.role('fg');
+
+  p {
+    flex: 1;
+    margin: 0;
+  }
 }

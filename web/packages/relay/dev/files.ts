@@ -111,6 +111,13 @@ export const scriptedFiles = (
       const { repo, name } = at(path);
       repo.make(name, kind);
     },
+    put: async (path, body, _size, isOver) => {
+      const { repo, name } = at(path);
+      if (repo.get(name) === undefined || !isOver) repo.make(name, 'file');
+      const bytes = await new Response(body).bytes();
+      repo.set(name, async () => bytes);
+      return { path };
+    },
     move: async (from, to) => {
       const [{ repo, name }, place] = [one(from), at(to)];
       repo.move(name, place.repo, place.name);

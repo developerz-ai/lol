@@ -14,7 +14,6 @@ import {
 import { useT } from '../../parts/text';
 import styles from '../code.module.scss';
 import type { LanguageName } from '../languages';
-import { changeOf } from './change';
 import { follow } from './follow';
 import {
   back,
@@ -33,8 +32,6 @@ export interface FieldHand {
   readonly focus: () => void;
   readonly marked: () => Marked;
   readonly mark: (marked: Marked) => void;
-  /** This text instead: only what differs is put in, and one undo takes it back. */
-  readonly put: (text: string) => void;
 }
 
 /**
@@ -105,13 +102,6 @@ export function Field(props: {
       field?.setSelectionRange(from, to);
       tell(false);
     },
-    put: (text) => {
-      const { from, was, now } = changeOf(
-        untrack(() => props.text),
-        text,
-      );
-      put({ from, to: was, text: text.slice(from, now), select: { from, to: from } });
-    },
   };
 
   onSettled(() => {
@@ -123,7 +113,7 @@ export function Field(props: {
     document.addEventListener('selectionchange', hear);
     return () => document.removeEventListener('selectionchange', hear);
   });
-  // An agent has written the file, or a change was rolled back: the caret stays at its words.
+  // An agent has written the file: the caret stays at its words.
   createEffect(
     () => props.text,
     (text) => {
@@ -199,8 +189,8 @@ export function Field(props: {
           props.ref(hand);
         }}
         class={styles.field}
-        // Here and not around it: what changes with a new line there is asked of each word in it.
-        style={{ '--total': `${props.total}` }}
+        // Not as a name of our own: all of the text in it would be laid out anew with each new line.
+        style={{ 'block-size': `calc(${props.total} * var(--line))` }}
         aria-label={props.label}
         aria-describedby="lol-field-keys"
         wrap="off"

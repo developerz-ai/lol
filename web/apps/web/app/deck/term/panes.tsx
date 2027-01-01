@@ -92,6 +92,8 @@ export function Panes(props: PanesProps): JSX.Element {
               class={[styles.pane, { [styles.front ?? '']: isSplit() && is.focused() }] as string[]}
               aria-label={props.name(pane)}
               data-pane={pane}
+              // With nothing beside it the page scrolls it, where the window is low (DESIGN.md).
+              data-flows={pane === 'agent' && !isSplit() ? 'true' : undefined}
               hidden={!is.shown()}
               style={{
                 '--x': percent(room()?.x ?? 0),

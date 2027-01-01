@@ -7,10 +7,11 @@ import type { Names } from '../names';
 import { above, between, inFolder, isIn, isUnder, nameOf } from '../paths';
 import type { ReposHere } from '../repos-here';
 import type { FilesState } from '../window-state';
+import { createArrivals } from './arrivals';
 import { createDeeds, type DeedsOf } from './deeds';
 import { createFolders } from './folders';
 import { keepFresh } from './fresh';
-import { type FieldAt, type Item, isItem, shownIn } from './rows';
+import { type FieldAt, type Item, isItem, type Shown, shownIn } from './rows';
 
 /** A name that is typed: of something new, or another one for what is at `path`. */
 export interface Naming extends FieldAt {
@@ -18,7 +19,7 @@ export interface Naming extends FieldAt {
 }
 
 export interface TreeModelOf {
-  readonly deck: Pick<Deck, 'call'>;
+  readonly deck: Pick<Deck, 'call' | 'put'>;
   readonly box: DeckId;
   readonly repos: Pick<Repos, 'touched'>;
   readonly here: ReposHere;
@@ -27,34 +28,54 @@ export interface TreeModelOf {
   readonly unsavedAt: DeedsOf['unsavedAt'];
 }
 
-/** All folders that this row stands for: more than one in a chain. */
-const foldersOf = ({ top, path }: Item): readonly string[] =>
-  top === path ? [top] : [top, ...between(top, path), path];
+/** Deeper than anybody's folders that hold nothing but one more: a link back up has no end. */
+const MOST_DEEP = 20;
 
 export const createTreeModel = (of: TreeModelOf) => {
   const { deck, box, repos, here, state, names, unsavedAt } = of;
   const folders = createFolders(deck, box, here.found);
   const [field, setField] = createSignal<Naming>();
-  const shown = createMemo(() =>
-    shownIn({
-      dir: state.dir(),
-      folder: folders.of,
-      unfolded: state.unfolded(),
-      marks: here.marks(),
-      field: field(),
-    }),
+  const arrivals = createArrivals((path, file, options) => deeds.put(path, file, options));
+  const shown = createMemo((before?: Shown) =>
+    shownIn(
+      {
+        dir: state.dir(),
+        folder: folders.of,
+        unfolded: state.unfolded(),
+        marks: here.marks(),
+        files: here.files(),
+        field: field(),
+        arrivals: arrivals.all(),
+      },
+      before,
+    ),
   );
   const dirs = createMemo(() => shown().dirs, {
     equals: (a, b) => a.length === b.length && a.every((dir, at) => dir === b[at]),
   });
-  createEffect(shown, ({ rows, dirs: open, gone }) => {
-    for (const dir of gone) folders.forget(dir);
-    void folders.open(open);
-    // Should something come beside one of a chain, all of it stays as open as it looks.
-    const inChains = rows.flatMap((row) => (isItem(row) && row.isOpen ? foldersOf(row) : []));
-    const isUnfolded = untrack(state.unfolded);
-    const others = inChains.filter((dir) => !isUnfolded.has(dir));
-    if (others.length > 0) state.unfold(others);
+  /**
+   * Opened by a hand, and not read yet, with how much deeper that may still go: a folder that holds
+   * one more folder alone opens that as well, down to where there is a choice.
+   */
+  const opening = new Map<string, number>();
+  const goDown = ({ dirs: open, gone, alone }: Shown): void => {
+    const way: string[] = [];
+    for (const [dir, deep] of [...opening]) {
+      const isThere = gone.includes(dir) || open.includes(dir);
+      const { list, why } = untrack(() => folders.of(dir));
+      if (!isThere || (list === undefined && why === undefined && !gone.includes(dir))) continue;
+      opening.delete(dir);
+      const only = deep > 0 ? alone.get(dir) : undefined;
+      if (only === undefined) continue;
+      way.push(only);
+      opening.set(only, deep - 1);
+    }
+    if (way.length > 0) state.unfold(way);
+  };
+  createEffect(shown, (now) => {
+    for (const dir of now.gone) folders.forget(dir);
+    void folders.open(now.dirs);
+    goDown(now);
   });
   keepFresh({ told: here.told, marks: here.marks, dirs, folders, onStir: names.forget });
   const deeds = createDeeds({
@@ -63,24 +84,33 @@ export const createTreeModel = (of: TreeModelOf) => {
   });
 
   const items = createMemo(() => shown().rows.filter(isItem));
-  /** The row of what is at this path: one of a chain has that of the whole chain. */
+  const byPath = createMemo(() => new Map(items().map((each) => [each.path, each])));
   const itemAt = (path: string | undefined): Item | undefined =>
-    path === undefined
-      ? undefined
-      : items().find((each) => isIn(each.top, path) && isIn(path, each.path));
+    path === undefined ? undefined : byPath().get(path);
   /** The row somebody was on. */
   const [active, setActive] = createSignal<string>();
   /** The one that Tab leads to. */
   const stop = createMemo(() => itemAt(active()) ?? itemAt(state.open()) ?? items()[0]);
 
-  const toggle = (item: Item, isOpen: boolean): void =>
-    isOpen ? state.unfold(foldersOf(item)) : state.fold(foldersOf(item));
+  const toggle = ({ path }: Item, isOpen: boolean): void => {
+    if (isOpen) {
+      opening.set(path, MOST_DEEP);
+      state.unfold([path]);
+      return;
+    }
+    for (const dir of opening.keys()) if (isIn(path, dir)) opening.delete(dir);
+    // What was opened with it goes with it. What somebody has opened further down is there again.
+    const { alone } = untrack(shown);
+    const way = [path];
+    for (let dir = alone.get(path); dir !== undefined; dir = alone.get(dir)) way.push(dir);
+    state.fold(way);
+  };
   /** The row that has the keys once this one is gone. */
   const beside = (path: string): string | undefined => {
     const all = untrack(items);
     const at = all.findIndex((each) => isIn(path, each.path));
     const isLeft = (each: Item): boolean => !isIn(path, each.path);
-    return (all.slice(at + 1).find(isLeft) ?? all.slice(0, Math.max(0, at)).at(-1))?.top;
+    return (all.slice(at + 1).find(isLeft) ?? all.slice(0, Math.max(0, at)).at(-1))?.path;
   };
   return {
     folders,
@@ -93,11 +123,27 @@ export const createTreeModel = (of: TreeModelOf) => {
         setActive(next);
       },
     },
+    /** Brings a file into this folder, which is open then; as `Arrivals.bring` has it. */
+    bring: async (dir: string, file: File, isOver: boolean): Promise<boolean> => {
+      const top = untrack(state.dir);
+      if (dir !== top) state.unfold([...between(top, dir), dir]);
+      const isThere = await arrivals.bring(dir, file, isOver);
+      if (isThere) setActive(inFolder(dir, file.name));
+      return isThere;
+    },
+    giveUp: arrivals.drop,
     itemAt,
     stop,
     setActive,
     toggle,
+    /** Where something new goes by a key: into the folder somebody is on, or beside that file. */
+    nearest: (): string => {
+      const item = untrack(() => itemAt(active()));
+      if (item === undefined) return untrack(state.dir);
+      return item.kind === 'dir' && !item.isGone ? item.path : above(item.path);
+    },
     foldAll: (): void => {
+      opening.clear();
       const { dir: top, unfolded } = untrack(state.place);
       state.fold(unfolded.filter((dir) => isUnder(top, dir)));
     },

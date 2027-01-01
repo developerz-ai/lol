@@ -222,6 +222,10 @@ export class FakeHost implements BoxHost {
     },
     make: async (path, kind) => this.note('files.make', path, kind),
     move: async (from, to) => this.note('files.move', from, to),
+    put: async (path, body, size, isOver) => {
+      this.note('files.put', path, (await new Response(body).bytes()).length, size, isOver);
+      return { path };
+    },
     delete: async (path, kind, seen) =>
       this.note('files.delete', path, kind, ...(seen === undefined ? [] : [seen])),
     restore: async (path, seen, isStagedToo) =>

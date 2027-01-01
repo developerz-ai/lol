@@ -368,7 +368,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
             </Button>
           </Show>
           <Button onClick={again}>
-            {isGone() ? t('deck.newTerminal') : t('term.again')} <Keys combo="enter" />
+            {isGone() ? t('deck.newTerminal') : t('term.again')} <Keys of="startAgain" />
           </Button>
         </div>
       </Show>

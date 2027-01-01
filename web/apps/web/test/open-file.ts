@@ -35,10 +35,6 @@ interface World {
   /** What git says of it. */
   change: ChangedFile | undefined;
   commit: string;
-  /** There, although git says that it is gone. */
-  isThere: boolean;
-  /** Of a third text, whatever git has told so far. */
-  isStagedApart: boolean;
   isOldRelay: boolean;
   /** Until then nothing is read, or written. */
   late: Promise<void> | undefined;
@@ -53,8 +49,6 @@ const FRESH: World = {
     was: WAS,
     change: undefined,
     commit: 'c',
-    isThere: false,
-    isStagedApart: false,
     isOldRelay: false,
   },
   ...{ late: undefined, slow: undefined, hasCommands: true },
@@ -91,7 +85,7 @@ export const openFile = (it: Driver) => {
     await it.settle();
     return event.defaultPrevented;
   };
-  const marks = () => it.page().all('dialog [data-file] ul button');
+  const marks = () => it.page().all('dialog [data-file] ul [data-kind]');
   const kinds = (): readonly string[] => marks().map((one) => one.getAttribute('data-kind') ?? '');
   const panel = () => it.page().find('dialog section section section');
   const ask = (name: string): number => it.asked(name).length;
@@ -106,8 +100,7 @@ export const openFile = (it: Driver) => {
     ...more,
   });
   /** Of what is on the disk, `null` for nothing. */
-  const stamp = (): string | null =>
-    world.change?.state === 'gone' && !world.isThere ? null : `of ${world.now}`;
+  const stamp = (): string | null => (world.change?.state === 'gone' ? null : `of ${world.now}`);
   const open = async (more: object = {}): Promise<void> => {
     await it.until(() => it.stage().deck.session('home/9') !== undefined);
     const box = it.stage().deck.session('home/9')?.box ?? '';
@@ -144,14 +137,6 @@ export const openFile = (it: Driver) => {
       }
       world.now = text;
       return { stamp: `of ${world.now}` };
-    });
-    it.stage().answer('files.restore', ({ seen, isStagedToo }) => {
-      if (seen !== stamp() || (world.isStagedApart && isStagedToo !== true)) {
-        throw it.stage().refuse({ code: 'changed', message: 'It is another one by now.' });
-      }
-      world.now = world.was ?? '';
-      world.change = undefined;
-      return null;
     });
     const at = { path: PATH, kind: 'file', root: DIR, ...more } as const;
     it.stage().nav.open({ name: 'files', box, of: 'home/9', dir: DIR, at });

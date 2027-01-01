@@ -4,7 +4,9 @@ import type { JSX } from '@solidjs/web';
 import { createMemo, For } from 'solid-js';
 import { AwayLink } from '../nav/away-link';
 import { asSeen } from '../parts/from-relay';
+import { useT } from '../parts/text';
 import { webPage } from '../parts/web-page';
+import { Wide } from '../parts/wide';
 import { CopyButton } from './copy-button';
 import { equal } from './equal';
 import styles from './prose.module.scss';
@@ -45,6 +47,26 @@ const inline = (node: Inline): JSX.Element => {
   }
 };
 
+const Code = (props: { readonly text: string }): JSX.Element => {
+  const t = useT();
+  return (
+    <Wide class={styles.pre} name={t('session.wide.code')}>
+      <code>{asSeen(props.text)}</code>
+    </Wide>
+  );
+};
+
+/** It can be wider than the page as well, and has its name for the same. */
+const Table = (props: { readonly children: JSX.Element }): JSX.Element => {
+  const t = useT();
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a fieldset is for the fields of a form
+    <div class={styles.table} role="group" aria-label={t('session.wide.table')} tabindex="0">
+      <table>{props.children}</table>
+    </div>
+  );
+};
+
 const itemOf = (children: readonly Block[]): JSX.Element => {
   const [only] = children;
   // The one paragraph of a short item is its text.
@@ -65,9 +87,7 @@ const blockOf = (block: Block): JSX.Element => {
     case 'code':
       return (
         <div class={styles.block}>
-          <pre class={styles.pre} tabindex="0">
-            <code>{asSeen(block.text)}</code>
-          </pre>
+          <Code text={block.text} />
           <span class={styles.copy}>
             <CopyButton text={block.text} />
           </span>
@@ -86,28 +106,26 @@ const blockOf = (block: Block): JSX.Element => {
     }
     case 'table':
       return (
-        <div class={styles.table} tabindex="0">
-          <table>
-            <thead>
+        <Table>
+          <thead>
+            <tr>
+              {block.head.map((cell, at) => (
+                <th scope="col" data-align={block.align[at] ?? undefined}>
+                  {cell.map(inline)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {block.rows.map((row) => (
               <tr>
-                {block.head.map((cell, at) => (
-                  <th scope="col" data-align={block.align[at] ?? undefined}>
-                    {cell.map(inline)}
-                  </th>
+                {row.map((cell, at) => (
+                  <td data-align={block.align[at] ?? undefined}>{cell.map(inline)}</td>
                 ))}
               </tr>
-            </thead>
-            <tbody>
-              {block.rows.map((row) => (
-                <tr>
-                  {row.map((cell, at) => (
-                    <td data-align={block.align[at] ?? undefined}>{cell.map(inline)}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+            ))}
+          </tbody>
+        </Table>
       );
     case 'rule':
       return <hr />;

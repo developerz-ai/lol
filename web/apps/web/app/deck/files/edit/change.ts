@@ -1,5 +1,4 @@
-// What makes one text out of another, as one piece: the painter looks at nothing else again, and
-// the field is given no more than that, so that its own undo takes back just this.
+// What makes one text out of another, as one piece: the painter looks at nothing else again.
 
 /** From `from` on one has the text up to `was`, the other that up to `now`; the rest they share. */
 export interface Change {

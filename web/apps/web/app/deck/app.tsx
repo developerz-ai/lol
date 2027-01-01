@@ -2,6 +2,7 @@
 // Pages that carry weight of their own (a task with its terminal, the settings) load when opened.
 
 import type { JSX } from '@solidjs/web';
+import { visibleInterval } from '@ultimat3/core/page';
 import type { CatalogSubset } from '@ultimat3/i18n/subset';
 import {
   createEffect,
@@ -17,9 +18,9 @@ import {
 } from 'solid-js';
 import styles from './app.module.scss';
 import { AboutContext } from './aside/about-context';
-import { BoxPage } from './box/box-page';
 import { type SignedOut, SignedOutSheet } from './files/signed-out';
 import { Fleet } from './fleet/fleet';
+import { HubAway, isCutOff } from './fleet/hub-away';
 import { Apart, useBreakage } from './nav/apart';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
@@ -41,6 +42,7 @@ import { Button } from './parts/button';
 import { Empty } from './parts/empty';
 import { Kit } from './parts/kit';
 import { ahead, part, setOver } from './parts/later';
+import { createRenew, RenewContext, useRenew } from './parts/renew';
 import { needsYou } from './parts/state';
 import { Text, useT } from './parts/text';
 import { ToastRegion, useToast } from './parts/toast';
@@ -65,6 +67,7 @@ const KeysLeft = part(loadSetup, 'KeysLeft');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
+const BoxPage = part(() => import('./box/box-page'), 'BoxPage');
 
 setOver(() => import('./parts/over'));
 
@@ -81,22 +84,34 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
       <Kit>
         <DeckContext value={props.deck}>
           <NavContext value={props.nav}>
-            <SideContext value={createSide(() => localStorage)}>
-              <AboutContext value={About}>
-                <ToastRegion>
-                  <Terminals>
-                    <Frame />
-                  </Terminals>
-                  <SignedOutSheet out={props.out} />
-                </ToastRegion>
-              </AboutContext>
-            </SideContext>
+            <RenewContext value={renewOfPage()}>
+              <SideContext value={createSide(() => localStorage)}>
+                <AboutContext value={About}>
+                  <ToastRegion>
+                    <Terminals>
+                      <Frame />
+                    </Terminals>
+                    <SignedOutSheet out={props.out} />
+                  </ToastRegion>
+                </AboutContext>
+              </SideContext>
+            </RenewContext>
           </NavContext>
         </DeckContext>
       </Kit>
     </Text>
   );
 }
+
+const renewOfPage = (): (() => boolean) =>
+  createRenew({
+    page: document,
+    online: () => navigator.onLine,
+    // A sheet that is asked for and has not come is not open yet, and is there on the next page.
+    isFree: () => nothingOpen(undefined, document),
+    kept: () => sessionStorage,
+    reload: () => location.reload(),
+  });
 
 /**
  * One place that opens and closes terminals, for every button and key that asks for it, and keeps
@@ -177,7 +192,7 @@ function Frame(): JSX.Element {
 }
 
 function Ahead(): null {
-  ahead(Switcher, StartSheet, SessionPage, ShellsPage, About, AddBox);
+  ahead(Switcher, StartSheet, SessionPage, ShellsPage, About, AddBox, BoxPage);
   return null;
 }
 
@@ -248,6 +263,9 @@ function Pages(): JSX.Element {
           <Match when={joining()}>
             {(link) => <Join address={link().address} password={link().password} />}
           </Match>
+          <Match when={(nav.place().at === 'setup' || isNew()) && isCutOff(deck)}>
+            <HubAway />
+          </Match>
           <Match when={nav.place().at === 'setup' || isNew()}>
             <FirstSteps />
           </Match>
@@ -264,6 +282,10 @@ const settled = (deck: Deck): boolean =>
 function Broken(props: { readonly error: unknown; readonly again: () => void }): JSX.Element {
   const t = useT();
   const unloaded = useBreakage()(untrack(() => props.error));
+  const renew = useRenew();
+  onSettled(() => {
+    if (unloaded) renew();
+  });
   return (
     <div class={styles.broken}>
       <Empty
@@ -283,13 +305,18 @@ function Broken(props: { readonly error: unknown; readonly again: () => void }):
   );
 }
 
-/** A sheet that could not be drawn is closed again, so that it can be asked for once more. */
+/**
+ * A sheet that could not be drawn is closed again, so that it can be asked for once more. Or the
+ * page loads itself anew, and opens it.
+ */
 function Unopened(props: { readonly error: unknown; readonly again: () => void }): null {
   const nav = useNav();
   const toast = useToast();
+  const renew = useRenew();
   const error = untrack(() => props.error);
-  useBreakage()(error);
+  const unloaded = useBreakage()(error);
   onSettled(() => {
+    if (unloaded && renew()) return;
     toast.fail(error);
     nav.close();
     props.again();
@@ -298,7 +325,13 @@ function Unopened(props: { readonly error: unknown; readonly again: () => void }
 }
 
 function Sheets(): JSX.Element {
+  const deck = useDeck();
   const nav = useNav();
+  const isAtTerminal = (): boolean => {
+    const place = nav.place();
+    if (place.at !== 'session') return false;
+    return (place.tab ?? 'agent') !== 'agent' || deck.session(place.session)?.kind === 'shell';
+  };
   return (
     <Loading>
       <Show when={nav.sheet()} keyed>
@@ -321,7 +354,7 @@ function Sheets(): JSX.Element {
             case 'files':
               return <FilesWindow sheet={sheet} onClose={close} />;
             case 'keys':
-              return <KeySheet onClose={close} />;
+              return <KeySheet at={untrack(isAtTerminal) ? 'panes' : undefined} onClose={close} />;
             case 'link':
               return <LinkSheet href={sheet.href} onClose={close} />;
             // The page under it draws it: it has what is in there.
@@ -355,6 +388,8 @@ function SeenWhenLookedAt(): null {
 
 function StaysNewest(): null {
   const nav = useNav();
+  const t = useT();
+  const toast = useToast();
   onSettled(() =>
     'serviceWorker' in navigator
       ? staysNewest({
@@ -362,10 +397,23 @@ function StaysNewest(): null {
           page: document,
           isFree: () => nothingOpen(nav.sheet(), document),
           reload: () => location.reload(),
+          // Without a network there is nothing new to be had: it is asked again.
+          ask: () =>
+            void navigator.serviceWorker
+              .getRegistration()
+              .then((kept) => kept?.update())
+              .catch(quiet),
+          tell: () =>
+            toast.keep(t('deck.newer'), {
+              label: t('deck.reload'),
+              run: () => location.reload(),
+            }),
+          now: () => performance.now(),
           later: (run, ms) => {
             const id = setTimeout(run, ms);
             return () => clearTimeout(id);
           },
+          every: visibleInterval,
         })
       : undefined,
   );

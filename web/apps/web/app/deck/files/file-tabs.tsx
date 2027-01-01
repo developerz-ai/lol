@@ -6,6 +6,8 @@ import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconX } from '@ultimat3/ui/icons/x';
 import { createEffect, createMemo, For, Show, untrack } from 'solid-js';
+import { asShown } from '../parts/from-relay';
+import { withKey } from '../parts/keys-of';
 import { tabStep } from '../parts/tab-step';
 import { useT } from '../parts/text';
 import { FileIcon } from './file-icon';
@@ -24,6 +26,9 @@ export interface FileTabsProps {
   readonly onClose: (path: string) => void;
 }
 
+/** Of the tab at this place, for who names it. */
+export const tabId = (id: string, at: number): string => `${id}-tab-${at}`;
+
 export function FileTabs(props: FileTabsProps): JSX.Element {
   const t = useT();
   let list: HTMLElement | undefined;
@@ -32,7 +37,9 @@ export function FileTabs(props: FileTabsProps): JSX.Element {
   /** The one that Tab leads to; without a file in front the first. */
   const stop = (): number => Math.max(0, at());
   createEffect(at, (index) => {
-    list?.children[index]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    const tab = list?.querySelectorAll<HTMLElement>('[role="tab"]')[index];
+    const cell = tab?.parentNode as Element | undefined;
+    cell?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   });
   const step = (event: KeyboardEvent): void => {
     const next = tabStep(event.key, stop(), props.tabs.length);
@@ -48,13 +55,18 @@ export function FileTabs(props: FileTabsProps): JSX.Element {
         list = element;
       }}
       class={styles.tabs}
-      role="tablist"
-      aria-label={t('tree.open')}
       // A wheel has one direction, and so have they.
       onWheel={(event) => {
         if (list !== undefined && event.deltaX === 0) list.scrollLeft += event.deltaY;
       }}
     >
+      {/* Its tabs, and not their crosses: a list of tabs holds nothing else for who hears it. */}
+      <span
+        class={styles.list}
+        role="tablist"
+        aria-label={t('tree.open')}
+        aria-owns={props.tabs.map((_, index) => tabId(props.id, index)).join(' ')}
+      />
       <For each={props.tabs} keyed={({ path }) => path}>
         {(tab, index) => {
           const { path } = untrack(tab);
@@ -63,7 +75,6 @@ export function FileTabs(props: FileTabsProps): JSX.Element {
           return (
             <span
               class={styles.cell}
-              role="presentation"
               data-kept={tab().isKept ? 'true' : undefined}
               data-open={props.open === path ? 'true' : undefined}
               data-unsaved={isUnsaved() ? 'true' : undefined}
@@ -71,9 +82,9 @@ export function FileTabs(props: FileTabsProps): JSX.Element {
               <button
                 type="button"
                 role="tab"
-                id={props.open === path ? `${props.id}-tab` : undefined}
+                id={tabId(props.id, index())}
                 class={styles.tab}
-                title={isUnsaved() ? `${path}\n${t('deck.files.unsaved')}` : path}
+                title={`${asShown(path)}${isUnsaved() ? `\n${t('deck.files.unsaved')}` : ''}`}
                 aria-selected={props.open === path ? 'true' : 'false'}
                 aria-controls={props.open === path ? `${props.id}-file` : undefined}
                 tabindex={index() === stop() ? 0 : -1}
@@ -93,11 +104,14 @@ export function FileTabs(props: FileTabsProps): JSX.Element {
                   {(folder) => <span class={styles.folder}> {folder()}</span>}
                 </Show>
               </button>
-              {/* For a hand: a keyboard walks the tabs alone, and has Delete on each. */}
+              {/* A keyboard walks the tabs alone, and has Delete on each. */}
               <button
                 type="button"
                 class={styles.close}
-                title={t('tree.close', { name: label()?.name ?? '' })}
+                title={withKey(
+                  t('tree.close', { name: label()?.name ?? '' }),
+                  props.open === path ? 'closeTab' : undefined,
+                )}
                 aria-label={t('tree.close', { name: label()?.name ?? '' })}
                 tabindex={-1}
                 onClick={() => props.onClose(path)}

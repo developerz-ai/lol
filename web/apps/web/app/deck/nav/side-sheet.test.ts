@@ -54,6 +54,11 @@ describeStage('side-phone', (it) => {
     expect(count()?.textContent.trim()).toBe('2');
     it.stage().nav.go({ at: 'session', session: HERE }, { replace: true });
     await it.settle();
+    // It is called by what stands on it, and then by what it does.
+    const head = it.page().find('main header h1')?.textContent ?? 'none';
+    const button = it.button('Switch to a task, server or folder');
+    expect(button?.getAttribute('aria-label') ?? null).toBeNull();
+    expect(button?.textContent.startsWith(head)).toBe(true);
     await it.press('Switch to a task, server or folder');
     expect(it.stage().nav.sheet()).toEqual({ name: 'side' });
     await it.until(() => rows().length > 0);

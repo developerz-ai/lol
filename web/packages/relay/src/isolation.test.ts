@@ -232,3 +232,37 @@ test('a file for a session of somebody else is refused, and so is a part of thei
   expect((await send(3, 'size=4&at=0')).status).toBe(403);
   expect(world.ssh.at(id).calls.at(-1)).toBe(`upload "${session}" "a" 4 4`);
 });
+
+test('nor does a file go to a folder of somebody else’s server', async () => {
+  await using world = await makeWorld();
+  allowHost(world.url);
+  const ann = await world.page(1);
+  await world.page(2);
+  const { id } = await ann.ask('box.add', { host: '203.0.113.7', port: 22, user: 'root' });
+  const send = async (user: number, path: string, query: string) => {
+    const where = `box=${id}&path=${encodeURIComponent(path)}`;
+    const response = await fetch(`http://${world.url}/upload?${where}&size=4&${query}`, {
+      method: 'POST',
+      headers: {
+        origin: 'https://lol.example.com',
+        authorization: `Bearer ${await world.token(user)}`,
+      },
+      body: 'ab',
+    });
+    return response.json();
+  };
+  const before = world.ssh.at(id).calls.length;
+  expect((await send(2, '/w/a b', 'at=0')).error.code).toBe('not_found');
+  const first = await send(1, '/w/a b', 'at=0');
+  expect(first).toMatchObject({ at: 2, path: null });
+  expect((await send(2, '/w/a b', `at=2&id=${first.id}`)).error.code).toBe('not_found');
+  // The same file to the end: another path is another one.
+  expect((await send(1, '/w/c', `at=2&id=${first.id}`)).error.code).toBe('not_found');
+  expect((await send(1, '/w/a b', `at=2&id=${first.id}`)).path).toBe('/w/a b');
+  const over = await send(1, '/w/c', 'at=0&over=1');
+  expect((await send(1, '/w/c', `at=2&over=1&id=${over.id}`)).path).toBe('/w/c');
+  expect(world.ssh.at(id).calls.slice(before)).toEqual([
+    'files.put "/w/a b" 4 4 false',
+    'files.put "/w/c" 4 4 true',
+  ]);
+});

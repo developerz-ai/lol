@@ -43,3 +43,16 @@ html[data-theme] {
   background: t.role('chart-1', 0.25);
   color: currentcolor;
 }
+
+// A system that forces its own colours takes away every ground and shadow, and with them what is
+// picked, in front or in view. Weighs nothing, so that the ring of the focus goes over it.
+@media (forced-colors: active) {
+  :where(
+    [aria-selected='true'],
+    [aria-current]:not([aria-current='false']),
+    [aria-pressed='true']
+  ) {
+    outline: t.stroke(hairline) solid Highlight;
+    outline-offset: calc(-1 * #{t.stroke(hairline)});
+  }
+}

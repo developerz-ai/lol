@@ -5,6 +5,15 @@
   display: flex;
   flex-direction: column;
   min-block-size: 0;
+
+  // As high as what is in it, and the page scrolls all of it.
+  @include t.low {
+    flex: 1 0 auto;
+  }
+}
+
+.said {
+  @include t.visually-hidden;
 }
 
 .gone {

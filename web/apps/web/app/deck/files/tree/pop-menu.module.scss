@@ -43,6 +43,7 @@
 
   display: flex;
   align-items: center;
+  gap: t.space(3);
   inline-size: 100%;
   min-block-size: var(--row);
   padding-inline: t.space(3);
@@ -64,4 +65,8 @@
   &[data-danger] {
     color: t.role('danger');
   }
+}
+
+.label {
+  flex: 1;
 }

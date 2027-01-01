@@ -51,17 +51,12 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
       </Show>
       <div class={styles.words}>
         <h1 class={styles.title}>{props.title}</h1>
-        <button
-          type="button"
-          class={styles.switch}
-          aria-label={t('deck.switch.open')}
-          onClick={() => nav.open({ name: 'side' })}
-        >
-          <span class={styles.title} aria-hidden="true">
-            {props.title}
-          </span>
+        <button type="button" class={styles.switch} onClick={() => nav.open({ name: 'side' })}>
+          <span class={styles.title}>{props.title}</span>
           <Icon glyph={iconChevronsUpDown} class={styles.arrows} />
           <Count of={elsewhere()} />
+          {/* After what stands there: by that it is called when somebody says what to press. */}
+          <span class={styles.does}>, {t('deck.switch.open')}</span>
         </button>
         {/* Read once each: asked first whether they are there, they would be made twice, and one of
             the two would hear keys and answer them as well. */}

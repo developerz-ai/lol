@@ -4,7 +4,9 @@ import { Icon } from '@ultimat3/ui';
 import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { duration } from '../parts/format';
+import { asShown } from '../parts/from-relay';
 import { useT } from '../parts/text';
+import { Wide } from '../parts/wide';
 import type { ToolCall, ToolsBlock } from './blocks';
 import styles from './burst.module.scss';
 import { detailOf, outcomeOf, subjectOf, sumUp, wentWrong } from './calls';
@@ -20,7 +22,7 @@ export const CallWords = (props: {
 }): JSX.Element => {
   const t = useT();
   const { session } = useSession();
-  const subject = (): string => subjectOf(props.call, session().dir);
+  const subject = (): string => asShown(subjectOf(props.call, session().dir));
   const verb = () => verbOf(props.call);
   return (
     <>
@@ -73,7 +75,7 @@ const Detail = (props: { readonly call: ToolCall }): JSX.Element => {
   const rest = (): number => Math.max(0, lines().length - LINES);
   return (
     <div class={styles.detail}>
-      <pre class={styles.pre} tabindex="0">
+      <Wide class={styles.pre} name={t('session.wide.given')}>
         <For each={lines().slice(0, LINES)}>
           {(line) => (
             <span
@@ -92,7 +94,7 @@ const Detail = (props: { readonly call: ToolCall }): JSX.Element => {
             </span>
           )}
         </For>
-      </pre>
+      </Wide>
       <Show when={rest() > 0}>
         <span class={styles.rest}>{t('session.call.more', { count: rest() })}</span>
       </Show>
