@@ -14,7 +14,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 
 | To | Do |
 |---|---|
-| update | run the same line again. Data, password and settings stay, the old image goes. To be able to go back to it, back up first |
+| update | run the same line again. Data, password and settings stay. The new relay first shows that it runs here; then the old one stops, its data is copied, and it is only deleted once the new one has its link, answers over HTTP, and still does ten seconds later. Until then the new one lets nobody in: the pages connect again by themselves. When that does not come, after some three minutes, or when it ends by itself again and again, the old one is back with its settings and its data, and the script says why. An update that was cut off, by a power failure say, is taken up the next time: the old one comes back first. After an update that worked the old image goes: to be able to go back even then, back up first |
 | set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
 | see the join link again | `docker exec lol-relay relay join` |
 | set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
@@ -101,7 +101,8 @@ What one can take from the others is bounded:
 | a member | 2 MB sent at once from all pages, then 256 KB a second; over that the page that sent it is closed |
 | a member | 4 files on their way, in parts of 1 MB, 8 parts read at a time |
 | a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
-| a page | one large read of a server at a time: a part of a file, or the names under a folder, 50,000 of them or 4 MB |
+| a page | one large read of a server at a time: a part of a file, the text of the last commit, the names under a folder (50,000 of them or 4 MB), or the lines a search found (1,000 of them or 2 MB, after 15 s what there is by then) |
+| a server | one question to GitHub about a pull request at a time, up to 10 s; pages that ask the same are answered with one |
 | a member | 100 servers, 50 old keys that one of them has not let go of, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
 
 Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 10 MB.
@@ -110,7 +111,7 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 
 `/data/relay.db` (SQLite, WAL): members, their servers (host key, facts, the folders used last), providers, SSH key, a state per session, the first line of each task that waits. When a member's key is replaced, the one before it stays for each server that has not taken the new one, for 30 days at most while that server is away, or until the member deletes it in Settings; of a key the relay made its public half stays until the line is off that server. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
 
-A newer relay brings the file up to date when it starts. An older image does not start on it after that (`X_LOL_STORE_TOO_NEW`): to go back, take the copy you made before.
+A newer relay brings the file up to date when it starts. An older image does not start on it after that (`X_LOL_STORE_TOO_NEW`): to go back, take the copy you made before. `relay.sh` makes one for the time of an update, `relay.db.before` (`relay keep`), puts it back when the update does not work and the relay from before cannot read the data any more (`relay back`), and deletes it when it does (`relay forget`). It is made once the relay from before has stopped, so who joined or left up to then is in it as they are; and while it is there nobody comes or goes, or what they did would be undone by a way back: `/ws` and `/upload` answer 503, and `relay remove` and `relay setup` say why and do nothing. The keys of the members are in that copy too, so it never stays: where the script was cut off, the next run deletes it, or the relay that was started with it, once it has answered for five minutes.
 
 ## Work on it
 
@@ -123,8 +124,8 @@ A newer relay brings the file up to date when it starts. An older image does not
 | `src/member.ts`, `src/keyring.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; their SSH key on the way to and off their servers; the bound over all their pages; what goes to one page, and what waits while it is slow |
 | `src/store/`, `src/secret.ts` | the tables, the seal |
 | `src/providers/`, `src/notify.ts`, `src/uploads.ts` | providers and the router sign-in, push messages, files in parts |
-| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it, `ssh/run.ts` is one script |
-| `dev/` | the same server with scripted servers behind it; the soak |
+| `src/box/` | everything that touches SSH; `port.ts` is the line between. `ssh/line.ts` keeps the connection, `ssh/trunk.ts` the channels on it, `ssh/run.ts` is one script. What the page does with files: `files.ts` lists, reads and saves, `find.ts` looks for names and lines, `git.ts` knows what is changed, `edit.ts` makes, moves and deletes, `pr.ts` asks `gh` |
+| `dev/` | the same server with scripted servers behind it, each with a repository in memory (`shop/`) that can be changed; the soak |
 
 ```sh
 bun web/packages/relay/dev/soak.ts   # a minute of servers that are cut or stand still and pages that come and go: 1 when something stays

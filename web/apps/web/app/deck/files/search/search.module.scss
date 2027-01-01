@@ -1,0 +1,194 @@
+@use '../../../../shared/tokens' as t;
+
+.ask {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  padding-inline: t.space(3);
+}
+
+.field {
+  @include t.type(small);
+  @include t.focus-ring($offset: 0);
+
+  flex: 1;
+  min-inline-size: 0;
+  block-size: t.space(8);
+  padding-inline: t.space(2);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg-strong');
+  font-family: var(--font-mono);
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    font-family: var(--font-sans);
+    opacity: 1;
+  }
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    block-size: t.touch(target);
+    font-size: 1rem;
+  }
+}
+
+.switches {
+  flex: none;
+  display: flex;
+}
+
+.switch {
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: grid;
+  place-items: center;
+  inline-size: t.rem(28px);
+  block-size: t.rem(28px);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  cursor: pointer;
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  &[aria-pressed='true'] {
+    background: t.role('fg', 0.14);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(36px);
+    block-size: t.touch(target);
+  }
+}
+
+.said {
+  @include t.type(micro);
+
+  flex: none;
+  min-block-size: t.space(4);
+  margin: 0;
+  padding: t.space(1) t.space(3);
+  color: t.role('fg-muted');
+}
+
+.list {
+  flex: 1;
+  min-block-size: 0;
+  padding: 0 t.space(1) t.space(3);
+  overflow: auto;
+}
+
+// Hundreds of files: what is out of sight is not laid out.
+.group {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto t.rem(80px);
+}
+
+.file {
+  @include t.type(small);
+
+  position: sticky;
+  z-index: t.z(raised);
+  inset-block-start: 0;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(6);
+  margin: 0;
+  padding-inline: t.space(1) t.space(2);
+  background: t.role('surface');
+  color: t.role('fg-strong');
+}
+
+.name {
+  @include t.truncate;
+
+  flex: 0 1 auto;
+  min-inline-size: 0;
+}
+
+.folder {
+  @include t.type(micro);
+
+  flex: 1 1 0;
+  min-inline-size: 0;
+  margin-inline-start: t.space(1);
+  overflow: hidden;
+  color: t.role('fg-muted');
+}
+
+.count {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.line {
+  @include t.type(small);
+
+  display: flex;
+  align-items: baseline;
+  gap: t.space(2);
+  inline-size: 100%;
+  min-block-size: t.space(6);
+  scroll-margin-block: t.space(12);
+  padding-inline: t.space(1) t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg');
+  text-align: start;
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('fg', 0.05);
+  }
+
+  &[aria-selected='true'] {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    align-items: center;
+    min-block-size: t.touch(target);
+  }
+}
+
+.number {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+  min-inline-size: t.space(8);
+  color: t.role('fg-muted');
+  text-align: end;
+}
+
+.text {
+  @include t.machine;
+
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+// As softly as it can be seen, like the letters that were typed in "Go to file".
+.found {
+  border-radius: t.radius(sm);
+  background: t.role('fg', 0.18);
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}

@@ -1,0 +1,32 @@
+@use '../../../shared/tokens' as t;
+
+.body {
+  flex: 1;
+  display: flex;
+  min-block-size: 0;
+}
+
+.page {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+// Nothing here may cut it: the line that is dragged lies half over the page.
+.aside {
+  @include t.rule(inline-start);
+
+  position: relative;
+  flex: none;
+  inline-size: min(var(--aside), 45%);
+  min-block-size: 0;
+  background: t.role('surface');
+}
+
+.unloaded {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(3);
+  color: t.role('fg-muted');
+}

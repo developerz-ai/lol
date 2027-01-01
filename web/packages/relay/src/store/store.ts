@@ -1,5 +1,6 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
 import { Database } from 'bun:sqlite';
+import { renameSync, rmSync, statSync } from 'node:fs';
 import type { Me, Millis } from '@web/protocol';
 import type { KeyPair } from '../box/port';
 import { type Seal, sealWith } from '../secret';
@@ -154,4 +155,59 @@ export const backup = (from: string, to: string): void => {
   } finally {
     db.close();
   }
+};
+
+const beforeOf = (path: string): string => `${path}.before`;
+const halfOf = (path: string): string => `${beforeOf(path)}.half`;
+
+/** Before an update: the data as the relay of now can read it. It has its name once it is whole. */
+export const keep = (path: string): void => {
+  forgetKept(path);
+  backup(path, halfOf(path));
+  renameSync(halfOf(path), beforeOf(path));
+};
+
+/** Which copy is there, by what the next one has otherwise; `null`: none. */
+export const keptOf = (path: string): string | null => {
+  const found = statSync(beforeOf(path), { throwIfNoEntry: false });
+  return found === undefined ? null : `${found.ino} ${found.mtimeMs}`;
+};
+
+/**
+ * The update works, so nobody goes back any more; and what a member has who leaves is in no copy. With
+ * `which` only when it is that one: another update may have made its own since.
+ */
+export const forgetKept = (path: string, which: string | null = keptOf(path)): void => {
+  if (keptOf(path) !== which) return;
+  for (const copy of [beforeOf(path), halfOf(path)]) rmSync(copy, { force: true });
+};
+
+/** How far its tables are; `null` when it cannot be read. */
+const stepOf = (path: string): number | null => {
+  try {
+    using db = new Database(path, { readonly: true, strict: true });
+    return (
+      db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? null
+    );
+  } catch {
+    return null; // not there, or broken: the copy is what counts then
+  }
+};
+
+/**
+ * After an update that did not work, while no relay runs. The copy only counts where the relay from
+ * before cannot read what is there now: else what was written since stays. Whether it was needed.
+ */
+export const goBack = (path: string): boolean => {
+  const copy = beforeOf(path);
+  const kept = stepOf(copy);
+  // One that cannot be read brings nobody back, and what is there now may be whole.
+  if (kept === null || kept === stepOf(path)) {
+    forgetKept(path);
+    return false;
+  }
+  // What was written and not yet put into the file is of the new one: over the copy it would break it.
+  for (const rest of ['-wal', '-shm']) rmSync(path + rest, { force: true });
+  renameSync(copy, path);
+  return true;
 };

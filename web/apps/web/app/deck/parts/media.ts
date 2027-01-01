@@ -3,6 +3,10 @@ import { createSignal, onSettled } from 'solid-js';
 
 /** From `md` on there is a sidebar, and room for panes side by side: DESIGN.md. */
 export const ROOMY = '(min-width: 48rem)';
+/** From `lg` on there is a second one, on the right. */
+export const BESIDE = '(min-width: 64rem)';
+/** From `xl` on. */
+export const LARGE = '(min-width: 80rem)';
 
 export const createMedia = (query: string): (() => boolean) => {
   const media = matchMedia(query);

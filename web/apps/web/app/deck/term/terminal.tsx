@@ -24,7 +24,7 @@ import { problemOf } from '../store/error';
 import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
 import { type AttachState, KILLED } from './attach';
-import { later, onHand, onReturn, onTheme } from './browser-host';
+import { later, onHand, onReturn } from './browser-host';
 import type { Early } from './early';
 import { EarlyKeys } from './early-keys';
 import { chosenFont, keepFont } from './font';
@@ -209,7 +209,6 @@ export function Terminal(props: TerminalProps): JSX.Element {
     undo.push(
       () => unfit(),
       () => sizes.disconnect(),
-      onTheme(() => paper.restyle()),
       onReturn(() => {
         if (props.shown) attached.claim();
       }),
@@ -234,8 +233,6 @@ export function Terminal(props: TerminalProps): JSX.Element {
   createEffect(shown, (shown) => {
     if (!shown || begun || root === undefined) return;
     begun = true;
-    // It may have become light or dark meanwhile.
-    live?.paper.restyle();
     begin(root).catch(failed);
   });
   createEffect(

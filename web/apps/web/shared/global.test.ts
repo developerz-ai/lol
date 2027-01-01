@@ -15,3 +15,10 @@ unitTest('importing shared/global registers the one global stylesheet', () => {
   expect(sheets[0]?.css).toContain(':root{');
   expect(sheets[0]?.css).toContain('--color-bg:');
 });
+
+unitTest('the browser’s own controls are dark too, also where it has `light` stored', () => {
+  const css = registeredStylesheets().find((sheet) => sheet.global)?.css ?? '';
+  // It weighs as much as the framework's own word for `light`, so it has to stand after that.
+  const last = [...css.matchAll(/([^{}]*)\{color-scheme:(\w+)/g)].at(-1);
+  expect([last?.[1], last?.[2]]).toEqual([':root,html[data-theme]', 'dark']);
+});

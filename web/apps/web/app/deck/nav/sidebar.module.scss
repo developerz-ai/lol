@@ -7,11 +7,22 @@
     @include t.type(small);
     @include t.rule(inline-end);
 
+    position: relative;
+    // The line that is dragged lies half over the page.
+    z-index: t.z(raised);
     display: flex;
     flex-direction: column;
+    // As wide as it was dragged, where the window leaves the page enough.
+    inline-size: min(var(--side, #{t.rem(264px)}), 40vw);
     min-block-size: 0;
     background: t.role('surface');
+    container: side / inline-size;
   }
+}
+
+// A rail of icons: the width is a terminal's.
+.narrow {
+  inline-size: t.space(12);
 }
 
 .head {
@@ -32,6 +43,21 @@
   align-items: center;
   gap: t.space(2);
   padding: t.space(1) t.space(2) t.space(2);
+
+  // Three side by side: the words need the room more than what is around them.
+  &.start button:not([aria-label]) {
+    padding-inline: t.space(2);
+  }
+
+  // One below the other where two would lose their words.
+  @container side (inline-size < #{t.rem(260px)}) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-auto-flow: row;
+
+    > :first-child > * {
+      grid-column: 1 / -1;
+    }
+  }
 }
 
 .brand {
@@ -86,11 +112,11 @@
   overflow: visible;
 }
 
+// Apart by room alone: a line under each of ten servers is ten lines nobody reads.
 .group {
-  padding-block-start: t.space(2);
+  padding-block-start: t.space(1);
 
   + .group {
-    @include t.rule(block-start);
     margin-block-start: t.space(2);
   }
 }
@@ -106,29 +132,44 @@
 .link {
   @include t.focus-ring($offset: 0);
 
+  --row: #{t.rem(28px)};
+
+  position: relative;
   display: flex;
   align-items: center;
   gap: t.space(2);
-  min-block-size: t.rem(28px);
+  min-block-size: var(--row);
   padding-inline: t.space(2);
   scroll-margin-block: t.space(4);
   border-radius: t.radius(md);
+  // Lit as well while the pointer is on what lies over its end.
+  background: var(--lit, transparent);
   color: t.role('fg');
   text-decoration: none;
 
   &:hover {
-    background: t.role('fg', 0.06);
+    background: t.role('fg', 0.05);
     color: t.role('fg');
   }
 
+  // Where one is: beside the row and not a part of it, or its words would move.
   &[aria-current] {
-    border-inline-start: t.stroke(hairline) solid t.role('fg-strong');
-    background: t.role('fg', 0.11);
+    background: t.role('fg', 0.1);
     color: t.role('fg-strong');
+
+    &::before {
+      content: '';
+      position: absolute;
+      inset-block: t.space(1);
+      inset-inline-start: 0;
+      inline-size: t.stroke(thick);
+      border-radius: t.radius(sm);
+      background: t.role('fg-strong');
+    }
   }
 
   @media (pointer: coarse) {
-    min-block-size: t.touch(target);
+    --row: #{t.touch(target)};
   }
 }
 
@@ -138,66 +179,126 @@
   flex: 1;
 }
 
-// A server: the arrow that folds it, its name, and what can be started. Its address below has the
-// whole width, as a folder has.
+.rail {
+  @include t.column(t.space(2));
+
+  flex: 1;
+  align-items: center;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding-block: t.space(3) t.space(2);
+}
+
+.shortcuts {
+  @include t.column(t.space(1));
+  @include t.figures;
+  @include t.rule(block-start);
+  padding-block-start: t.space(2);
+  overflow-y: auto;
+  min-block-size: t.space(10);
+
+  .link {
+    flex: none;
+    justify-content: center;
+    min-inline-size: t.space(8);
+    padding-inline: t.space(1);
+  }
+}
+
+.below {
+  margin-block-start: auto;
+}
+
+// A server: the arrow that folds it, its name, and what can be started.
 .box {
   --tools: #{t.rem(56px)};
 
   position: relative;
   display: flex;
-  align-items: start;
+  align-items: center;
+
+  &:hover {
+    --lit: #{t.role('fg', 0.05)};
+  }
+
+  @media (pointer: coarse) {
+    --tools: #{t.rem(76px)};
+  }
 
   > .link {
     flex: 1;
     min-inline-size: 0;
-    flex-direction: column;
-    align-items: stretch;
-    justify-content: center;
-    gap: 0;
     padding-inline-start: t.space(1);
-    font-weight: t.weight(semibold);
-  }
-
-  @media (pointer: coarse) {
-    --tools: #{t.rem(88px)};
   }
 }
 
-.first {
+// How it is, at the end of its row, with the room that its buttons need there: they take the place of
+// the words while somebody points, and nothing beside them moves.
+.end {
+  flex: none;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: t.space(2);
-  min-block-size: t.rem(28px);
 
-  :has(+ .tools) > & {
-    padding-inline-end: calc(var(--tools) - #{t.space(2)});
+  .box:has(> .tools) & {
+    min-inline-size: calc(var(--tools) - #{t.space(2)});
   }
+
+  @media (hover: hover) {
+    .box:has(> .tools):is(:hover, :focus-within) & {
+      opacity: 0;
+    }
+  }
+
+  // Under a finger the buttons are always there, and the words stand before them.
+  @media (hover: none) {
+    .box:has(> .tools) & {
+      min-inline-size: 0;
+      margin-inline-end: calc(var(--tools) - #{t.space(2)});
+    }
+  }
+}
+
+// One line high: the address stands beside the name where all of it fits, else it is on a second
+// line, which is not seen. Half an address says nothing; the tooltip has it.
+.who {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: t.space(2);
+  min-inline-size: 0;
+  block-size: var(--row);
+  line-height: var(--row);
+  overflow: hidden;
+}
+
+.called {
+  @include t.truncate;
+
+  max-inline-size: 100%;
+  font-weight: t.weight(medium);
 }
 
 .host {
-  @include t.type(micro);
-  @include t.truncate;
-
-  padding-block-end: t.space(1);
   color: t.role('fg-muted');
-  font-weight: t.weight(normal);
-}
-
-// Where another server has the arrow that folds it.
-.unfolded {
-  flex: none;
-  inline-size: t.space(5);
-
-  @media (pointer: coarse) {
-    inline-size: t.rem(36px);
-  }
+  font-size: t.rem(12px);
+  white-space: nowrap;
 }
 
 .tools {
   position: absolute;
-  inset-block-start: 0;
+  inset-block: 0;
   inset-inline-end: 0;
   display: flex;
+  align-items: center;
+
+  // Where a mouse points: the list stays a list.
+  @media (hover: hover) {
+    .box:not(:hover, :focus-within) > & {
+      opacity: 0;
+    }
+  }
 }
 
 // A task or a terminal, and what closes it.
@@ -205,6 +306,10 @@
   position: relative;
   display: flex;
   align-items: center;
+
+  &:hover {
+    --lit: #{t.role('fg', 0.05)};
+  }
 
   > .link {
     flex: 1;
@@ -219,7 +324,6 @@
   inset-inline-end: 0;
   display: flex;
 
-  // Where a mouse points: the list stays a list.
   @media (hover: hover) {
     .row:not(:hover, :focus-within) > & {
       opacity: 0;
@@ -271,6 +375,11 @@
   font-weight: t.weight(normal);
 }
 
+// Two words, of a few that are known: they are never cut.
+.end > .dim {
+  max-inline-size: none;
+}
+
 .bad {
   color: t.role('danger');
 }
@@ -281,34 +390,4 @@
 
   flex: none;
   padding: t.space(3) t.space(2) t.space(2);
-}
-
-.rail {
-  @include t.column(t.space(2));
-
-  flex: 1;
-  align-items: center;
-  min-block-size: 0;
-  overflow-y: auto;
-  padding-block: t.space(3) t.space(2);
-}
-
-.shortcuts {
-  @include t.column(t.space(1));
-  @include t.figures;
-  @include t.rule(block-start);
-  padding-block-start: t.space(2);
-  overflow-y: auto;
-  min-block-size: t.space(10);
-
-  .link {
-    flex: none;
-    justify-content: center;
-    min-inline-size: t.space(8);
-    padding-inline: t.space(1);
-  }
-}
-
-.below {
-  margin-block-start: auto;
 }

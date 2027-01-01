@@ -3,7 +3,9 @@
 import type { JSX } from '@solidjs/web';
 import { iconX } from '@ultimat3/ui/icons/x';
 import type { Session } from '@web/protocol';
-import { createMemo, createSignal, onSettled, Show } from 'solid-js';
+import { createMemo, createSignal, onCleanup, onSettled, Show } from 'solid-js';
+import { AboutButton } from '../aside/about-button';
+import { Beside, useIsBeside } from '../aside/beside';
 import { useNav } from '../nav/nav';
 import type { SessionTab } from '../nav/place';
 import { linkOf } from '../nav/place';
@@ -21,6 +23,10 @@ import type { DeckId } from '../store/types';
 import { Desk, type DeskHandle } from '../term/desk-view';
 import { type Actions, ActionsContext } from './actions';
 import { type AgentHandle, AgentView } from './agent-view';
+import { createFeed } from './feed';
+import { SessionContext } from './feed-context';
+import { isOver } from './pr';
+import { Rail } from './rail';
 import styles from './session-page.module.scss';
 import { modelName, money } from './words';
 
@@ -61,6 +67,14 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
   let agent: AgentHandle | undefined;
   let desk: DeskHandle | undefined;
   const session = createMemo(() => deck.session(id));
+  /** What is on the page goes a moment after the task does. */
+  const last = createMemo((before: Session | undefined) => session() ?? before);
+  const isBeside = useIsBeside();
+  /** The terminal in front; the agent and its own terminal are where the task is. */
+  const shell = createMemo(() => {
+    const { tab } = props;
+    return tab === 'agent' || tab === 'term' ? undefined : deck.session(tab);
+  });
   onSettled(() => deck.look(id));
   /** The relay has not said yet what there is. */
   const early = (): boolean => {
@@ -149,60 +163,79 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
         </div>
       }
     >
-      {(one) => (
-        <ActionsContext value={actions}>
-          <div class={styles.page}>
-            <PageHeader
-              title={one().name}
-              sub={<Facts session={one()} />}
-              actions={
-                <>
-                  <IconButton
-                    icon={iconX}
-                    label={t('session.close.action')}
-                    disabled={busy()}
-                    onClick={actions.close}
+      {(one) => {
+        // For the transcript and for the sidebar beside it.
+        const feed = createFeed(deck, id);
+        onCleanup(feed.stop);
+        return (
+          <ActionsContext value={actions}>
+            <SessionContext value={{ id, feed, session: () => last() ?? one() }}>
+              <div class={styles.page}>
+                <PageHeader
+                  title={one().name}
+                  sub={<Facts session={one()} />}
+                  actions={
+                    <>
+                      <IconButton
+                        icon={iconX}
+                        label={t('session.close.action')}
+                        disabled={busy()}
+                        onClick={actions.close}
+                      />
+                      <Menu label={t('session.head.menu')} items={items(one())} />
+                      <AboutButton />
+                    </>
+                  }
+                />
+                <Beside
+                  front={shell() ?? last()}
+                  title={t('session.rail.label')}
+                  // Another folder may be another repository.
+                  known={
+                    shell() === undefined ? one().prs.findLast((pr) => !isOver(pr)) : undefined
+                  }
+                  more={(pr) => <Rail above={pr()} />}
+                >
+                  <Desk
+                    of={id}
+                    task={id}
+                    panes={['agent', 'term', ...deck.beside(id)]}
+                    asked={props.tab}
+                    // Going back leaves the task, not the tab.
+                    onGo={(tab) => nav.go({ at: 'session', session: id, tab }, { replace: true })}
+                    onEmpty={() => nav.back()}
+                    agent={(handle) => {
+                      desk = handle;
+                      return (
+                        <AgentView
+                          id={id}
+                          busy={busy()}
+                          onAbout={isBeside() ? undefined : () => nav.open({ name: 'about' })}
+                          ref={(it) => {
+                            agent = it;
+                          }}
+                        />
+                      );
+                    }}
                   />
-                  <Menu label={t('session.head.menu')} items={items(one())} />
-                </>
-              }
-            />
-            <div class={styles.body}>
-              <Desk
-                of={id}
-                task={id}
-                panes={['agent', 'term', ...deck.beside(id)]}
-                asked={props.tab}
-                // Going back leaves the task, not the tab.
-                onGo={(tab) => nav.go({ at: 'session', session: id, tab }, { replace: true })}
-                onEmpty={() => nav.back()}
-                agent={(handle) => {
-                  desk = handle;
-                  return (
-                    <AgentView
-                      id={id}
-                      busy={busy()}
-                      ref={(it) => {
-                        agent = it;
-                      }}
-                    />
-                  );
-                }}
-              />
-            </div>
-          </div>
-          <Show when={asking()}>
-            <Confirm
-              title={t('session.close.title', { name: one().name })}
-              action={t('session.close.action')}
-              onConfirm={end}
-              onClose={() => setAsking(false)}
-            >
-              {one().state === 'queued' ? t('session.close.queued') : t('session.close.running')}
-            </Confirm>
-          </Show>
-        </ActionsContext>
-      )}
+                </Beside>
+              </div>
+              <Show when={asking()}>
+                <Confirm
+                  title={t('session.close.title', { name: one().name })}
+                  action={t('session.close.action')}
+                  onConfirm={end}
+                  onClose={() => setAsking(false)}
+                >
+                  {one().state === 'queued'
+                    ? t('session.close.queued')
+                    : t('session.close.running')}
+                </Confirm>
+              </Show>
+            </SessionContext>
+          </ActionsContext>
+        );
+      }}
     </Show>
   );
 }

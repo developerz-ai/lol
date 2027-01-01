@@ -1,12 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BoxSpec, KeyPair } from '../box/port';
 import { Unsealable } from '../secret';
 import { migrate, STEPS } from './schema';
-import { backup, Store } from './store';
+import { backup, forgetKept, goBack, keep, keptOf, Store } from './store';
 
 const SECRET = 'a secret that is long enough for this';
 const home = mkdtempSync(join(tmpdir(), 'relay-store-'));
@@ -250,4 +250,85 @@ test('a backup made in use is whole', () => {
   restored.close();
   store.close();
   expect(() => backup(path, copy)).toThrow(); // never over a file that is there
+});
+
+test('after an update that did not work the relay from before finds what it can read', () => {
+  const path = join(home, 'update.db');
+  const names = () => {
+    const opened = Store.open(path, SECRET);
+    const all = opened.members().map(({ login }) => login);
+    opened.close();
+    return all;
+  };
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  expect(goBack(path)).toBe(false); // nothing was kept
+  keep(path);
+  store.join({ ...me, uid: 'gh:2', login: 'bob' }, key, 2);
+  store.close();
+  // The new one changed no table: what was written since is not lost.
+  expect(goBack(path)).toBe(false);
+  expect(names()).toEqual([me.login, 'bob']);
+  expect(readdirSync(home).filter((name) => name.startsWith('update.db.'))).toEqual([]);
+
+  keep(path);
+  keep(path); // one that was left there is no hindrance
+  // A newer one, killed: its last words are in the file beside.
+  const script = `const { Database } = require('bun:sqlite');
+    const db = new Database(process.argv[1]);
+    db.run("UPDATE members SET login = 'new'");
+    db.run('PRAGMA user_version = 99');
+    process.kill(process.pid, 'SIGKILL');`;
+  Bun.spawnSync([process.execPath, '-e', script, path]);
+  expect(existsSync(`${path}-wal`)).toBe(true);
+  expect(names).toThrow('newer relay');
+  expect(goBack(path)).toBe(true);
+  expect(names()).toEqual([me.login, 'bob']);
+  expect(goBack(path)).toBe(false);
+});
+
+test('half a copy never goes over data that is whole', () => {
+  const path = join(home, 'half.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  store.close();
+  // The power went, or the disk was full, while it was written.
+  writeFileSync(`${path}.before.half`, 'SQLite format 3');
+  expect(goBack(path)).toBe(false);
+  writeFileSync(`${path}.before`, 'SQLite format 3');
+  expect(goBack(path)).toBe(false);
+  expect(readdirSync(home).filter((name) => name.startsWith('half.db.'))).toEqual([]);
+  const after = Store.open(path, SECRET);
+  expect(after.has(me.uid)).toBe(true);
+  after.close();
+  writeFileSync(`${path}.before.half`, 'SQLite format 3');
+  keep(path);
+  expect(readdirSync(home).filter((name) => name.startsWith('half.db.'))).toEqual([
+    'half.db.before',
+  ]);
+});
+
+test('a copy is told from the next one, so that nobody deletes what is not theirs', async () => {
+  const path = join(home, 'which.db');
+  Store.open(path, SECRET).close();
+  expect(keptOf(path)).toBeNull();
+  keep(path);
+  const first = keptOf(path);
+  await Bun.sleep(5);
+  keep(path);
+  const second = keptOf(path);
+  expect(second).not.toBe(first);
+  forgetKept(path, first);
+  expect(keptOf(path)).toBe(second);
+  forgetKept(path, second);
+  expect(keptOf(path)).toBeNull();
+});
+
+test('data that nobody can read any more is not kept for that', () => {
+  const path = join(home, 'broken.db');
+  Store.open(path, SECRET).close();
+  keep(path);
+  writeFileSync(path, 'no database');
+  expect(goBack(path)).toBe(true);
+  Store.open(path, SECRET).close();
 });

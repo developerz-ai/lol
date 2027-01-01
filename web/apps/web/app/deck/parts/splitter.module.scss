@@ -1,0 +1,56 @@
+@use '../../../shared/tokens' as t;
+
+// Lies on the edge of its part, which is what it is placed in: a hairline to look at, and room
+// around it for a hand.
+.splitter {
+  --grip: #{t.space(2)};
+
+  position: absolute;
+  z-index: t.z(raised);
+  inset-block: 0;
+  inline-size: var(--grip);
+  cursor: col-resize;
+  touch-action: none;
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: calc(50% - #{t.stroke(thick)} / 2);
+    inline-size: t.stroke(thick);
+    background: transparent;
+    @include t.transition(background-color);
+  }
+
+  @media (hover: hover) {
+    &:hover::after {
+      background: t.role('fg-muted', 0.6);
+    }
+  }
+
+  &:active::after {
+    background: t.role('fg-muted');
+  }
+
+  // On the line itself: a ring around the room for the hand would lie over what is beside it.
+  &:focus-visible {
+    outline: none;
+
+    &::after {
+      outline: t.stroke(thick) solid t.role('accent');
+      background: t.role('accent');
+    }
+  }
+
+  @media (pointer: coarse) {
+    --grip: #{t.space(6)};
+  }
+}
+
+.start {
+  inset-inline-end: calc(var(--grip) / -2);
+}
+
+.end {
+  inset-inline-start: calc(var(--grip) / -2);
+}

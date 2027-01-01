@@ -71,16 +71,14 @@ const windows = (it: Driver): void => {
     return document.activeElement === (code() as never);
   };
   const shows = (name: string): boolean => code()?.textContent.startsWith(`${name} 1\n`) === true;
+  type Row = ReturnType<ReturnType<Driver['page']>['all']>[number];
   /** Of a row its name, without the letters of its icon. */
-  const nameOn = (one: { readonly lastElementChild?: unknown } | undefined): string | undefined =>
-    (one?.lastElementChild as { readonly textContent: string } | undefined)?.textContent.trim();
+  const nameOn = (row: Row | undefined): string =>
+    (row?.children[1] as Row | undefined)?.textContent.trim() ?? '';
   const current = (): string | undefined =>
-    nameOn(it.page().all('dialog nav [aria-current]').at(-1) as never);
+    nameOn(it.page().all('dialog [role="treeitem"][aria-selected="true"]').at(-1));
   const unfolded = (): readonly string[] =>
-    it
-      .page()
-      .all('dialog nav [aria-expanded="true"]')
-      .map((each) => nameOn(each as never) ?? '');
+    it.page().all('dialog [role="treeitem"][aria-expanded="true"]').map(nameOn);
   const field = () => it.page().find('dialog input');
   const hits = (): readonly string[] =>
     it
@@ -147,7 +145,7 @@ const windows = (it: Driver): void => {
       return { text: text('by the agent'), stamp: 'new' };
     });
     await it.until(() => shows('src/main.ts'));
-    expect([current(), unfolded(), code()?.scrollTop]).toEqual(['main.ts', ['src', 'docs'], 1200]);
+    expect([current(), unfolded(), code()?.scrollTop]).toEqual(['main.ts', ['docs', 'src'], 1200]);
     expect(it.page().find('dialog nav')?.scrollTop).toBe(90);
     resolve();
     await it.until(() => shows('by the agent'));
@@ -192,14 +190,15 @@ const windows = (it: Driver): void => {
     it.page().fire(back as never, 'click');
     await it.settle();
     expect(code()).toBeNull();
-    await it.press('The folder above');
+    await it.press('Parent folder');
     await it.until(() =>
       it.asked('files.list').some((each) => (each as { dir: string }).dir === '/home/me'),
     );
     await close();
     await open();
     expect(code()).toBeNull();
-    expect(it.text('dialog nav')).toContain('/home/me');
+    // It is in no repository: the last folders say where it is.
+    expect(it.text('dialog nav')).toContain('home/me');
   });
 
   test('a part of a name and Enter: the file is there, the list is gone and the tree shows where', async () => {

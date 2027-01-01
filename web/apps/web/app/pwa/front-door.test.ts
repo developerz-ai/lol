@@ -1,9 +1,12 @@
 // What leaves this app edited, against what the installed framework really writes: an upgrade that
 // writes another worker turns this red, not somebody's phone.
 
+import { join } from 'node:path';
+import { probeImage } from '@ultimat3/core';
 import type { Route } from '@ultimat3/http';
 import { generateServiceWorker, generateWebManifest } from '@ultimat3/pwa';
 import { expect, unitTest } from '@ultimat3/testing';
+import { config } from '../../../../app.config';
 import { useDatabase } from '../../test/database';
 import { ORIGIN, send } from '../../test/pipeline';
 import { asInstalled, deckFirst, frontDoor } from './front-door';
@@ -48,9 +51,11 @@ unitTest(
     const worker = await (await request('/sw.js')).text();
     expect(worker).toContain('{"p":"^/deck/?$","s":"cacheFirst","c":"precache"}');
     expect(worker).toContain('{"p":"^/$","s":"networkFirst","c":"precache"}');
-    // Nothing else of the framework's own is touched; what plays films stands before it.
+    // Nothing else of the framework's own is touched; what plays films and hears a tap stands
+    // before it, or its own answer to a tap would come first.
     expect(worker.endsWith(`\n${deckFirst(source)}`)).toBe(true);
-    expect(worker.indexOf('stopImmediatePropagation')).toBeLessThan(worker.indexOf('RULES='));
+    expect(worker.lastIndexOf('stopImmediatePropagation')).toBeLessThan(worker.indexOf('RULES='));
+    expect(worker.indexOf("'notificationclick'")).toBeLessThan(worker.indexOf('RULES='));
   },
 );
 
@@ -72,6 +77,34 @@ unitTest('an installed app opens the deck', () => {
     scope: '/',
     start_url: '/deck',
   });
+});
+
+unitTest('it stays one window, and its icon leads to places that the deck knows', async () => {
+  const { shortcuts = [], screenshots = [] } = config.pwa;
+  const manifest = JSON.parse(asInstalled('{}'));
+  // `navigate-…` would load the page anew, and take away what somebody was at.
+  expect(manifest.launch_handler).toEqual({ client_mode: 'focus-existing' });
+  expect(shortcuts.map(({ url }) => url)).toEqual([
+    '/deck#/new/task',
+    '/deck#/new/terminal',
+    '/deck#/',
+  ]);
+  for (const { src, sizes, formFactor } of screenshots) {
+    const file = join(import.meta.dir, '../../site', String(src));
+    const { width, height } = probeImage(await Bun.file(file).bytes());
+    expect(sizes).toBe(`${width}x${height}`);
+    expect(formFactor).toBe(width > height ? 'wide' : 'narrow');
+  }
+});
+
+unitTest('the deck goes up under the clock of an iPhone, and no other page', async () => {
+  const head = '<!doctype html><html><head><title>x</title></head>';
+  const request = send([page('/deck', head), page('/offline', head)], {
+    middleware: [frontDoor(() => 'none')],
+  });
+  const tag = '<head><meta name="apple-mobile-web-app-status-bar-style"';
+  expect(await (await request('/deck')).text()).toContain(tag);
+  expect(await (await request('/offline')).text()).not.toContain('status-bar');
 });
 
 unitTest('each launcher gets an icon drawn for it, at an address that is served', async () => {

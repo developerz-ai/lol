@@ -1,0 +1,235 @@
+@use '../../../shared/tokens' as t;
+
+// Between two of the chart's: one of them is not readable as text, or is as red as what is broken.
+@function orange() {
+  @return color-mix(in srgb, #{t.role('chart-2')}, #{t.role('chart-4')});
+}
+
+@function teal() {
+  @return color-mix(in srgb, #{t.role('chart-1')}, #{t.role('chart-3')});
+}
+
+// What the text lies in, and what lies over it without moving with it.
+.view {
+  --line: 1.5em;
+  // From the edge to the first letter of a line, and how much of that has the numbers.
+  --gutter: calc(var(--digits) * 1ch + #{t.space(6)});
+  --begin: calc(var(--gutter) + #{t.space(3)});
+  --wide: max(var(--across), var(--widest) * 1ch + var(--begin) + #{t.space(8)});
+
+  flex: 1;
+  min-block-size: 0;
+  position: relative;
+  display: flex;
+  background: t.role('bg');
+  color: t.role('fg');
+  font: #{t.rem(13px)} / 1.5 var(--font-mono);
+  // One face is as wide as the other: a word may be bold, and the ones after it stay in place.
+  font-synthesis-weight: none;
+  // What is saved is what is seen: `=>` is two letters.
+  font-variant-ligatures: none;
+  tab-size: 2;
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    font-size: 1rem;
+  }
+}
+
+.code {
+  flex: 1;
+  min-inline-size: 0;
+  padding-block: t.space(2);
+  // What the browser brings into sight by itself is not under the numbers.
+  scroll-padding: t.space(8) t.space(8) t.space(8) var(--begin);
+  overflow: auto;
+  // What is in sight is held there by us, by its line (`sight.ts`).
+  overflow-anchor: none;
+}
+
+// As large as the text, and at least as what it is seen in: a press below the last line is one in it.
+// What lies in it is drawn in the order it is written: the line of the caret, the field, the words
+// over it; and the marks at the numbers over all of them.
+.sheet {
+  position: relative;
+  isolation: isolate;
+  inline-size: var(--wide);
+  min-block-size: 100%;
+}
+
+// Where the caret is.
+.here {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: calc(var(--at) * var(--line));
+  block-size: var(--line);
+  background: t.role('fg', 0.05);
+}
+
+// The text once more, in no colour: what is typed, marked and undone here is the browser's own. Its
+// letters stand exactly under the ones in colours.
+.field {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: var(--begin);
+  // By the text, not in percent of what it lies in: the browser would lay out all of its lines once
+  // more with each word that is painted over it. A container query costs as much.
+  inline-size: calc(var(--wide) - var(--begin));
+  block-size: max(var(--down) - #{t.space(4)}, var(--total) * var(--line));
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  resize: none;
+  background: none;
+  color: transparent;
+  caret-color: t.role('fg-strong');
+  font: inherit;
+  font-variant-ligatures: inherit;
+  letter-spacing: inherit;
+  tab-size: inherit;
+  white-space: pre;
+  overflow: hidden;
+
+  &::selection {
+    background: t.role('chart-1', 0.35);
+  }
+}
+
+// A line over it, as the tab in front has one under it: the numbers of the lines would cut a ring.
+.code:focus-visible,
+.code > .sheet > .field:focus-visible {
+  outline: none;
+}
+
+.code:focus-visible,
+.code:has(> .sheet > .field:focus-visible) {
+  box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
+
+  // There are no shadows then.
+  @media (forced-colors: active) {
+    outline: t.stroke(thick) solid;
+    outline-offset: calc(-1 * #{t.stroke(thick)});
+  }
+}
+
+.hidden {
+  @include t.visually-hidden;
+}
+
+.all {
+  position: relative;
+  margin: 0;
+  font: inherit;
+
+  .field ~ & {
+    pointer-events: none;
+  }
+}
+
+// A file of 8,000 lines is there at once: what is out of sight is not laid out. Each part is as wide
+// as the longest line of all, or it would be cut off there, and its numbers would not stay in sight.
+.part {
+  display: flex;
+  inline-size: 100%;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--lines) * var(--line));
+
+  // One line of it, from side to side: somebody came for that one.
+  &[data-marked] {
+    background: linear-gradient(t.role('fg', 0.1) 0 0) 0 calc(var(--at) * var(--line)) / 100%
+      var(--line) no-repeat;
+  }
+
+  // The numbers are not in the text: they are not copied with it, and not read out.
+  &::before {
+    position: sticky;
+    inset-inline-start: 0;
+    flex: none;
+    box-sizing: border-box;
+    inline-size: var(--gutter);
+    margin-inline-end: t.space(3);
+    padding-inline-end: t.space(3);
+    background: t.role('bg');
+    color: t.role('fg-muted');
+    text-align: end;
+    white-space: pre;
+    content: attr(data-n);
+
+    @supports (content: 'a' / 'b') {
+      content: attr(data-n) / '';
+    }
+  }
+}
+
+.lines {
+  flex: 1;
+
+  // No face of the font makes its line higher than the others: the field has one face alone.
+  > span {
+    line-height: 0;
+  }
+
+  // There every letter has the one colour that was chosen, also the ones of the field.
+  @media (forced-colors: active) {
+    .field ~ .all & {
+      visibility: hidden;
+    }
+  }
+}
+
+// How wide one letter is, and where the first one of a line stands.
+.ruler {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: var(--begin);
+  inline-size: 1ch;
+  visibility: hidden;
+}
+
+.all ::highlight(lol-same) {
+  background-color: t.role('fg', 0.14);
+}
+
+.all ::highlight(lol-find) {
+  background-color: t.role('chart-1', 0.3);
+}
+
+.all ::highlight(lol-front) {
+  background-color: t.role('chart-1');
+  color: t.role('bg');
+}
+
+.comment {
+  color: t.role('fg-muted');
+  font-style: italic;
+}
+
+.keyword {
+  color: t.role('chart-5');
+}
+
+.string,
+.added {
+  color: t.role('chart-3');
+}
+
+.number,
+.removed {
+  color: orange();
+}
+
+.call,
+.key {
+  color: t.role('chart-1');
+}
+
+.type,
+.tag {
+  color: teal();
+}
+
+.heading {
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}

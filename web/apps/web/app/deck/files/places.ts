@@ -1,36 +1,17 @@
 // How the files window was left, so that it comes back like that: for each terminal and the folder it
 // was in then, the files that were read, the folders that are unfolded, and how far both were
-// scrolled. Names and numbers, kept in this tab, over a reload too. What a file and a folder hold
-// stays in memory: it stands there until the server has said what it is by now.
+// scrolled. Names and numbers, kept in this tab, over a reload too; `moves.ts` has what changes them.
+// What a file and a folder hold stays in memory: it stands there until the server has said what it
+// is by now.
 import type { FileList, FileNames } from '@web/protocol';
-import type { FilesAt } from '../nav/place';
+import type { FilesAt, FilesSide } from '../nav/place';
 import type { DeckId } from '../store/types';
 import type { Ends } from './line-ends';
-
-export interface Seen {
-  readonly path: string;
-  /** So many lines were above what was in sight. */
-  readonly top: number;
-}
-
-export interface Place {
-  /** The folder on top of the tree. */
-  readonly dir: string;
-  /** The files somebody looked at, the last one first. */
-  readonly seen: readonly Seen[];
-  /** The first of them is shown. */
-  readonly isOpen: boolean;
-  readonly unfolded: readonly string[];
-  /** Of the tree, in pixels. */
-  readonly scroll: number;
-  /** The last file that was looked for by name, as it was typed. */
-  readonly typed: string;
-}
+import { freshPlace, openIn, type Place, shown, type Tab, unfold } from './moves';
+import { between, isIn, movedPath } from './paths';
 
 const KEY = 'lol.files';
 export const MOST_PLACES = 20;
-export const MOST_SEEN = 20;
-const MOST_UNFOLDED = 200;
 
 type Kept = readonly (readonly [key: string, place: Place])[];
 
@@ -41,20 +22,35 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
 const listOf = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
 const amount = (value: unknown): number => Math.max(0, Number.isFinite(value) ? Number(value) : 0);
 
+const SIDES: readonly FilesSide[] = ['tree', 'changes', 'search'];
+
+const readTabs = (value: unknown): readonly Tab[] =>
+  listOf(value).flatMap((each) =>
+    isRecord(each) && isText(each.path)
+      ? [{ path: each.path, isKept: each.isKept === true, isChange: each.isChange === true }]
+      : [],
+  );
+
 /** Of an older page, or cut short: what can be read of it. */
 const readPlace = (value: unknown): Place | undefined => {
   if (!isRecord(value) || !isText(value.dir)) return undefined;
   const seen = listOf(value.seen).flatMap((each) =>
     isRecord(each) && isText(each.path) ? [{ path: each.path, top: amount(each.top) }] : [],
   );
-  return {
+  const place: Place = {
     dir: value.dir,
     seen,
     isOpen: value.isOpen === true && seen.length > 0,
+    tabs: readTabs(value.tabs),
+    side: SIDES.find((each) => each === value.side) ?? 'tree',
     unfolded: listOf(value.unfolded).filter(isText),
     scroll: amount(value.scroll),
     typed: isText(value.typed) ? value.typed : '',
   };
+  // A page before this one had no tabs: the file that was shown has one.
+  const front = openIn(place);
+  if (front === undefined || place.tabs.some(({ path }) => path === front)) return place;
+  return { ...place, tabs: [...place.tabs, { path: front, isKept: false, isChange: false }] };
 };
 
 /** Where the browser keeps nothing it is kept until the page is loaded again. */
@@ -96,44 +92,14 @@ export const dropPlaces = (isGone: (of: DeckId) => boolean): void => {
   if (left.length < all.length) write(left);
 };
 
-export const isUnder = (dir: string, path: string): boolean =>
-  path.startsWith(dir === '/' ? '/' : `${dir}/`);
-
-/** The folders one opens on the way from `dir` down to what is at `path`. */
-export const between = (dir: string, path: string): readonly string[] => {
-  const out: string[] = [];
-  for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
-    const each = path.slice(0, end);
-    if (!isUnder(dir, each)) break;
-    out.push(each);
-  }
-  return out;
-};
-
-export const unfold = (place: Place, dirs: readonly string[]): Place => ({
-  ...place,
-  unfolded: [...new Set([...place.unfolded, ...dirs])].slice(-MOST_UNFOLDED),
-});
-
-/** With this file shown, and in the tree. */
-export const lookedAt = (place: Place, path: string): Place => {
-  const before = place.seen.find((each) => each.path === path);
-  const others = place.seen.filter((each) => each !== before);
-  const seen = [before ?? { path, top: 0 }, ...others].slice(0, MOST_SEEN);
-  return unfold({ ...place, seen, isOpen: true }, between(place.dir, path));
-};
-
 /** What the window begins with: as it was left, and in it what is asked for. */
 export const placeFor = (of: DeckId, dir: string, at: FilesAt | undefined): Place => {
-  const place = read().find(([key]) => key === keyOf(of, dir))?.[1] ?? {
-    ...{ dir, seen: [], isOpen: false, unfolded: [], scroll: 0, typed: '' },
-  };
+  const place = read().find(([key]) => key === keyOf(of, dir))?.[1] ?? freshPlace(dir);
   if (at === undefined) return place;
-  const isHere = isUnder(place.dir, at.path) || (at.kind === 'dir' && at.path === place.dir);
   // Elsewhere: the repository it is in, or that folder itself.
-  const from = isHere ? place : { ...place, dir: at.root };
-  if (at.kind === 'file') return lookedAt(from, at.path);
-  return unfold({ ...from, isOpen: false }, [...between(from.dir, at.path), at.path]);
+  const near = isIn(place.dir, at.path) ? place : { ...place, dir: at.root };
+  if (at.kind === 'file') return shown(near, at.path, { isChange: at.isChange === true });
+  return unfold({ ...near, isOpen: false }, [...between(near.dir, at.path), at.path]);
 };
 
 /** The last few of something. */
@@ -147,6 +113,15 @@ const few = <T>(most: number) => {
       all.set(key(box, path), value);
       const [oldest = ''] = all.keys();
       if (all.size > most) all.delete(oldest);
+    },
+    /** This file or folder is called otherwise now; without `now` it is gone. */
+    move: (box: DeckId, was: string, now: string | undefined): void => {
+      for (const [each, value] of [...all]) {
+        const path = each.slice(box.length + 1);
+        if (!each.startsWith(`${box}\n`) || !isIn(was, path)) continue;
+        all.delete(each);
+        if (now !== undefined) all.set(key(box, movedPath(path, was, now)), value);
+      }
     },
   };
 };

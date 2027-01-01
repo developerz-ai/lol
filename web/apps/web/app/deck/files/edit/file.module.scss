@@ -1,0 +1,109 @@
+@use '../../../../shared/tokens' as t;
+
+.file {
+  min-inline-size: 0;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.head {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  min-block-size: t.space(10);
+  padding-inline: t.space(3);
+
+  // Three ways to look at it, and what to do with it, are more than fit beside a name there.
+  @include t.respond-down(sm) {
+    flex-wrap: wrap;
+    padding-block: t.space(1);
+  }
+}
+
+.back {
+  display: none;
+
+  @include t.respond-down(md) {
+    display: contents;
+  }
+}
+
+.path {
+  @include t.machine;
+
+  display: flex;
+  min-inline-size: t.space(12);
+}
+
+// It gives way first: the name says more.
+.way {
+  flex: 0 1000 auto;
+  min-inline-size: 0;
+  display: flex;
+  color: t.role('fg-muted');
+
+  // Beside its actions there is no room for it.
+  @include t.respond-down(sm) {
+    display: none;
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+}
+
+.count {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: none;
+  display: flex;
+  gap: t.space(1);
+}
+
+.added {
+  color: t.role('chart-3');
+}
+
+.removed {
+  color: t.role('fg-muted');
+}
+
+.space {
+  flex: 1;
+}
+
+.state,
+.note {
+  @include t.type(small);
+
+  color: t.role('fg-muted');
+}
+
+.state {
+  flex: none;
+}
+
+// What is said of the whole file, in a line of its own over the text.
+.note {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: t.space(1) t.space(2);
+  margin: 0;
+  padding: t.space(1) t.space(3);
+}
+
+.words {
+  flex: 1 1 t.rem(220px);
+}

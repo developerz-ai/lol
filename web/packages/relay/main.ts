@@ -27,8 +27,9 @@ const log = (line: string, thrown?: unknown): void => {
 const start = async (config: Config): Promise<void> => {
   const { hub, tls } = config;
   const store = Store.open(databaseOf(config), config.secret);
-  const openRelay = (origin: string): Relay =>
+  const openRelay = (origin: string, isOnTrial: () => boolean): Relay =>
     startRelay({
+      isOnTrial,
       store,
       ssh,
       verifier: hubVerifier({ hub, audience: origin, now: Date.now }),

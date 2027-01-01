@@ -11,7 +11,7 @@ import {
   toastStore,
 } from '@ultimat3/ui';
 import type { Problem } from '@web/protocol';
-import { createSignal, flush, onCleanup, onSettled, Show, untrack } from 'solid-js';
+import { createSignal, flush, onSettled, Show, untrack } from 'solid-js';
 import { problemOf } from '../store/error';
 import { Button, IconButton } from './button';
 import type { MenuProps } from './menu';
@@ -71,8 +71,10 @@ const closedOnLeaving = (focus: string | undefined): ((el: HTMLElement) => void)
   let around: HTMLElement | undefined;
   onSettled(() => {
     if (focus !== undefined) around?.querySelector<HTMLElement>(focus)?.focus();
+    // Given back here and not in `onCleanup`: whoever gets the focus hears of it within `close()`,
+    // and what they write then would be refused as a write of this component.
+    return () => around?.querySelector('dialog')?.close();
   });
-  onCleanup(() => around?.querySelector('dialog')?.close());
   return (el) => {
     around = el;
   };

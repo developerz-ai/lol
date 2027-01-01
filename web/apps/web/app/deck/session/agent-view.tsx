@@ -1,9 +1,7 @@
-// The agent as a page: what it said and did, what it asks, the line to it, and on a wide screen
-// the rail beside it.
+// The agent as a page: what it said and did, what it asks, and the line to it.
 import type { JSX } from '@solidjs/web';
-import { createMemo, createSignal, onCleanup, Show } from 'solid-js';
+import { createMemo, createSignal, Show } from 'solid-js';
 import { Empty } from '../parts/empty';
-import { Sheet } from '../parts/sheet';
 import { goalOf, isRunning } from '../parts/state';
 import { useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
@@ -13,21 +11,13 @@ import { useActions } from './actions';
 import styles from './agent-view.module.scss';
 import { AskCard } from './ask';
 import { Composer, type ComposerHandle } from './composer';
-import { createFeed } from './feed';
-import { SessionContext, useFeed, useNow, useSession } from './feed-context';
+import { useFeed, useNow, useSession } from './feed-context';
 import { Live } from './live';
-import { Rail } from './rail';
 import { countOf, currentItem } from './todo';
 import { type TranscriptHandle, TranscriptView } from './transcript-view';
 import { Ended, Halted, Queued, Starting } from './waiting';
 
-/**
- * The rail has room beside the transcript: what a window of `xl` leaves beside the sidebar. By the
- * room this view has, not by the window: a terminal may stand beside it.
- */
-const WIDE_REM = 61;
-
-/** Where the rail has no room: the item lol works at, and the way to the rest. */
+/** Where no sidebar says it: the item lol works at, and the way to the rest. */
 const Strip = (props: { readonly onOpen: () => void }): JSX.Element => {
   const t = useT();
   const { session } = useSession();
@@ -47,7 +37,7 @@ const Strip = (props: { readonly onOpen: () => void }): JSX.Element => {
     <button
       type="button"
       class={styles.strip}
-      title={t('session.rail.open')}
+      title={t('session.rail.more')}
       onClick={() => props.onOpen()}
     >
       <span class={styles.item}>
@@ -69,6 +59,8 @@ export interface AgentViewProps {
   readonly id: DeckId;
   /** What was asked of the task is on its way. */
   readonly busy: boolean;
+  /** Opens what the sidebar says of the task, where that is not there. */
+  readonly onAbout?: (() => void) | undefined;
   readonly ref: (handle: AgentHandle) => void;
 }
 
@@ -77,25 +69,13 @@ export function AgentView(props: AgentViewProps): JSX.Element {
   const deck = useDeck();
   const actions = useActions();
   const { id } = props;
-  const feed = createFeed(deck, id);
-  onCleanup(feed.stop);
-  const [wide, setWide] = createSignal(false);
-  const sizes = new ResizeObserver(([entry]) => {
-    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-    setWide((entry?.contentRect.width ?? 0) >= WIDE_REM * rem);
-  });
-  onCleanup(() => sizes.disconnect());
-  const [about, setAbout] = createSignal(false);
+  const { feed, session } = useSession();
   const [over, setOver] = createSignal(false);
   let transcript: TranscriptHandle | undefined;
   let composer: ComposerHandle | undefined;
-  // The page shows this view only while there is a session; it goes before the view does.
-  const session = createMemo(
-    (before: ReturnType<typeof deck.session>) => deck.session(id) ?? before,
-  );
 
   const say = async (line: string): Promise<void> => {
-    if (session()?.state === 'ended') await deck.call(id, 'session.resume', { session: id });
+    if (session().state === 'ended') await deck.call(id, 'session.resume', { session: id });
     const said = feed.say(line);
     transcript?.toEnd();
     await said;
@@ -109,15 +89,14 @@ export function AgentView(props: AgentViewProps): JSX.Element {
     return !each.ready() || block(order().at(-1) ?? '')?.kind === 'end';
   });
   const halted = (): boolean =>
-    !reported() && ['paused', 'blocked', 'stopped'].includes(session()?.state ?? '');
+    !reported() && ['paused', 'blocked', 'stopped'].includes(session().state);
   const holdsFiles = (event: DragEvent): boolean =>
     event.dataTransfer?.types.includes('Files') === true;
 
   /** Escape stops what runs, a file dropped anywhere goes along: the whole view hears it. */
   const listen = (el: HTMLElement): void => {
-    sizes.observe(el);
     el.addEventListener('keydown', (event) => {
-      const runs = ['working', 'asking', 'parked'].includes(session()?.state ?? '');
+      const runs = ['working', 'asking', 'parked'].includes(session().state);
       if (event.key !== 'Escape' || event.defaultPrevented || !runs) return;
       // A sheet over the page closes itself with the same key.
       if ((event.target as Element).closest('dialog') === null) actions.stop();
@@ -139,75 +118,57 @@ export function AgentView(props: AgentViewProps): JSX.Element {
   };
 
   return (
-    <Show when={session()}>
-      {(one) => (
-        <SessionContext value={{ id, feed, session: one }}>
-          <div class={styles.agent} ref={listen}>
-            <Show when={one().state !== 'queued'} fallback={<Queued busy={props.busy} />}>
-              <div class={styles.column}>
-                <Show when={!wide()}>
-                  <Strip onOpen={() => setAbout(true)} />
-                </Show>
-                <TranscriptView
-                  ref={(handle) => {
-                    transcript = handle;
-                  }}
-                  empty={
-                    <Show when={one().state !== 'starting'}>
-                      <Empty title={t('session.log.empty.title')}>
-                        {t('session.log.empty.words', { name: one().name })}
-                      </Empty>
-                    </Show>
-                  }
-                >
-                  <Show when={failed()}>{(why) => <Trouble problem={why()} />}</Show>
-                  <Show when={one().state === 'starting'}>
-                    <Starting />
-                  </Show>
-                  <Show when={one().state === 'working' || one().state === 'parked'}>
-                    <Live />
-                  </Show>
-                  <Show when={one().state === 'asking' ? one().ask : null}>
-                    {(ask) => (
-                      <AskCard
-                        ask={ask()}
-                        onAnswer={async (picks) => {
-                          await deck.call(id, 'session.answer', { session: id, picks });
-                        }}
-                      />
-                    )}
-                  </Show>
-                  <Show when={halted()}>
-                    <Halted busy={props.busy} />
-                  </Show>
-                  <Show when={one().state === 'ended'}>
-                    <Ended busy={props.busy} />
-                  </Show>
-                </TranscriptView>
-                <Composer
-                  ref={(handle) => {
-                    composer = handle;
-                  }}
-                  onSend={say}
-                />
-              </div>
-              <Show when={wide()}>
-                <aside class={styles.rail} aria-label={t('session.rail.label')}>
-                  <Rail />
-                </aside>
+    <div class={styles.agent} ref={listen}>
+      <Show when={session().state !== 'queued'} fallback={<Queued busy={props.busy} />}>
+        <div class={styles.column}>
+          <Show when={props.onAbout}>{(open) => <Strip onOpen={open()} />}</Show>
+          <TranscriptView
+            ref={(handle) => {
+              transcript = handle;
+            }}
+            empty={
+              <Show when={session().state !== 'starting'}>
+                <Empty title={t('session.log.empty.title')}>
+                  {t('session.log.empty.words', { name: session().name })}
+                </Empty>
               </Show>
+            }
+          >
+            <Show when={failed()}>{(why) => <Trouble problem={why()} />}</Show>
+            <Show when={session().state === 'starting'}>
+              <Starting />
             </Show>
-            <Show when={about()}>
-              <Sheet title={t('session.rail.label')} onClose={() => setAbout(false)}>
-                <Rail />
-              </Sheet>
+            <Show when={session().state === 'working' || session().state === 'parked'}>
+              <Live />
             </Show>
-            <Show when={over()}>
-              <div class={styles.drop}>{t('session.compose.drop')}</div>
+            <Show when={session().state === 'asking' ? session().ask : null}>
+              {(ask) => (
+                <AskCard
+                  ask={ask()}
+                  onAnswer={async (picks) => {
+                    await deck.call(id, 'session.answer', { session: id, picks });
+                  }}
+                />
+              )}
             </Show>
-          </div>
-        </SessionContext>
-      )}
-    </Show>
+            <Show when={halted()}>
+              <Halted busy={props.busy} />
+            </Show>
+            <Show when={session().state === 'ended'}>
+              <Ended busy={props.busy} />
+            </Show>
+          </TranscriptView>
+          <Composer
+            ref={(handle) => {
+              composer = handle;
+            }}
+            onSend={say}
+          />
+        </div>
+      </Show>
+      <Show when={over()}>
+        <div class={styles.drop}>{t('session.compose.drop')}</div>
+      </Show>
+    </div>
   );
 }

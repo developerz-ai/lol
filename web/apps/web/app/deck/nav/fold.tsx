@@ -32,6 +32,9 @@ export function FoldArrow(props: { readonly id: DeckId; readonly controls: strin
   );
 }
 
+/** Where another server has the arrow: with nothing to fold its name stands under the others all the same. */
+export const NoArrow = (): JSX.Element => <span class={styles.none} />;
+
 /** Whether one of its tasks waits for a person, and in how many something goes on. */
 export function Folded(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();

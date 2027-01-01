@@ -1,0 +1,356 @@
+@use '../../../../shared/tokens' as t;
+
+/// Drawn, and not read out: the same stands in words in the title of the row.
+@mixin said($attribute) {
+  content: attr(#{$attribute});
+
+  @supports (content: 'a' / 'b') {
+    content: attr(#{$attribute}) / '';
+  }
+}
+
+// All of the side below its three ways; it scrolls as one.
+.side {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  padding-inline: t.space(1);
+  overflow: auto;
+
+  // Only until its first row is there to take the keys.
+  &:focus-visible {
+    outline: none;
+    box-shadow: inset 0 t.stroke(thick) 0 t.role('focus');
+  }
+}
+
+.group {
+  @include t.type(micro);
+
+  margin: 0;
+  padding: t.space(1) t.space(2);
+  color: t.role('fg-muted');
+  font-weight: t.weight(semibold);
+}
+
+.unsaved {
+  margin: 0;
+  padding: 0 0 t.space(2);
+  list-style: none;
+}
+
+// The folder on top, in sight however far one has scrolled.
+.top {
+  position: sticky;
+  z-index: t.z(raised);
+  inset-block-start: 0;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(8);
+  padding-inline-start: t.space(2);
+  background: t.role('surface');
+}
+
+.crumbs {
+  @include t.type(small);
+
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+  // Its end says where one is: what does not fit goes from the beginning.
+  justify-content: flex-end;
+  gap: t.space(1);
+  overflow: hidden;
+  color: t.role('fg-muted');
+  white-space: nowrap;
+
+  // With room for all of them they begin where the names do.
+  &::after {
+    content: '';
+    flex: 1 1 0;
+  }
+}
+
+.crumb {
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+
+  &:hover {
+    color: t.role('fg-strong');
+    text-decoration: underline;
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.here {
+  flex: none;
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+// For a hand or keys that are here; a finger has no other way to know of them.
+.tools {
+  flex: none;
+  display: flex;
+
+  @media (hover: hover) and (pointer: fine) {
+    opacity: 0;
+
+    .side:hover &,
+    .side:focus-within & {
+      opacity: 1;
+    }
+  }
+}
+
+.tree {
+  flex: 1 0 auto;
+  padding-block-end: t.space(8);
+  border-radius: t.radius(md);
+
+  &[data-landing] {
+    background: t.role('chart-1', 0.08);
+  }
+}
+
+// How far in a row begins, and a thin line for each folder it is in.
+.line,
+.naming,
+.note {
+  --step: #{t.space(3)};
+  --in: calc(#{t.space(1)} + var(--level, 0) * var(--step));
+
+  position: relative;
+  background: repeating-linear-gradient(
+      to right,
+      transparent 0 calc(var(--step) - #{t.stroke(hairline)}),
+      #{t.role('line', 0.55)} calc(var(--step) - #{t.stroke(hairline)}) var(--step)
+    )
+    #{t.space(1)} 0 / calc(var(--level, 0) * var(--step)) 100% no-repeat;
+}
+
+.line {
+  --dots: #{t.space(6)};
+
+  border-radius: t.radius(md);
+
+  @media (pointer: coarse) {
+    --dots: #{t.rem(36px)};
+  }
+
+  &[data-landing] {
+    background-color: t.role('chart-1', 0.16);
+  }
+}
+
+.row {
+  @include t.type(small);
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  inline-size: 100%;
+  min-block-size: t.space(6);
+  // One that is brought into sight has others around it, and the folder on top is not over it.
+  scroll-margin-block: t.space(16);
+  // The dots have their place at the end, also while they are not seen: nothing moves for them.
+  padding-inline: var(--in, #{t.space(1)}) calc(var(--dots, 0px) + #{t.space(1)});
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg');
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('fg', 0.05);
+  }
+
+  &[aria-selected='true'],
+  &[aria-current] {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+// As wide as the sign of a file, so that all names of a folder stand under each other.
+.fold {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: t.space(6);
+  color: t.role('fg-muted');
+}
+
+.name {
+  @include t.truncate;
+
+  flex: 1;
+  min-inline-size: 0;
+}
+
+// Not in the text: a name is copied, found and read out without them, and the words are in `title`.
+.counts {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+  display: inline-flex;
+  gap: t.space(1);
+  color: t.role('fg-muted');
+
+  &[data-inside]::before {
+    @include said('data-inside');
+  }
+
+  &[data-added]::before {
+    @include said('data-added');
+
+    color: t.role('chart-3');
+  }
+
+  &[data-removed]::after {
+    @include said('data-removed');
+
+    color: t.role('fg-muted');
+  }
+
+  // A name has the room first.
+  @container (max-width: 17rem) {
+    display: none;
+
+    .line:hover &,
+    .line:focus-within & {
+      display: inline-flex;
+    }
+  }
+}
+
+// As git says it: blue is changed, green is new. Red is only what two branches do not agree on.
+[data-state='changed'] > .name,
+[data-state='changed'] > .counts {
+  color: t.role('chart-1');
+}
+
+[data-state='new'] > .name,
+[data-state='new'] > .counts {
+  color: t.role('chart-3');
+}
+
+[data-state='conflict'] > .name {
+  color: t.role('danger');
+}
+
+[data-gone] > .name {
+  color: t.role('fg-muted');
+  text-decoration: line-through;
+}
+
+.dots {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  inline-size: var(--dots);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  cursor: pointer;
+
+  &:hover {
+    background: t.role('fg', 0.11);
+    color: t.role('fg-strong');
+  }
+
+  // Out of the way of the names until a hand or the keys are on the row.
+  @media (hover: hover) and (pointer: fine) {
+    opacity: 0;
+
+    .line:hover &,
+    .line:focus-within & {
+      opacity: 1;
+    }
+  }
+}
+
+.naming {
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(6);
+  padding-inline: var(--in) t.space(2);
+}
+
+.field {
+  @include t.type(small);
+  @include t.focus-ring($offset: 0);
+
+  flex: 1;
+  min-inline-size: 0;
+  block-size: t.space(6);
+  padding-inline: t.space(1);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(sm);
+  background: t.role('bg');
+  color: t.role('fg-strong');
+  font-family: inherit;
+
+  &[aria-invalid] {
+    border-color: t.role('danger');
+  }
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    block-size: t.touch(target);
+    font-size: 1rem;
+  }
+}
+
+// Over the row below it: the tree does not jump with each letter.
+.fault {
+  @include t.type(small);
+
+  position: absolute;
+  z-index: t.z(raised);
+  inset-block-start: 100%;
+  inset-inline: calc(var(--in) + #{t.rem(28px)}) t.space(2);
+  margin: 0;
+  padding: t.space(1) t.space(2);
+  border: t.stroke(hairline) solid t.role('danger');
+  border-radius: t.radius(sm);
+  background: t.role('surface-raised');
+  color: t.role('fg');
+}
+
+.note {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(1) t.space(2) t.space(1) calc(var(--in, #{t.space(1)}) + #{t.rem(28px)});
+  color: t.role('fg-muted');
+}

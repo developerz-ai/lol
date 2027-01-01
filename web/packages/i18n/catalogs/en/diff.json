@@ -1,0 +1,16 @@
+{
+  "at": "{n} of {count}",
+  "count_one": "1 change",
+  "count_other": "{count} changes",
+  "cut": "no newline at the end",
+  "label": "Changes in {name}",
+  "line": "Go to line {line}",
+  "name": "Change {n} of {count}",
+  "next": "Next change",
+  "none": "No differences",
+  "previous": "Previous change",
+  "rollBack": "Roll back",
+  "same_one": "1 unchanged line",
+  "same_other": "{count} unchanged lines",
+  "sides": "Side by side"
+}

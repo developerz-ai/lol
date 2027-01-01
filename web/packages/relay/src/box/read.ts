@@ -50,7 +50,7 @@ const RUN_STATES: ReadonlySet<string> = new Set<RunState>([
   'stopped',
 ]);
 
-const readPrs = (value: unknown): readonly Pr[] =>
+export const readPrs = (value: unknown): readonly Pr[] =>
   list(value)
     .slice(0, MAX_PRS)
     .flatMap((each) => {

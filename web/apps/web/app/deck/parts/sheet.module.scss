@@ -9,6 +9,11 @@
     backdrop-filter: none;
   }
 
+  // The track of the kit's scrollbar has a colour of its own.
+  > div > div {
+    scrollbar-color: t.role('fg-muted', 0.45) transparent;
+  }
+
   > div > header {
     padding-block: t.space(2);
     padding-inline: t.space(5) t.space(2);
@@ -49,11 +54,14 @@
 
     --dialog-max: #{t.rem(640px)};
 
+    // What it is in the middle of begins under the clock of a phone, or of a tablet.
+    inset-block-start: t.safe-area-inset(block-start);
+
     // On a phone from the bottom, where the thumb is, as high as what is in it.
     @include t.respond-down(md) {
       inline-size: 100%;
       max-inline-size: none;
-      max-block-size: calc(100dvh - #{t.space(10)});
+      max-block-size: calc(100dvh - #{t.space(10)} - #{t.safe-area-inset(block-start)});
       margin: auto 0 0;
       border-inline: 0;
       border-block-end: 0;
@@ -91,21 +99,46 @@
   }
 }
 
+// A window to work in: all of the page but a rim that says what lies below, and a title no higher
+// than its button.
 .wide {
   @include t.on-kit {
-    --dialog-max: #{t.rem(1600px)};
+    --rim: #{t.space(3)};
 
-    inline-size: calc(100vw - #{t.space(12)});
-    block-size: calc(100dvh - #{t.space(12)});
+    inline-size: calc(100% - 2 * var(--rim));
+    max-inline-size: none;
+    block-size: calc(100dvh - 2 * var(--rim) - #{t.safe-area-inset(block-start)});
     max-block-size: none;
 
     @include t.respond-down(md) {
       inline-size: 100%;
-      block-size: calc(100dvh - #{t.space(10)});
+      block-size: calc(100dvh - var(--rim) - #{t.safe-area-inset(block-start)});
     }
 
     > div {
       block-size: 100%;
+    }
+
+    > div > header {
+      padding-block: t.rem(3px);
+      padding-inline: t.space(4) t.space(1);
+      background: t.role('surface');
+
+      h2 {
+        @include t.type(small);
+
+        color: t.role('fg-muted');
+      }
+
+      button {
+        inline-size: t.rem(28px);
+        block-size: t.rem(28px);
+
+        @media (pointer: coarse) {
+          inline-size: t.touch(target);
+          block-size: t.touch(target);
+        }
+      }
     }
 
     > div > div {

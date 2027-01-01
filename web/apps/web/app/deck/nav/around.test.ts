@@ -95,7 +95,7 @@ describeStage('keys', (it) => {
     expect(it.page().find('dialog')).toBeNull();
     expect(dialog?.getAttribute('open')).toBeNull();
     it.stage().nav.open({ name: 'keys' });
-    await it.settle();
+    await it.until(() => it.stage().nav.sheet()?.name === 'keys');
   });
 
   const press = async (key: string, more: Press = {}, on?: unknown): Promise<void> => {

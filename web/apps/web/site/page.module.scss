@@ -48,20 +48,23 @@
 
 .desk {
   display: none;
-}
 
-// From here the phone lies on the desk: it starts beside the words and ends on the wide picture.
-@include t.respond-to(md) {
-  .desk {
+  @include t.respond-to(md) {
     display: block;
-    grid-column: 1 / -1;
-    grid-row: 2;
-    // Narrower than the page: the phone hangs over its edge and hides no half words beside it.
-    margin-inline-end: t.space(10);
 
     img {
       border-radius: t.radius(xl);
     }
+  }
+}
+
+// From here the phone lies on the desk: it starts beside the words and ends on the wide picture.
+@include t.respond-to(md) {
+  .hero .desk {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    // Narrower than the page: the phone hangs over its edge and hides no half words beside it.
+    margin-inline-end: t.space(10);
   }
 
   .phone {
@@ -103,9 +106,21 @@
     }
   }
 
+  // As wide as the page, under the words it belongs to; a phone has the words alone.
+  .shown {
+    display: none;
+    max-inline-size: none;
+  }
+
   @include t.respond-to(md) {
     grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
     margin-block-start: calc(2 * #{t.space(12)});
+
+    .shown {
+      display: block;
+      grid-column: 1 / -1;
+      margin-block-start: t.space(6);
+    }
 
     dd + dt,
     dd + dt + dd {

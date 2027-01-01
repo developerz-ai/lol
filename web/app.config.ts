@@ -80,6 +80,9 @@ export const envSchema = {
 /** Checked once, before anything listens: every key that is missing is named at once. */
 export const env = defineEnv(envSchema);
 
+/** What a browser paints of the installed app before there is a stylesheet. */
+const INSTALLED = { themeColor: '#0e0f12', backgroundColor: '#0e0f12' } as const;
+
 export const config = defineConfig({
   name: 'lol',
   site: { favicon: 'assets/favicon.svg' },
@@ -97,12 +100,40 @@ export const config = defineConfig({
     offline: { fallback: '/offline', neverCache: ['/auth/', '/api/', '/.well-known/'] },
     name: 'lol',
     description: 'Every server, and what lol does on it.',
-    colors: {
-      light: { themeColor: '#ffffff', backgroundColor: '#ffffff' },
-      dark: { themeColor: '#131317', backgroundColor: '#131317' },
-    },
+    categories: ['developer', 'productivity', 'utilities'],
+    // What the icon offers by itself. The first two lie over the page: `app/pwa/in-page.ts`.
+    shortcuts: [
+      { name: 'New task', url: '/deck#/new/task' },
+      { name: 'New terminal', url: '/deck#/new/terminal' },
+      { name: 'What needs you', url: '/deck#/' },
+    ],
+    screenshots: [
+      {
+        src: '/assets/deck-desktop.webp',
+        sizes: '1600x1000',
+        type: 'image/webp',
+        formFactor: 'wide',
+        label: 'A task at work, and the files it changed',
+      },
+      {
+        src: '/assets/deck-files.webp',
+        sizes: '1600x1000',
+        type: 'image/webp',
+        formFactor: 'wide',
+        label: 'Every change, beside what was there before',
+      },
+      {
+        src: '/assets/deck-phone.webp',
+        sizes: '780x1688',
+        type: 'image/webp',
+        formFactor: 'narrow',
+        label: 'Every server on a phone, and what waits for you',
+      },
+    ],
+    // There is one look: `bg` of apps/web/shared/theme.ts for both, held to it by its test.
+    colors: { light: INSTALLED, dark: INSTALLED },
   },
-  theme: { defaultMode: 'system' },
+  theme: { defaultMode: 'dark' },
   // Where a browser with no session is sent by a page that asks for one.
   auth: { signInPath: '/sign-in' },
   ai: { mcp: { expose: false } },

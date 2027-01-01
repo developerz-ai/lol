@@ -1,5 +1,10 @@
 @use '../../../shared/tokens' as t;
 
+// The line of those that are over is as high as one of the rows.
+.all > button {
+  padding-block: t.space(1);
+}
+
 .prs {
   @include t.type(body);
 
@@ -10,8 +15,6 @@
 
 .pr {
   @include t.focus-ring;
-  @include t.rule;
-
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: baseline;
@@ -20,8 +23,9 @@
   color: inherit;
   text-decoration: none;
 
-  li:last-child > & {
-    border-block-end: 0;
+  // Between two of them, and not in a narrow column.
+  .prs:not(.small) > li + li > & {
+    @include t.rule(block-start);
   }
 
   @media (hover: hover) {
@@ -54,4 +58,8 @@
   &.merged {
     color: t.role('success');
   }
+}
+
+.small {
+  @include t.type(small);
 }

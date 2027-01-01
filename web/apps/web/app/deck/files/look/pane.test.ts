@@ -5,11 +5,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@ultimat3/testing';
+import type { ChangedFile } from '@web/protocol';
 import { type Driver, describeStage } from '../../../../test/stage';
 import type { LookProps } from './contract';
 
 const tab = new Map<string, string>();
 let isUp = true;
+let isEmpty = false;
+let state: ChangedFile['state'] | undefined;
 let shown: LookProps | undefined;
 const ended: string[] = [];
 
@@ -49,10 +52,20 @@ const NAMES = ['README.md', 'logo.svg', 'photo.png', 'data.bin', 'main.ts', 'oth
 
 const panes = (it: Driver): void => {
   const code = () => it.page().find('dialog pre')?.textContent ?? '';
-  const open = async (at?: { readonly path: string; readonly line: number }): Promise<void> => {
+  const open = async (at?: {
+    readonly path: string;
+    readonly line?: number;
+    readonly isChange?: boolean;
+  }): Promise<void> => {
     await it.until(() => it.stage().deck.session('home/9') !== undefined);
     const box = it.stage().deck.session('home/9')?.box ?? '';
-    it.stage().answer('files.changed', () => ({ files: [], more: false }));
+    const name = 'README.md';
+    it.stage().answer('files.changed', () => ({
+      files: state === undefined ? [] : [{ path: `${DIR}/${name}`, name, state, at: 1 }],
+      more: false,
+      repo: { root: DIR, branch: 'main', commit: 'c', upstream: null, ahead: 0, behind: 0 },
+    }));
+    it.stage().answer('files.before', () => ({ text: 'text before\n' }));
     it.stage().answer('files.names', () => ({ names: NAMES, more: false }));
     it.stage().answer('files.list', ({ dir }) => ({
       dir,
@@ -61,12 +74,13 @@ const panes = (it: Driver): void => {
     }));
     it.stage().answer('files.read', ({ path }) => {
       if (path.endsWith('.bin')) throw it.stage().refuse({ code: 'not_text', message: 'No text.' });
-      return { text: `text of ${path}`, stamp: '1' };
+      return { text: isEmpty ? '' : `text of ${path}`, stamp: '1' };
     });
     it.stage().answer('files.bytes', ({ path, at, length }) => {
       if (path.endsWith('gone.png')) {
         throw it.stage().refuse({ code: 'not_found', message: 'It is not there.' });
       }
+      if (isEmpty) return { bytes: '', size: 0, stamp: '1' };
       return { bytes: btoa(`${at}+${length}`), size: 9, stamp: '1' };
     });
     const place = at === undefined ? {} : { at: { ...at, kind: 'file', root: DIR } as const };
@@ -79,7 +93,7 @@ const panes = (it: Driver): void => {
     it.stage().nav.close();
     await it.settle();
     tab.clear();
-    isUp = true;
+    [isUp, isEmpty, state] = [true, false, undefined];
   });
 
   // Before the others: a script that came is kept for good.
@@ -122,6 +136,66 @@ const panes = (it: Driver): void => {
     await it.until(isDrawn('other.md'));
   });
 
+  test('a document that has changed is looked at in three ways', async () => {
+    state = 'changed';
+    await open({ path: `${DIR}/README.md` });
+    await it.until(isDrawn('README.md'));
+    const ways = () => it.page().find('dialog [data-file] fieldset')?.textContent;
+    await it.until(() => ways() === 'RenderedSourceChanges');
+    it.page().fire(it.page().all('dialog [data-file] fieldset button')[2] as never, 'click');
+    await it.until(() => it.text('dialog [data-file]').includes('text before'));
+    expect(shown).toBeUndefined();
+    await it.press('Rendered');
+    await it.until(isDrawn('README.md'));
+    // Changes are looked at once: they are not how somebody reads files of this kind.
+    expect(tab.get('lol.files.source')?.trim() ?? '').toBe('');
+  });
+
+  test('opened from the list of what has changed it begins with that, and one that is gone has no more', async () => {
+    state = 'changed';
+    await open({ path: `${DIR}/README.md`, isChange: true });
+    await it.until(() => it.text('dialog [data-file]').includes('text before'));
+    expect(shown).toBeUndefined();
+    it.stage().nav.close();
+    await it.settle();
+    state = 'gone';
+    await open({ path: `${DIR}/README.md` });
+    await it.until(() => it.button('Bring it back') !== undefined);
+    expect([shown, it.page().find('dialog [data-file] fieldset')]).toEqual([undefined, null]);
+  });
+
+  test('one with nothing in it yet is there to be written, whatever it is going to be', async () => {
+    isEmpty = true;
+    const field = () => it.page().find('dialog textarea');
+    for (const name of ['README.md', 'logo.svg']) {
+      await open({ path: `${DIR}/${name}` });
+      await it.until(isDrawn(name));
+      // The first thing the viewers do.
+      await shown?.read(`${DIR}/${name}`, { at: 0, length: 1 });
+      await it.until(() => field() !== null);
+      expect([pressed('Source'), document.activeElement === (field() as never)]).toEqual([
+        ...(['true', true] as const),
+      ]);
+      // Who wants to see it rendered does.
+      await it.press('Rendered');
+      await it.until(isDrawn(name));
+      await shown?.read(`${DIR}/${name}`, { at: 0, length: 1 });
+      await it.settle();
+      expect(pressed('Rendered')).toBe('true');
+      it.stage().nav.close();
+      await it.settle();
+    }
+    // Nobody has chosen how to read others of the kind.
+    isEmpty = false;
+    await open({ path: `${DIR}/other.md` });
+    await it.until(isDrawn('other.md'));
+    // A file beside it that a document asks for says nothing of the document.
+    isEmpty = true;
+    await shown?.read(`${DIR}/photo.png`, { at: 0, length: 1 });
+    await it.settle();
+    expect(field()).toBeNull();
+  });
+
   test('a line that is asked for is one of the source, whatever was chosen', async () => {
     await open({ path: `${DIR}/README.md`, line: 42 });
     await it.until(() => code() !== '');
@@ -147,7 +221,7 @@ const panes = (it: Driver): void => {
       why: { code: 'not_found' },
     });
     // On a phone the tree comes back.
-    await it.press('Files');
+    it.page().fire('dialog [data-file] header button', 'click');
     await it.until(() => shown === undefined);
   });
 

@@ -33,6 +33,7 @@ import type {
   Terminal,
   TermSink,
 } from './port';
+import { prsOf } from './pr';
 import { type Probe, type Seen, SILENT, startProbe, TOO_LOUD } from './probe';
 import { Recent } from './recent';
 import { Sessions } from './sessions';
@@ -60,6 +61,7 @@ export class Host implements BoxHost {
   readonly #events: BoxEvents;
   readonly #line: Line;
   readonly files: Files;
+  readonly pr: BoxHost['pr'];
   readonly #share: Share;
   /** The line for what a page asks to be read: a few at a time. */
   readonly #reader: Pick<Line, 'run'>;
@@ -123,6 +125,7 @@ export class Host implements BoxHost {
       run: (script, run) => this.#share.use(() => this.#line.run(script, run)),
     };
     this.files = filesOf(this.#reader);
+    this.pr = prsOf(this.#reader);
     this.#listDirs = once(() => listDirs(this.#reader, this.#sessions.home));
     this.#sessions = new Sessions({
       box: env.spec.id,

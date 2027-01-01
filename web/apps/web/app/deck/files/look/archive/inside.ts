@@ -3,7 +3,7 @@
 import { MAX_FILE_BYTES } from '@web/protocol';
 import { bytes as sized } from '../../../parts/format';
 import { asSeen } from '../../../parts/from-relay';
-import files from '../../files.module.scss';
+import colours from '../../code.module.scss';
 import { languageIn } from '../../kinds';
 import { paint } from '../../paint';
 import { make } from '../dom';
@@ -53,7 +53,7 @@ const printed = (text: string, name: string): HTMLElement => {
       }
       left -= 1;
       const piece = make('span', undefined, [words]);
-      piece.className = files[colour] ?? '';
+      piece.className = colours[colour] ?? '';
       if (plain !== '') code.append(plain);
       code.append(piece);
       plain = '';

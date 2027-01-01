@@ -35,6 +35,77 @@ test('names that made room for those of other folders are read again, others onc
   dispose();
 });
 
+test('once files came or went the names are asked for again, and the old ones stay until then', async () => {
+  const answers: ((names: readonly string[]) => void)[] = [];
+  const call = () =>
+    new Promise((done) => {
+      answers.push((names) => done({ names, more: false }));
+    });
+  const { names, dispose } = createRoot((end) => ({
+    names: createNames(
+      { call } as unknown as Parameters<typeof createNames>[0],
+      'again',
+      () => '/w',
+    ),
+    dispose: end,
+  }));
+  const answer = async (...known: readonly string[]): Promise<readonly string[] | undefined> => {
+    answers.at(-1)?.(known);
+    await Bun.sleep(0);
+    flush();
+    return names.index()?.names;
+  };
+  names.read();
+  expect(await answer('a.ts')).toEqual(['a.ts']);
+  names.read();
+  expect(answers).toHaveLength(1);
+  names.forget();
+  names.read();
+  expect(answers).toHaveLength(2);
+  expect(names.index()?.names).toEqual(['a.ts']);
+  // A file came while these were on their way: they may be without it.
+  names.forget();
+  names.read();
+  expect(answers).toHaveLength(2);
+  expect(await answer('a.ts', 'b.ts')).toEqual(['a.ts', 'b.ts']);
+  names.read();
+  expect(answers).toHaveLength(3);
+  expect(await answer('a.ts', 'b.ts', 'c.ts')).toEqual(['a.ts', 'b.ts', 'c.ts']);
+  names.read();
+  expect(answers).toHaveLength(3);
+  dispose();
+});
+
+test('names that were refused say why, and the next one who looks asks again', async () => {
+  let isDown = true;
+  let asked = 0;
+  const call = async () => {
+    asked += 1;
+    if (isDown) throw new Error('nobody there');
+    return { names: ['a.ts'], more: false };
+  };
+  const { names, dispose } = createRoot((end) => ({
+    names: createNames(
+      { call } as unknown as Parameters<typeof createNames>[0],
+      'down',
+      () => '/w',
+    ),
+    dispose: end,
+  }));
+  const read = async (): Promise<void> => {
+    names.read();
+    await Bun.sleep(0);
+    flush();
+  };
+  expect(names.why()).toBeUndefined();
+  await read();
+  expect([names.index(), names.why() === undefined]).toEqual([undefined, false]);
+  isDown = false;
+  await read();
+  expect([names.index()?.names, names.why(), asked]).toEqual([['a.ts'], undefined, 2]);
+  dispose();
+});
+
 test('a file that is looked at has a sign in the tree that tells what it is', () => {
   const plain = kindOf('unknown');
   // One of each kind a viewer draws, and those that are its like.

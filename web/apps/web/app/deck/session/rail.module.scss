@@ -2,29 +2,7 @@
 
 .rail {
   @include t.type(small);
-  @include t.column(t.space(5));
-}
-
-.part {
-  @include t.column(t.space(1));
-
-  min-inline-size: 0;
-}
-
-.name {
-  @include t.type(small);
-
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: t.space(2);
-  margin: 0;
-  color: t.role('fg-muted');
-  font-weight: t.weight(normal);
-}
-
-.note {
-  @include t.figures;
+  @include t.column(t.space(3));
 }
 
 .goal {
@@ -35,9 +13,14 @@
   overflow-wrap: anywhere;
 }
 
+// What is folded is a row as the others are.
+.list,
 .todo {
   display: grid;
   gap: t.space(1);
+}
+
+.todo {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -49,10 +32,16 @@
   }
 }
 
+// As high as a line, so that each sign stands in the middle of its own.
 .sign {
-  padding-block-start: t.rem(3px);
-  font-size: t.rem(14px);
-  line-height: 0;
+  display: grid;
+  place-items: center;
+  inline-size: t.rem(14px);
+  block-size: t.rem(20px);
+
+  > svg {
+    font-size: t.rem(14px);
+  }
 }
 
 .in_progress {
@@ -60,9 +49,9 @@
   font-weight: t.weight(medium);
 }
 
-.pending .sign {
+.pending .sign > svg {
   color: t.role('fg-muted');
-  font-size: t.rem(12px);
+  font-size: t.rem(10px);
 }
 
 .pending {
@@ -83,11 +72,13 @@
 .server {
   @include t.focus-ring;
 
+  border-radius: t.radius(sm);
   color: inherit;
   text-decoration: none;
 
   @media (hover: hover) {
     &:hover {
+      color: t.role('fg-strong');
       text-decoration: underline;
       text-underline-offset: 0.2em;
     }

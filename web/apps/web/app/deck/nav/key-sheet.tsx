@@ -24,7 +24,17 @@ export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
     { combos: ['alt+shift+plus', 'alt+shift+minus'], does: t('deck.keys.grow') },
     { combos: ['alt+shift+f'], does: t('deck.files.title') },
     { combos: ['alt+shift+o'], does: t('deck.files.find') },
+    { combos: ['alt+shift+g'], does: t('deck.keys.about') },
     { combos: ['alt+shift+x'], does: t('term.tabs.closeAction') },
+  ];
+  const files = [
+    { combos: ['mod+p'], does: t('deck.keys.findFile') },
+    { combos: ['mod+f', 'mod+shift+f'], does: t('deck.keys.words') },
+    { combos: ['f7', 'shift+f7'], does: t('deck.keys.change') },
+    { combos: ['e', 'mod+s'], does: t('deck.keys.edit') },
+    { combos: ['f2', 'delete'], does: t('deck.keys.removes') },
+    { combos: ['mod+b'], does: t('deck.keys.list') },
+    { combos: ['alt+w'], does: t('deck.keys.closeTab') },
   ];
   const List = (list: { readonly rows: typeof rows }): JSX.Element => (
     <dl class={styles.keys}>
@@ -45,6 +55,8 @@ export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
       <List rows={rows} />
       <h3 class={styles.title}>{t('deck.keys.panes')}</h3>
       <List rows={panes} />
+      <h3 class={styles.title}>{t('deck.keys.files')}</h3>
+      <List rows={files} />
     </Sheet>
   );
 }

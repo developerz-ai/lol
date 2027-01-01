@@ -43,7 +43,7 @@ function frame(box: EventTarget | null = new EventTarget()) {
     window,
     parent,
     location: {
-      hash: '#siteKey=key&origin=https%3A%2F%2Fhub.example.com%3A8443&theme=dark&size=compact&language=en',
+      hash: '#siteKey=key&origin=https%3A%2F%2Fhub.example.com%3A8443&size=compact&language=en',
     },
     document: {
       createElement: () => script,

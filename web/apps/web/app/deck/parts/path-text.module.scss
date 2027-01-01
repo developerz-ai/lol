@@ -7,6 +7,11 @@
 
 .start {
   @include t.truncate;
+
+  // Of a short one there is none, and an empty box has a baseline of its own.
+  &:empty {
+    display: none;
+  }
 }
 
 // A few letters, never cut.

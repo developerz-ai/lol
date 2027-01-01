@@ -21,7 +21,12 @@ export type Place =
 /** A file or a folder that a path in a terminal leads to. */
 export interface FilesAt extends FoundPath {
   readonly line?: number | undefined;
+  /** Not its text: what is not as the last commit has it. */
+  readonly isChange?: boolean | undefined;
 }
+
+/** What stands beside the file that is read: the tree, what git sees changed, or lines somebody looks for. */
+export type FilesSide = 'tree' | 'changes' | 'search';
 
 /** What lies over a place; back closes it. */
 export type Sheet =
@@ -38,6 +43,8 @@ export type Sheet =
   | { readonly name: 'switch'; readonly pick?: 'terminal' | undefined }
   /** The sidebar, where there is no room for it beside the page. */
   | { readonly name: 'side' }
+  /** The other sidebar, where there is no room for it, or it is hidden. */
+  | { readonly name: 'about' }
   | { readonly name: 'keys' }
   /** What is in the folder of a terminal, as it was left there. */
   | {
@@ -50,6 +57,8 @@ export type Sheet =
       readonly at?: FilesAt | undefined;
       /** To find a file by its name: that field has the focus. */
       readonly find?: boolean | undefined;
+      /** Unset: as it was left. */
+      readonly side?: FilesSide | undefined;
     }
   /** A link to another site was pressed. `href`: of a web page. */
   | { readonly name: 'link'; readonly href: string };

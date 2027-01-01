@@ -1,78 +1,6 @@
-// relay.sh with a docker, a ufw and a curl that only note what they are asked.
+// relay.sh on a machine that only notes what it is asked: what it installs, says and takes away.
 import { expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
-const SCRIPT = join(import.meta.dir, 'relay.sh');
-const LINK = 'https://lol.example.com/deck#/join/203-0-113-7.sslip.io~pw~1';
-
-interface Machine {
-  /** Body of a stub, by program; `null`: the program is not there. */
-  readonly programs?: Readonly<Record<string, string | null>>;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly args?: readonly string[];
-}
-
-const DOCKER = `
-case "$1" in
-  exec) echo '${LINK}' ;;
-  inspect)
-    [ -e "$HOME/old" ] || exit 1
-    case "$3" in *.Image*) [ -e "$HOME/ran" ] && echo sha256:new || echo sha256:old ;; *) cat "$HOME/old" ;; esac ;;
-  image) echo 0 ;;
-  run) echo >"$HOME/ran"; for a; do [ "$last" = --env-file ] && sed 's/^/env /' "$a" >>"$HOME/log"; last=$a; done ;;
-esac`;
-
-const run = async ({ programs = {}, env = {}, args = [] }: Machine = {}, old?: string) => {
-  const home = mkdtempSync(join(tmpdir(), 'relay-sh-'));
-  try {
-    const bin = join(home, 'bin');
-    mkdirSync(join(home, 'tmp'));
-    mkdirSync(bin);
-    if (old !== undefined) writeFileSync(join(home, 'old'), old);
-    // Nothing of this machine's own but the plain tools the script is written for.
-    for (const tool of ['sh', 'sed', 'grep', 'head', 'tr', 'mktemp', 'mv', 'chmod']) {
-      const path = Bun.which(tool);
-      if (path !== null) writeFileSync(join(bin, tool), `#!/bin/sh\nexec ${path} "$@"\n`);
-    }
-    const stubs: Record<string, string | null> = {
-      id: 'echo 0',
-      uname: 'echo Linux',
-      sleep: ':',
-      curl: ':',
-      ss: ':',
-      // This machine's own IPv6 is none of a test's business.
-      cat: `[ "$*" = /proc/net/if_inet6 ] && exit 1; exec ${Bun.which('cat')} "$@"`,
-      // Nothing is deleted for real: what the script drops is only moved out of its way.
-      rm: 'mv "$2" "$HOME/gone"',
-      docker: DOCKER,
-      ...programs,
-    };
-    for (const [name, body] of Object.entries(stubs)) {
-      if (body === null) continue;
-      const note = `[ $# -eq 0 ] || echo "${name} $*" >>"$HOME/log"`;
-      writeFileSync(join(bin, name), `#!/bin/sh\n${note}\n${body}\n`);
-    }
-    for (const name of readdirSync(bin)) chmodSync(join(bin, name), 0o755);
-    writeFileSync(join(home, 'log'), '');
-    const child = Bun.spawn(['/bin/sh', SCRIPT, ...args], {
-      env: { PATH: bin, HOME: home, TMPDIR: join(home, 'tmp'), ...env },
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    const log = (await Bun.file(join(home, 'log')).text()).trim().split('\n');
-    return { out, err, code, log, left: readdirSync(join(home, 'tmp')) };
-  } finally {
-    rmSync(home, { recursive: true });
-  }
-};
+import { DOCKER, LINK, run } from './src/testing/machine';
 
 test('a port that is taken stops it before anything is changed, and says by whom', async () => {
   const nginx = `echo 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1,fd=6))'`;
@@ -89,6 +17,11 @@ test('a port that is taken stops it before anything is changed, and says by whom
   const container = `[ "$1" = ps ] && echo proxy; :`;
   const taken = await run({ programs: { docker: container } });
   expect(taken.err).toContain('port 80 is taken by the container proxy');
+  // Its own is no other one, nor is the one from before that a cut off update has left running.
+  for (const own of ['lol-relay', 'lol-relay-before']) {
+    const docker = DOCKER.replace('exec)', `ps) echo ${own} ;;\n  exec)`);
+    expect((await run({ programs: { docker } })).code).toBe(0);
+  }
   const unnamed = `echo 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:*'`;
   expect((await run({ programs: { ss: unnamed } })).err).toContain('taken by another program');
 });
@@ -119,38 +52,9 @@ test('installs, waits for https and prints the join link', async () => {
   expect(left).toEqual([]);
 });
 
-test('run again it updates in place: its own ports, the same settings', async () => {
-  const old =
-    'PATH=/usr/bin\nRELAY_HOST=old.example.com\nRELAY_NAME=ours\nRELAY_ACME_CA=https://a/dir\n';
-  const own = DOCKER.replace('exec)', 'ps) echo lol-relay ;;\n  exec)');
-  const { code, log, out } = await run(
-    { programs: { docker: own }, env: { RELAY_NAME: 'new name', RELAY_ACME_CA: '' } },
-    old,
-  );
-  expect(code).toBe(0);
-  const steps = log.filter((line) => /^docker (pull|rm|run)/.test(line)).map((l) => l.slice(0, 11));
-  expect(steps).toEqual(['docker pull', 'docker rm -', 'docker run ', 'docker rmi ']);
-  // A quarter of a gigabyte at each update, on a small server.
-  expect(log).toContain('docker rmi sha256:old');
-  expect(log.filter((line) => line.startsWith('env '))).toEqual([
-    'env RELAY_HOST=old.example.com',
-    'env RELAY_NAME=new name',
-  ]);
-  expect(out).toContain('kept from before: RELAY_HOST (to clear one: RELAY_HOST= in front of sh)');
-});
-
-test('an image that still has a tag is a way back, and stays', async () => {
-  // `docker rmi` by the id takes the only tag along, and with it the image.
-  const tagged = DOCKER.replace('echo 0', 'echo 1');
-  const { code, log } = await run({ programs: { docker: tagged } }, 'RELAY_NAME=ours\n');
-  expect(code).toBe(0);
-  expect(log).toContain('docker image inspect --format {{len .RepoTags}} sha256:old');
-  expect(log.some((line) => line.startsWith('docker rmi'))).toBe(false);
-});
-
 test('without Docker it is installed, and started when it does not run', async () => {
   const curl = `case "$*" in *get.docker.com*) cat >"$4" <<'S'
-printf '%s\\n' '#!/bin/sh' 'echo "docker $*" >>"$HOME/log"' '[ "$1" != info ] || [ -e "$HOME/up" ] || exit 1' '[ "$1" != exec ] || echo "${LINK}"' >"$HOME/bin/docker"
+printf '%s\n' '#!/bin/sh' 'echo "docker $*" >>"$HOME/log"' '[ "$1" != info ] || [ -e "$HOME/up" ] || exit 1' '[ "$1" != exec ] || echo "${LINK}"' >"$HOME/bin/docker"
 chmod 755 "$HOME/bin/docker"
 S
 ;; esac`;
@@ -165,7 +69,7 @@ S
 
 /** A ufw with these rules in it. */
 const ufw = (state: string, ...added: string[]) =>
-  `case "$1" in status) echo 'Status: ${state}' ;; show) printf '%s\\n' ${added.map((rule) => `"${rule}"`).join(' ')} ;; esac`;
+  `case "$1" in status) echo 'Status: ${state}' ;; show) printf '%s\n' ${added.map((rule) => `"${rule}"`).join(' ')} ;; esac`;
 
 test('ufw is opened only where it is on, and what is open already is left alone', async () => {
   const rules = async (programs: Record<string, string>, args: readonly string[] = []) => {
@@ -195,14 +99,14 @@ test('IPv6 is published where the machine has it', async () => {
 });
 
 test('without a certificate there is no link, but the reason and the log', async () => {
-  const docker = `[ "$1" = exec ] && echo 'no certificate for x: open the ports' >&2 && exit 1; :`;
-  const { code, out, err, log } = await run({ programs: { docker } });
+  const { code, out, err, log } = await run({ env: { NEW: 'waits' } });
   expect(code).toBe(1);
   expect(out).not.toContain('/join/');
-  expect(err).toContain('relay.sh: no certificate for x: open the ports');
+  expect(err).toContain('relay.sh: no certificate for x');
   expect(err).toContain('fix: it goes on trying by itself');
   expect(log).toContain('docker logs --tail 20 lol-relay');
-  const dead = await run({ programs: { docker: '[ "$1" != exec ]' } });
+  const silent = DOCKER.replace('exec)', 'exec) exit 1 ;;\n  never)');
+  const dead = await run({ programs: { docker: silent } });
   expect(dead.err).toContain('the relay does not start');
 }, 120_000); // it asks 90 times, twice: a process each
 
@@ -236,7 +140,7 @@ test('uninstall takes the container and leaves the data; nothing else is an opti
   const { code, out, log } = await run({ args: ['--uninstall'] });
   expect(code).toBe(0);
   expect(out).toContain('docker volume rm lol-relay');
-  expect(log).toEqual(['docker info', 'docker rm -f lol-relay']);
+  expect(log).toEqual(['docker info', 'docker rm -f lol-relay lol-relay-before']);
   expect((await run({ args: ['--purge'] })).err).toContain('unknown option --purge');
   expect((await run({ programs: { uname: 'echo Darwin' } })).err).toContain('runs on Linux');
 });

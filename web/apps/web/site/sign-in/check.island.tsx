@@ -30,9 +30,6 @@ const PATIENCE_MS = 30_000;
  */
 const SANDBOX = 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox';
 
-const themeNow = (): CheckAsked['theme'] =>
-  getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'light';
-
 export function mount(el: HTMLElement, props: CheckProps): () => void {
   const slot = el.querySelector<HTMLElement>('[data-at]');
   const button = el.querySelector('a');
@@ -75,7 +72,6 @@ export function mount(el: HTMLElement, props: CheckProps): () => void {
     const asked: CheckAsked = {
       siteKey: props.siteKey,
       origin: location.origin,
-      theme: themeNow(),
       size,
       language: document.documentElement.lang,
     };

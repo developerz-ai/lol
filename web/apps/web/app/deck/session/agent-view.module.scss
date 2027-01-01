@@ -15,16 +15,6 @@
   min-block-size: 0;
 }
 
-.rail {
-  @include t.rule(inline-start);
-
-  flex: none;
-  inline-size: t.rem(296px);
-  padding: t.space(5);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
 .strip {
   @include t.type(small);
   @include t.focus-ring($offset: calc(-1 * #{t.stroke(thick)}));

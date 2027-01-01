@@ -32,6 +32,11 @@ export interface RelayOptions {
   readonly proxies: number;
   /** The socket file `relay setup` talks to; without it nobody is set up from the console. */
   readonly console?: string;
+  /**
+   * Whether the update that has started this relay may still be taken back, and its data with it.
+   * Nobody gets in then: what they did would be gone, and who had left would be a member again.
+   */
+  readonly isOnTrial?: () => boolean;
   readonly fetch?: Fetch;
   readonly now?: () => Millis;
   readonly sleep?: (millis: number, signal: AbortSignal) => Promise<void>;
@@ -74,6 +79,7 @@ const front = (name: string, hub: string | null): Response => {
 export const startRelay = (options: RelayOptions): Relay => {
   const { store, hub } = options;
   const now = options.now ?? Date.now;
+  const isOnTrial = options.isOnTrial ?? (() => false);
   const log = options.log ?? (() => {});
   const brake = new Brake(now);
   const noise = new Brake(now, NOISE_PAUSE);
@@ -189,6 +195,7 @@ export const startRelay = (options: RelayOptions): Relay => {
   };
 
   const allows = (origin: string | null): boolean => hub === null || origin === hub;
+  const isShut = (): boolean => stopping || isOnTrial();
 
   const upload = async (request: Request, url: URL): Promise<Response> => {
     const origin = request.headers.get('origin');
@@ -204,6 +211,8 @@ export const startRelay = (options: RelayOptions): Relay => {
       return new Response(null, { status: 204, headers: preflight });
     }
     if (request.method !== 'POST') return new Response(null, { status: 405, headers });
+    // As for a socket. With no problem in it the page tries again, as when nobody answers.
+    if (isShut()) return new Response(null, { status: 503, headers });
     try {
       const token = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')?.[1];
       const { me } = await options.verifier.verify(token ?? '');
@@ -246,7 +255,7 @@ export const startRelay = (options: RelayOptions): Relay => {
       switch (url.pathname) {
         case '/ws': {
           if (!allows(request.headers.get('origin'))) return new Response(null, { status: 403 });
-          if (stopping) return new Response(null, { status: 503 });
+          if (isShut()) return new Response(null, { status: 503 });
           const address = addressOf(request, bun.requestIP(request)?.address);
           if (!mayOpen(address)) return new Response(null, { status: 429 });
           if (bun.upgrade(request, { data: { address } })) return undefined;
@@ -307,6 +316,7 @@ export const startRelay = (options: RelayOptions): Relay => {
       ? null
       : openConsole(options.console, {
           ssh: options.ssh,
+          isOnTrial,
           listed: () => store.listed(),
           member: (uid) => members.get(uid),
           async invite(uid) {

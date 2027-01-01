@@ -20,7 +20,7 @@ import styles from './files.module.scss';
 import type { Marks } from './marks';
 import { finder, type Hit, indexOf, readAsked } from './match';
 import type { Names } from './names';
-import { inFolder } from './tree';
+import { inFolder } from './paths';
 
 const PAGE = 8;
 
@@ -125,16 +125,16 @@ export function GoTo(props: {
 
   /** Why there is no row, in one line; nothing while the names are on their way. */
   const none = (): string => {
-    if (isEmpty()) return t('deck.files.pick');
+    if (isEmpty()) return t('tree.pick');
     const { names } = props;
     const why = names.why();
     if (why !== undefined) return wordsOf(why);
     if (names.index() === undefined) return '';
-    return names.isMore() ? t('deck.files.more') : t('deck.files.none');
+    return names.isMore() ? t('tree.more') : t('tree.none');
   };
   const wordsOf = ({ code, message }: Problem): string =>
     // An older relay does not know the question.
-    code === 'invalid' ? t('deck.files.noNames') : message;
+    code === 'invalid' ? t('tree.noNames') : message;
 
   return (
     <div class={styles.find}>

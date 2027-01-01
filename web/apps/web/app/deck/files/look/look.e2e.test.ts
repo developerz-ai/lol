@@ -5,6 +5,8 @@ import { startFake } from '../../../../../../packages/relay/dev/fake-relay';
 
 type Page = Parameters<Parameters<typeof e2eTest>[1]>[0]['page'];
 
+/** What opens the files window, in the strip over a terminal. */
+const FILES = `[...document.querySelectorAll('main button')].find((one) => one.innerText.trim() === 'Files')`;
 const LOOK = `document.querySelector('dialog section section')`;
 
 /** Whether a cell of a table says this and nothing else. */
@@ -57,8 +59,8 @@ const opened = async (page: Page, address: string) => {
   await run(`document.querySelector('h2 ~ div button').click()`);
   await until(`${links}.some((one) => !${old}.includes(one))`);
   await run(`location.hash = ${links}.find((one) => !${old}.includes(one))`);
-  await until(`document.querySelector('button[aria-label^="Files"]')`);
-  await run(`document.querySelector('button[aria-label^="Files"]').click()`);
+  await until(FILES);
+  await run(`${FILES}.click()`);
   await until(`document.querySelector('dialog nav [aria-expanded]')`);
   await press('assets');
   await until(

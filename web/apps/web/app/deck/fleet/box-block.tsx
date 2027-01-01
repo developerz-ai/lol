@@ -7,7 +7,7 @@ import type { Box } from '@web/protocol';
 import { createMemo, createUniqueId, For, Match, onSettled, Show, Switch } from 'solid-js';
 import { Alerts } from '../box/alerts';
 import { stepWord } from '../box/steps';
-import { FoldArrow, Folded } from '../nav/fold';
+import { FoldArrow, Folded, NoArrow } from '../nav/fold';
 import { useNav } from '../nav/nav';
 import { useOpener } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
@@ -49,8 +49,10 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
         <li class={[styles.block, { [styles.shut ?? '']: isShut() }] as string[]}>
           <div class={styles.box}>
             <div class={styles.head}>
-              <Show when={!roomy() && sessions().length > 0}>
-                <FoldArrow id={props.id} controls={tasksId} />
+              <Show when={!roomy()}>
+                <Show when={sessions().length > 0} fallback={<NoArrow />}>
+                  <FoldArrow id={props.id} controls={tasksId} />
+                </Show>
               </Show>
               <h2 class={styles.name}>
                 <a class={styles.link} href={linkOf({ at: 'box', box: props.id })}>

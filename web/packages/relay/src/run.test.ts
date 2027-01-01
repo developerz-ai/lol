@@ -13,6 +13,7 @@ const make = (name: string, config: Partial<RunParts['config']> = {}) => {
   const did: string[] = [];
   const host = Promise.withResolvers<string>();
   let front: FrontOptions | null = null;
+  let isOnTrial = (): boolean => false;
   const parts: RunParts = {
     config: {
       origin: null,
@@ -29,7 +30,8 @@ const make = (name: string, config: Partial<RunParts['config']> = {}) => {
       version: 'v',
       ...config,
     },
-    openRelay: (origin) => {
+    openRelay: (origin, isIt) => {
+      isOnTrial = isIt;
       did.push(`relay ${origin}`);
       return {
         port: 1,
@@ -50,7 +52,7 @@ const make = (name: string, config: Partial<RunParts['config']> = {}) => {
     log: () => {},
   };
   const link = () => (existsSync(parts.joinFile) ? readFileSync(parts.joinFile, 'utf8') : null);
-  return { parts, did, host, link, front: () => front };
+  return { parts, did, host, link, front: () => front, trial: () => isOnTrial() };
 };
 
 const ALL = '203-0-113-7.sslip.io 203-0-113-7.nip.io 203.0.113.7';
@@ -94,4 +96,46 @@ test('a certificate that comes while it stops opens nothing', async () => {
   await Promise.all([stopped, running.ready]);
   expect(did).toEqual([`front ${ALL}`, 'front stops']);
   expect(link()).toBeNull();
+});
+
+test('nobody gets in while the update may be taken back, and the copy of the next one is not touched', async () => {
+  const { parts, trial } = make('trial', { tls: false, origin: 'https://r.example.com' });
+  const kept = join(parts.config.data, 'relay.db.before');
+  writeFileSync(kept, 'the data before this update');
+  const running = await run({ ...parts, provenMs: 150 });
+  expect(trial()).toBe(true);
+  // relay.sh is content with it, and is run again soon after, for the next version.
+  rmSync(kept);
+  expect(trial()).toBe(false);
+  writeFileSync(kept, 'the data before the next update');
+  expect(trial()).toBe(false);
+  await Bun.sleep(250);
+  expect(readFileSync(kept, 'utf8')).toBe('the data before the next update');
+  await running.stop();
+
+  // Where no update has started it, it is open, whatever comes.
+  rmSync(kept);
+  const plain = await run({ ...parts, provenMs: 10 });
+  expect(trial()).toBe(false);
+  writeFileSync(kept, 'the data before an update');
+  await Bun.sleep(40);
+  expect([trial(), existsSync(kept)]).toEqual([false, true]);
+  await plain.stop();
+});
+
+test('the copy an update has made is the way back until this relay has run for a while, not longer', async () => {
+  const { parts } = make('kept', { tls: false, origin: 'https://r.example.com' });
+  const kept = join(parts.config.data, 'relay.db.before');
+  writeFileSync(kept, 'the data before an update');
+  // It has its link, and falls over soon after, again and again.
+  for (let start = 0; start < 3; start += 1) {
+    const running = await run({ ...parts, provenMs: 40 });
+    await running.ready;
+    await running.stop();
+  }
+  await Bun.sleep(60);
+  expect(existsSync(kept)).toBe(true);
+  const running = await run({ ...parts, provenMs: 10 });
+  while (existsSync(kept)) await Bun.sleep(5);
+  await running.stop();
 });

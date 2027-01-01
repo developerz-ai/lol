@@ -10,6 +10,7 @@ import {
   unsubscribeFromPush,
 } from '@ultimat3/pwa/client';
 import { browserClient } from '../../../shared/browser-client';
+import { isApp } from './install';
 
 export type PushState =
   | 'on'
@@ -79,7 +80,7 @@ export const devicePush = (page: PushPage): DevicePush => {
 export const pushPage = (): PushPage => ({
   host: browserPushHost(),
   userAgent: navigator.userAgent,
-  standalone: matchMedia('(display-mode: standalone)').matches,
+  standalone: isApp(),
   registration: async () => navigator.serviceWorker.getRegistration(),
   save: (subscription) => browserClient.pushOn(subscription),
   remove: (subscription) => browserClient.pushOff(subscription),

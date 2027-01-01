@@ -8,16 +8,25 @@
     > [role='menu'] {
       min-inline-size: t.rem(200px);
       max-inline-size: calc(100vw - #{t.space(4)});
+      box-shadow: t.shadow(lg);
     }
 
     [role='menuitem'] {
       @include t.type(body);
 
-      min-block-size: t.space(8);
+      min-block-size: t.rem(30px);
       padding-block: 0;
+      padding-inline: t.space(2);
+      // Around it the ring would lie on the row above and on the edge of the menu.
+      outline-offset: calc(-1 * #{t.stroke(thick)});
 
-      &:focus {
-        background: t.role('fg', 0.08);
+      &:disabled {
+        color: t.role('fg-muted', 0.7);
+      }
+
+      // By the mouse or by the arrows, it is the same row.
+      &:is(:hover, :focus):not(:disabled) {
+        background: t.role('fg', 0.09);
       }
 
       @media (pointer: coarse) {
