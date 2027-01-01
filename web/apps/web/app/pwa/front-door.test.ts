@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { probeImage } from '@ultimat3/core';
 import type { Route } from '@ultimat3/http';
 import { generateServiceWorker, generateWebManifest } from '@ultimat3/pwa';
+import { documentBaseline, renderHead } from '@ultimat3/render';
 import { expect, unitTest } from '@ultimat3/testing';
 import { config } from '../../../../app.config';
 import { useDatabase } from '../../test/database';
@@ -27,12 +28,14 @@ const { source } = generateServiceWorker(
   'build',
 );
 
-const page = (path: string, body: string): Route => ({
+const page = (path: string, body: string, type = 'text/plain'): Route => ({
   method: 'GET',
   path,
   meta: { name: path, auth: 'public' },
   handler: () =>
-    new Response(body, { headers: { etag: '"old"', 'content-length': `${body.length}` } }),
+    new Response(body, {
+      headers: { etag: '"old"', 'content-length': `${body.length}`, 'content-type': type },
+    }),
 });
 
 const request = send([page('/', 'landing'), page('/deck', 'deck'), page('/sw.js', source)], {
@@ -105,6 +108,22 @@ unitTest('the deck goes up under the clock of an iPhone, and no other page', asy
   const tag = '<head><meta name="apple-mobile-web-app-status-bar-style"';
   expect(await (await request('/deck')).text()).toContain(tag);
   expect(await (await request('/offline')).text()).not.toContain('status-bar');
+});
+
+unitTest('no page is white, also where its stylesheet does not come', async () => {
+  // As the framework writes it: on a phone that is set to light the browser's own ground is white.
+  const head = renderHead(documentBaseline());
+  expect(head).toContain('<meta name="color-scheme" content="light dark">');
+  const paths = ['/', '/deck', '/offline', '/sign-in', '/deck/files/look'];
+  const request = send(
+    paths.map((path) => page(path, `<!doctype html><html><head>${head}</head>`, 'text/html')),
+    { middleware: [frontDoor(() => 'none')] },
+  );
+  for (const path of paths) {
+    const answer = await request(path);
+    expect(await answer.text()).toContain('<meta name="color-scheme" content="dark">');
+    expect(answer.headers.get('etag')).not.toBe('"old"');
+  }
 });
 
 unitTest('the script that is the deck is asked for with the page', async () => {

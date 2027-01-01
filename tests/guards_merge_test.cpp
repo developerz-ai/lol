@@ -124,7 +124,10 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
              {"GH_REPO=o/r gh pr merge 7", "<a checkout of o/r>"},
              {"gh pr merge https://github.com/o/r/pull/7/files -s", "<a checkout of o/r>"},
              {"gh pr merge https://git.corp.test/o/r/pull/7", "<a checkout of git.corp.test/o/r>"},
+             {"gh pr merge -R o/x https://github.com/o/r/pull/7", "<a checkout of o/r>"},
              {"gh api -X PUT repos/o/r/pulls/7/merge", "<a checkout of o/r>"},
+             {"gh api -X PUT https://api.github.com/repos/o/r/pulls/7/merge",
+              "<a checkout of o/r>"},
              {"gh api -X PUT /repos/o/r/pulls/7/merge -f merge_method=squash",
               "<a checkout of o/r>"},
              {"gh pr list -q '.[].number' | xargs -n1 gh -R o/r pr merge", "<a checkout of o/r>"},
@@ -136,7 +139,14 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
         CHECK(why.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
         CHECK(why.contains("only the user merges past"));
     }
-    for (const std::string_view line : {"gh pr merge 7", "cd src && gh pr merge 7"}) {
+    for (const std::string_view line :
+         {"gh pr merge 7",
+          "cd src && gh pr merge 7",
+          // What is written into the commit says nothing of where it goes.
+          "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
+          "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'",
+          "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge' -f "
+          "commit_message=https://github.com/o/other/pull/3"}) {
         CAPTURE(line);
         const auto why = said(line);
         CHECK(why.contains("pr_write {action: \"merge\", pr: 7},"));

@@ -15,6 +15,7 @@ import { useDeck } from '../store/context';
 import { useActions } from './actions';
 import {
   type As,
+  type Draft,
   lineOf,
   readDraft,
   situationOf,
@@ -139,24 +140,27 @@ export function Composer(props: ComposerProps): JSX.Element {
   });
 
   let isGone = false;
-  const typed = (): string => (isGone ? readDraft(stored, id).text : (field?.value ?? ''));
+  const typed = (): string => field?.value ?? '';
   const leaveApart = (lines: readonly string[]): void => {
     unsaid = lines;
     setApart(lines);
   };
   /** Those that were refused go before what was typed since: that is the reader's. */
   const ended = (refused: readonly string[]): void => {
-    const since = typed();
+    // Of one who is gone: as it was left, maybe by another who was here after them.
+    const since: Draft = isGone ? readDraft(stored, id) : { text: typed(), as: chosen() };
+    if (isGone) unsaid = unsaid.filter((line) => since.sent?.includes(line));
     if (refused.length === 0) {
       // What is written since keeps what was chosen for it.
-      const next = since === '' ? undefined : chosen();
+      const next = since.text === '' ? undefined : since.as;
       setChosen(next);
-      keep(since, next);
+      keep(since.text, next);
       return;
     }
-    const next = together([...refused, since]);
+    const next = together([...refused, since.text]);
     leaveApart([...unsaid, ...next.apart]);
     type(next.text);
+    keep(next.text, since.as);
   };
   const leave = fieldOf(id, ended);
   onCleanup(() => {

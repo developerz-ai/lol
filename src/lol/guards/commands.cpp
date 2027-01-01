@@ -383,10 +383,36 @@ std::vector<std::string> graphql_sent(std::span<const std::string> args, std::st
     return out;
 }
 
-// The PR that a `gh` line merges, by its words behind `gh`: "7", or "" when only the shell or the
-// branch says which. nullopt: it merges none. `input`: the here-document it reads.
-std::optional<std::string_view> merged_by(std::span<const std::string> args,
-                                          std::string_view input) {
+// The repository in a PR's address, `https://github.com/o/r/pull/7` or `repos/o/r/pulls/7/merge`;
+// with its host where that is another one. Empty: none, or gh fills it in.
+std::string_view repo_in(std::string_view arg) {
+    static constexpr std::array<std::string_view, 2> kHubs{"github.com/", "api.github.com/repos/"};
+    constexpr std::string_view kRepos = "repos/";
+    if (const auto scheme = arg.find("://"); scheme != arg.npos) {
+        arg.remove_prefix(scheme + 3);
+        arg = arg.substr(0, std::min(arg.find("/pull/"), arg.find("/pulls/")));
+        for (const auto hub : kHubs) {
+            arg.remove_prefix(arg.starts_with(hub) ? hub.size() : 0);
+        }
+    } else {
+        arg.remove_prefix(arg.starts_with('/') ? 1 : 0);
+        const auto end = arg.find("/pulls/");
+        arg = arg.starts_with(kRepos) && end != arg.npos
+                  ? arg.substr(kRepos.size(), end - kRepos.size())
+                  : std::string_view();
+    }
+    return arg.contains('{') || arg.contains('$') ? std::string_view() : arg;
+}
+
+// What a `gh` line merges.
+struct Merged {
+    std::string_view pr{};   // "7", or "" when only the shell or the branch says which
+    std::string_view repo{}; // as its address has it, `o/r`; "": it names none
+};
+
+// What a `gh` line merges, by its words behind `gh`. nullopt: nothing. `input`: the here-document
+// it reads.
+std::optional<Merged> merged_by(std::span<const std::string> args, std::string_view input) {
     const auto digits = [](std::string_view text) {
         text.remove_prefix(text.starts_with('#') ? 1 : 0);
         text = text.substr(0, text.find('/'));
@@ -420,7 +446,8 @@ std::optional<std::string_view> merged_by(std::span<const std::string> args,
         }
         const auto which = named.size() > 2 ? named[2] : std::string_view();
         const auto url = which.find("/pull/");
-        return digits(url == std::string_view::npos ? which : which.substr(url + 6));
+        return Merged{.pr = digits(url == std::string_view::npos ? which : which.substr(url + 6)),
+                      .repo = repo_in(which)};
     }
     if (named.empty() || named[0] != "api") {
         return std::nullopt;
@@ -441,9 +468,8 @@ std::optional<std::string_view> merged_by(std::span<const std::string> args,
         });
     };
     if (std::ranges::contains(named, "graphql")) {
-        return std::ranges::any_of(graphql_sent(args, input), mutates)
-                   ? std::optional(std::string_view())
-                   : std::nullopt;
+        return std::ranges::any_of(graphql_sent(args, input), mutates) ? std::optional(Merged{})
+                                                                       : std::nullopt;
     }
     std::string method;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -462,7 +488,8 @@ std::optional<std::string_view> merged_by(std::span<const std::string> args,
         const auto path = arg.substr(0, arg.find('?'));
         const auto at = path.find("pulls/");
         if (method == "PUT" && at != std::string_view::npos && path.ends_with("/merge")) {
-            return digits(path.substr(at + 6)); // a GET asks whether it is merged
+            // A GET asks whether it is merged.
+            return Merged{.pr = digits(path.substr(at + 6)), .repo = repo_in(path)};
         }
     }
     return std::nullopt;
@@ -489,32 +516,18 @@ Redirect use_pr_write(std::string_view pr, std::string_view dir, const Where& wh
                           scratch))};
 }
 
-// The repository in a PR's address, `https://github.com/o/r/pull/7` or `repos/o/r/pulls/7/merge`;
-// with its host where that is another one. Empty: none, or gh fills it in.
-std::string_view repo_in(std::string_view arg) {
-    constexpr std::string_view kHub = "github.com/";
-    constexpr std::string_view kRepos = "repos/";
-    if (const auto scheme = arg.find("://"); scheme != arg.npos) {
-        arg.remove_prefix(scheme + 3);
-        arg = arg.substr(0, std::min(arg.find("/pull/"), arg.find("/pulls/")));
-        arg.remove_prefix(arg.starts_with(kHub) ? kHub.size() : 0);
-    } else {
-        arg.remove_prefix(arg.starts_with('/') ? 1 : 0);
-        const auto end = arg.find("/pulls/");
-        arg = arg.starts_with(kRepos) && end != arg.npos
-                  ? arg.substr(kRepos.size(), end - kRepos.size())
-                  : std::string_view();
-    }
-    return arg.contains('{') || arg.contains('$') ? std::string_view() : arg;
-}
-
 // The checkout of another repository that a `gh` line with the words `args` goes to, by the
-// repository it names or by the `cd` in front of it. Empty: to none that is known.
-std::string other_checkout(std::span<const std::string> before,
+// repository in the PR's address (`repo`), the one it names or the `cd` in front of it. Empty: to
+// none that is known.
+std::string other_checkout(std::string_view repo,
+                           std::span<const std::string> before,
                            std::span<const std::string> args,
                            std::span<const Where> places,
                            const std::filesystem::path& home) {
-    const auto of = [](std::string_view repo) { return std::format("<a checkout of {}>", repo); };
+    const auto of = [](std::string_view name) { return std::format("<a checkout of {}>", name); };
+    if (!repo.empty()) {
+        return of(repo);
+    }
     constexpr std::string_view kRepo = "GH_REPO=";
     for (const std::string_view word : before) {
         if (word.starts_with(kRepo)) {
@@ -528,9 +541,6 @@ std::string other_checkout(std::span<const std::string> before,
         }
         if (arg.starts_with("--repo=")) {
             return of(arg.substr(arg.find('=') + 1));
-        }
-        if (const auto repo = repo_in(arg); !repo.empty()) {
-            return of(repo);
         }
     }
     std::error_code ec;
@@ -592,12 +602,14 @@ std::optional<Redirect> check_merge(const Parsed& parsed,
     if (basename(w[i]) == "gh") {
         const auto* const input = here_document(parsed, at);
         const auto args = std::span(w).subspan(i + 1);
-        const auto pr = merged_by(args, input == nullptr ? std::string_view() : lines_of(*input));
-        return pr ? std::optional(use_pr_write(
-                        *pr,
-                        other_checkout(std::span(w).first(i), args, places, start.repo_root),
-                        start))
-                  : std::nullopt;
+        const auto merged =
+            merged_by(args, input == nullptr ? std::string_view() : lines_of(*input));
+        if (!merged) {
+            return std::nullopt;
+        }
+        const auto dir =
+            other_checkout(merged->repo, std::span(w).first(i), args, places, start.repo_root);
+        return use_pr_write(merged->pr, dir, start);
     }
     for (const auto k : started_by(w, i)) {
         if (auto r = check_merge(parsed, at, places, start, std::min(k, w.size()))) {

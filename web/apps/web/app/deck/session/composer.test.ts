@@ -332,6 +332,55 @@ describeStage('task-done', (it) => {
     await it.press('Send');
     expect(last()).toEqual({ session: 'home/3', text: 'why?' });
   });
+
+  test('an answer that comes when nobody is there changes nothing that was done since', async () => {
+    let answer = (arrives: boolean): void => void arrives;
+    /** Sent, and something else is written before one goes and comes back. */
+    const sends = async (line: string, since: string): Promise<void> => {
+      const no = it.stage().refuse({ code: 'offline', message: 'Not now.' });
+      it.stage().answer(
+        'session.say',
+        () =>
+          new Promise((done, fail) => {
+            answer = (arrives) => (arrives ? done(null) : fail(no));
+          }),
+      );
+      await it.type(FIELD, line);
+      await it.press('Send');
+      await it.type(FIELD, since);
+      await leaves();
+      await comes();
+    };
+    const leaves = async (): Promise<void> => {
+      it.stage().nav.go({ at: 'fleet' });
+      await it.until(() => it.page().find(FIELD) === null);
+    };
+    const comes = async (): Promise<void> => {
+      it.stage().nav.go({ at: 'session', session: 'home/3' });
+      await it.until(() => it.page().find(FIELD) !== null);
+    };
+    // The one who hears of it is another than the one who wrote since.
+    for (const [arrives, left] of [
+      [true, { text: 'why?', as: 'message' }],
+      [false, { text: 'why?', as: 'message', sent: ['/goal fix it'] }],
+    ] as const) {
+      await it.press('Goal');
+      await sends('fix it', 'why?');
+      await it.press('Message');
+      await leaves();
+      answer(arrives);
+      await it.settle();
+      expect(kept()).toBe(JSON.stringify(left));
+      await comes();
+    }
+    // The line over the field, which is taken away while the next is on its way.
+    await sends('and the docs', 'later');
+    await it.press('Remove /goal fix it');
+    await leaves();
+    answer(true);
+    await it.settle();
+    expect(kept()).toBe(JSON.stringify({ text: 'later', as: 'message' }));
+  });
 });
 
 describeStage('task-ended', (it) => {

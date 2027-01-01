@@ -59,8 +59,8 @@ ScriptedModel::Turn merges(std::string id) {
     return {Call{std::move(id), "pr_write", R"({"action":"merge","pr":12})"}};
 }
 
-std::string gh_calls(const LolWorld& world) {
-    std::ifstream in(world.home() / "gh-calls");
+std::string gh_calls(const LolWorld& world, std::string_view file = "gh-calls") {
+    std::ifstream in(world.home() / file);
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
@@ -78,11 +78,13 @@ void with_green_pr_in(LolWorld& world, const FixtureRepo& other) {
     const auto bin = world.home() / "gh-bin";
     std::filesystem::rename(bin / "gh", bin / "gh-here");
     std::ofstream(bin / "gh") << std::format(
-        "#!/bin/sh\n[ \"$(pwd -P)\" = '{}' ] || exec '{}' \"$@\"\necho \"$*\" >> '{}'\n"
-        "case \"$*\" in\n*graphql*number=12*) cat '{}' ;;\n*compare/*) echo 0 ;;\n"
+        "#!/bin/sh\n[ \"$(pwd -P)\" = '{0}' ] || exec '{1}' \"$@\"\necho \"$*\" >> '{2}'\n"
+        "case \"$*\" in\n*graphql*number=12*) cat '{3}' ;;\n*compare/*) echo 0 ;;\n"
         "'pr merge '*) ;;\n"
-        "'pr view '*) echo '{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"def\"}},\"url\":"
-        "\"https://github.com/acme/other/pull/12\"}}' ;;\n*) exit 1 ;;\nesac\n",
+        "'pr view '*) if grep -q '^pr merge ' '{2}'; then echo '{{\"state\":\"MERGED\","
+        "\"mergeCommit\":{{\"oid\":\"def\"}},\"url\":\"https://github.com/acme/other/pull/12\"}}'; "
+        "else echo '{{\"state\":\"OPEN\",\"mergeCommit\":null,\"url\":"
+        "\"https://github.com/acme/other/pull/12\"}}'; fi ;;\n*) exit 1 ;;\nesac\n",
         dir,
         (bin / "gh-here").string(),
         (world.home() / "gh-calls-there").string(),
@@ -174,8 +176,7 @@ TEST_CASE("e2e: a goal over two repositories lands the green PR of the other one
     REQUIRE(ran.has_value());
     INFO(show(*ran) << model.misses_text());
     CHECK(ran->exit.code == 0);
-    std::ifstream in(world.home() / "gh-calls-there");
-    const std::string there{std::istreambuf_iterator<char>(in), {}};
+    const auto there = gh_calls(world, "gh-calls-there");
     INFO(there);
     CHECK(there.contains("pr merge 12 --squash --match-head-commit "));
     CHECK_FALSE(gh_calls(world).contains("pr merge"));
@@ -211,6 +212,7 @@ TEST_CASE("e2e: started above the repositories, lol lands a PR of one of them", 
     INFO(show(*ran) << model.misses_text());
     CHECK(ran->exit.code == 0);
     CHECK((*provider)->posts_with("is in no git repository: name the checkout") > 0);
+    CHECK(gh_calls(world, "gh-calls-there").contains("pr merge 12 --squash --match-head-commit "));
     CHECK((*provider)->posts_with("PR #12 merged: merge sha def") > 0);
     CHECK_FALSE(gh_calls(world).contains("pr merge"));
     CHECK(ran->out.contains(R"("prs":[{"number":12,"state":"merged","repo":"acme/other")"));
