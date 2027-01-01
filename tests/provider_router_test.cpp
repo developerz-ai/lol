@@ -297,7 +297,7 @@ TEST_CASE("router: one answer to the user's line goes for every agent on the mod
             routers.back().stream(hello(), sinks.emplace_back()),
             [&](const std::exception_ptr& failed, const std::expected<Message, Error>& reply) {
                 CHECK_FALSE(failed);
-                answered += reply.has_value() ? 1 : 0;
+                answered += reply.has_value() ? std::size_t{1} : 0;
             });
     }
     io.run();
