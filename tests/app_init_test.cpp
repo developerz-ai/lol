@@ -1123,12 +1123,13 @@ TEST_CASE("app: two lols that save at once take turns, and keep each other's pro
     const auto theirs = provider("mar", "https://mar.example", "k-theirs");
     r.configured({});
     r.router.keys = {"good-key"};
+    std::atomic<bool> saved = false;
     std::atomic<bool> over = false;
     std::thread mine;
     {
         const auto turn = lol::app::lock_dir(r.dir.path()); // another lol is at it
         mine = std::thread([&] {
-            (void)r.connect("router.example.com", "work");
+            saved = r.connect("router.example.com", "work").has_value();
             over = true;
         });
         for (int i = 0; i < 30 && !over; ++i) {
@@ -1138,6 +1139,7 @@ TEST_CASE("app: two lols that save at once take turns, and keep each other's pro
         r.configured({theirs});
     }
     mine.join();
+    CHECK(saved);
     CHECK(r.saved() ==
           std::vector{theirs, provider("work.router", std::string{kRouter}, "good-key")});
 }
