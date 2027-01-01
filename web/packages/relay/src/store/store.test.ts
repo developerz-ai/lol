@@ -330,6 +330,9 @@ test('a backup takes the place of the one before, and of nothing else', () => {
     expect(() => backup(path, wrong)).toThrow('X_LOL_RELAY_COPY');
   }
   expect([theirs, other].map((file) => readFileSync(file))).toEqual(whole);
+  writeFileSync(join(home, 'daily-new.db-wal'), 'mine');
+  expect(() => backup(path, join(home, 'daily-new.db'))).toThrow('daily-new.db-wal is there');
+  expect(readFileSync(join(home, 'daily-new.db-wal'), 'utf8')).toBe('mine');
   // What only has such a name is not its to delete.
   mkdirSync(`${copy}.half-abc123`);
   writeFileSync(`${copy}.half-abc123/notes`, 'mine');
@@ -340,7 +343,7 @@ test('a backup takes the place of the one before, and of nothing else', () => {
   store.close();
   // Looking into another relay's leaves what SQLite keeps beside one in use.
   const ours = readdirSync(home).filter((name) => /^daily(?!-other.db-)/.test(name));
-  expect(ours).toHaveLength(7);
+  expect(ours).toHaveLength(8);
 });
 
 test('after an update that did not work the relay from before finds what it can read', () => {
@@ -395,9 +398,12 @@ test('half a copy never goes over data that is whole', () => {
   after.close();
   mkdirSync(`${path}.before.half-abc123`);
   writeFileSync(`${path}.before.half-abc123/copy.db`, 'SQLite format 3');
+  mkdirSync(`${path}.before.half-theirs`);
+  writeFileSync(`${path}.before.half-theirs/notes`, 'mine');
   keep(path);
   expect(readdirSync(home).filter((name) => name.startsWith('half.db.'))).toEqual([
     'half.db.before',
+    'half.db.before.half-theirs',
   ]);
 });
 

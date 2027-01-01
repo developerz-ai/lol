@@ -213,12 +213,15 @@ const relayOf = (path: string): string | null =>
         .get(PROBE)?.seal ?? null,
   );
 
+/** What SQLite keeps beside a database in use. */
+const besides = (path: string): readonly string[] => [`${path}-wal`, `${path}-shm`];
+
 /**
  * A database takes the name of another. What that one has written and not yet put into its file
  * goes with it: over the new one it would break it.
  */
 const takePlace = (from: string, of: string): void => {
-  for (const rest of ['-wal', '-shm']) rmSync(of + rest, { force: true });
+  for (const rest of besides(of)) rmSync(rest, { force: true });
   renameSync(from, of);
 };
 
@@ -230,10 +233,12 @@ const halfOf = (path: string): string => `${path}.half-`;
 const forgetHalves = (path: string): void => {
   const half = basename(halfOf(path));
   for (const name of readdirSync(dirname(path))) {
-    // As `mkdtemp` ends them.
-    if (name.startsWith(half) && name.length === half.length + 6) {
-      rmSync(join(dirname(path), name), { recursive: true, force: true });
-    }
+    // As `mkdtemp` ends them, with nothing in it but such a copy.
+    if (!name.startsWith(half) || name.length !== half.length + 6) continue;
+    const at = join(dirname(path), name);
+    const isOurs =
+      statSync(at).isDirectory() && readdirSync(at).every((one) => /^copy\.db/.test(one));
+    if (isOurs) rmSync(at, { recursive: true, force: true });
   }
 };
 
@@ -246,7 +251,9 @@ export const backup = (from: string, to: string): void => {
     const relay = relayOf(to);
     return relay !== null && relay === relayOf(from) && realpathSync(to) !== realpathSync(from);
   };
-  if (existsSync(to) && !isCopy()) throw new NoCopy({ path: to });
+  // What stands beside a copy is the copy's; without one it is somebody else's.
+  const others = existsSync(to) ? [to].filter(() => !isCopy()) : besides(to).filter(existsSync);
+  if (others[0] !== undefined) throw new NoCopy({ path: others[0] });
   const half = mkdtempSync(halfOf(to));
   try {
     const whole = join(half, 'copy.db');

@@ -27,14 +27,23 @@ constexpr int kLookEvery = 5; // polls: a look at who runs costs more than a sig
 std::set<pid_t> left_of(std::vector<pid_t>& leaders) {
     std::set<pid_t> groups;
     std::set<pid_t> led; // the numbers of their groups and sessions
-    for (const auto& [pid, process] : os::led_by(leaders)) {
-        // Never lol's own group (0) or every process (1).
-        if (process.pgrp > 1 && ::kill(-process.pgrp, 0) == 0) {
-            groups.insert(process.pgrp);
-            led.insert({process.pgrp, process.session});
+    const auto look = [&] {
+        for (const auto& [pid, process] : os::led_by(leaders)) {
+            // Never lol's own group (0) or every process (1).
+            if (process.pgrp > 1 && ::kill(-process.pgrp, 0) == 0) {
+                groups.insert(process.pgrp);
+                led.insert({process.pgrp, process.session});
+            }
         }
+    };
+    const auto is_over = [&led](pid_t leader) { return !led.contains(leader); };
+    look();
+    // One that starts another after the list of all was read, and ends before its own line is,
+    // hides both: whoever is not seen is looked for once more.
+    if (std::ranges::any_of(leaders, is_over)) {
+        look();
     }
-    std::erase_if(leaders, [&led](pid_t leader) { return !led.contains(leader); });
+    std::erase_if(leaders, is_over);
     return groups;
 }
 
