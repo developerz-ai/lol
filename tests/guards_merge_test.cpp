@@ -143,10 +143,9 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
          {"gh pr merge 7",
           "cd src && gh pr merge 7",
           // What is written into the commit says nothing of where it goes.
+          "gh api -XPUT repos/{owner}/{repo}/pulls/7/merge -f m=https://github.com/o/r/pull/3",
           "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
-          "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'",
-          "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge' -f "
-          "commit_message=https://github.com/o/other/pull/3"}) {
+          "gh pr merge 7 -t 'As https://github.com/o/other/pull/3'"}) {
         CAPTURE(line);
         const auto why = said(line);
         CHECK(why.contains("pr_write {action: \"merge\", pr: 7},"));
