@@ -87,6 +87,12 @@ readelf -lW "$bin" | grep -Eq 'GNU_STACK.* 0x800000 ' || {
     echo "build-musl: $bin gives its threads another stack size than 8 MiB" >&2
     exit 1
 }
+# musl's own only ever says ENOSYS, and the tests, on glibc, cannot see it: v1.17.0 and before never
+# lowered the priority of its daily maintenance (os/process_linux.cpp asks the kernel).
+if nm "$bin" | grep -qw sched_setscheduler; then
+    echo "build-musl: $bin calls musl's sched_setscheduler, which always fails: use syscall()" >&2
+    exit 1
+fi
 # The symbols, kept beside (release.yml keeps them as a workflow artifact): a crash report's
 # addresses map back to functions through the build id, while the shipped binary stays stripped.
 objcopy --only-keep-debug "$bin" "$bin.debug"

@@ -192,6 +192,15 @@ target_link_libraries(lol_kernels
 
 add_library(lol_core STATIC ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_link_libraries(lol_core PUBLIC lol_kernels) # its objects go into the archive, its usage to all
+# What waits for a person, the disk, a server or gh is compiled for size in a release: 1.84 MiB less,
+# for 0.8 % more instructions in a run of one answer. The rest keeps -O2: a turn, a streamed chunk, the
+# screen and what reads files of any size run there. GCC only: with Clang (macOS) it is not measured.
+set(LOL_COLD "/src/lol/(cli\\.cpp|app/|store/|update/|tools/(forge|mcp)/)")
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(LOL_COLD_SOURCES ${LOL_CORE_SOURCES})
+  list(FILTER LOL_COLD_SOURCES INCLUDE REGEX "${LOL_COLD}")
+  set_source_files_properties(${LOL_COLD_SOURCES} PROPERTIES COMPILE_OPTIONS -Os)
+endif()
 # The generated headers with no compile (bin/check's tidy stage builds embedded.hpp alone). Ninja
 # makes a custom command wait for what every target that uses it depends on: with lol_core as the
 # only one, that is each lol_kernels object.
@@ -228,6 +237,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   else()
     target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
   endif()
+endif()
+if(LOL_COLD_SOURCES)
+  # The -O2 objects come first on the link line, before the archive that has them all: of a template's
+  # copies (std::string::push_back) the linker keeps the first, and GCC inlines no -Os copy into -O2
+  # code. With app's copies first, one answer took 6 % more instructions and six subagents 7 %, not 1 %.
+  target_link_libraries(lol PRIVATE
+    $<FILTER:$<TARGET_OBJECTS:lol_kernels>$<SEMICOLON>$<TARGET_OBJECTS:lol_core>,EXCLUDE,${LOL_COLD}>)
 endif()
 
 # Kernel throughput bench (bench/kernels.cpp): run by bench/run.sh and CI (release); built in every
