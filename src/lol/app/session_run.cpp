@@ -815,10 +815,25 @@ std::string Session::scrubbed_line(std::string_view text, std::size_t max) const
     return std::string{agent::first_line(scrubber_->scrub(text), max)};
 }
 
+// Work that could end as a merged pull request ends as a push here. The model knows; whoever goes
+// away for the night hears it now, while a login still changes it.
+void Session::tell_no_prs(bool judged) {
+    if (!judged || told_no_prs_ || env_.prs != false || !env_.remote) {
+        return;
+    }
+    if (const auto login = env_.remote->login(); !login.empty()) {
+        told_no_prs_ = true;
+        fanout_.on_notice(std::format("no pull requests from here, work ends with a push: gh is "
+                                      "missing or not logged in ({}, then start lol again)",
+                                      login));
+    }
+}
+
 Outcome Session::run(Work work) {
     const auto began = std::chrono::system_clock::now();
     const auto at_work_since = std::chrono::steady_clock::now();
     reload_at_run_start();
+    tell_no_prs(work.run.judged);
     const auto before_run = unfinished();
     auto& before_now = work.run.so_far; // of a run that goes on
     const auto earlier = earlier_of(before_now);

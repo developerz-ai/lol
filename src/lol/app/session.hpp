@@ -535,6 +535,7 @@ private:
     // commands; ~/.lol/config.toml) is read again, and system_ replaced only when its bytes
     // differ.
     void reload_at_run_start();
+    void tell_no_prs(bool judged);
     // The same without the config, at a summary of main's, on the pool: the cached part of the
     // prompt that main goes on behind. Empty when that failed: it stays.
     [[nodiscard]] boost::asio::awaitable<std::string> system_at_summary();
@@ -795,6 +796,7 @@ private:
     MainKnows knows_;                        // of the run at work
     std::string news_; // what main's next step tells it of that part; a summary before it need not
     agent::Environment env_;             // what system_ was rendered with
+    bool told_no_prs_ = false;           // the user, once
     std::unique_ptr<SkillIndex> skills_; // reads library_
     Fanout fanout_;
     std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too

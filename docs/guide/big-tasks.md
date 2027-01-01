@@ -21,7 +21,7 @@ Write down only what it can't find out:
 - **How far to go:** "no commit", "no PR", "draft PR", "just the plan". Without such words it goes to a merged pull request if the repo is on GitHub and `gh` is logged in. With another remote it is pushed, without one committed.
 - **How you'll know it's done**, if you care: "done when `make bench` is under 200 ms".
 
-`@path/to/file` attaches a file.
+`@path/to/file` attaches a file. A picture or another binary file is named, and lol opens it when it needs it.
 
 | Your goal is | lol |
 |---|---|

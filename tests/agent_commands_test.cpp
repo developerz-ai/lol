@@ -144,6 +144,17 @@ TEST_CASE("attach_files: only a file inside the root is attached", "[agent][comm
     CHECK_FALSE(out->contains("SECRET"));
 }
 
+TEST_CASE("attach_files: a picture is named, not poured into the prompt", "[agent][commands]") {
+    TempDir d;
+    d.write("shot.png",
+            std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16) + std::string(4000, '\xff'));
+    const auto out = attach_files("what is wrong in @shot.png?", d.path());
+    REQUIRE(out);
+    CHECK_FALSE(out->contains("IHDR"));
+    CHECK(out->ends_with(
+        "[@shot.png is a binary file of 4016 bytes, not included: `read` opens it]"));
+}
+
 TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]") {
     TempDir d;
     d.write("src/a.txt", "ALPHA");

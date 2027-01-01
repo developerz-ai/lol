@@ -3,6 +3,7 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/prompt/render.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,10 @@ file_block(const fs::path& root, std::string_view rel, std::size_t& budget, bool
             break;
         }
         return std::unexpected(head.error().message);
+    }
+    if (tools::looks_binary(head->text)) { // as text it is only dear: `read` shows a picture
+        return std::format(
+            "[@{} is a binary file of {} bytes, not included: `read` opens it]", rel, head->size);
     }
     budget -= head->text.size();
     std::string note;
