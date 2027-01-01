@@ -67,9 +67,10 @@ bool real_dir(const fs::path& path) {
 }
 
 // Adds each path that begins with `dir` in `text`, a message as JSON, with `in` put in front of it:
-// the dir as written, then up to the end of the line or a `"`. A name may hold any other character,
-// a blank too, and each of them ends one as often (`cat a.md|head`, `build:debug.log`, a sentence's
-// dot). Nobody can tell, so each reading is added: one too many only keeps a file.
+// the dir as written, then up to the end of the line or of the text. A name may hold any other
+// character, a blank or a quote too, and each of them ends one as often (`cat a.md|head`,
+// `build:debug.log`, a sentence's dot). Nobody can tell, so each reading is added: one too many
+// only keeps a file.
 void paths_named(std::string_view text,
                  std::string_view dir,
                  std::string_view in,
@@ -85,32 +86,39 @@ void paths_named(std::string_view text,
     };
     for (auto at = text.find(dir); at != std::string_view::npos; at = text.find(dir, at + 1)) {
         const auto line = text.substr(at, kLongest);
-        auto path = std::format("{}{}", in, dir);
+        auto path =
+            std::format("{}{}", in, dir); // a backslash is the shell's own, in front of a blank
+        auto as_it_stands = path;         // or a letter of the name
         int readings = 0;
         for (auto i = dir.size(); i < line.size() && line[i] != '"'; ++i) {
-            const char c = line[i];
-            if (line.substr(i, 3) == R"(\\ )") { // the shell's own, in front of a blank of the name
-                i += 2;
-                path += ' ';
-                continue;
+            auto c = line[i];
+            if (c == '\\') { // JSON's: of a backslash or a `"`, else of the end of the line
+                c = line.substr(i + 1, 1).find_first_of("\\\"") == 0 ? line[++i] : '\n';
             }
-            const bool quote = c == '\'' || c == '`';
-            if (quote ||
-                (readings < kReadings && std::string_view(" <>()[]{},;:|&\\").contains(c))) {
+            if (c == '\n') {
+                break;
+            }
+            const bool blank = c == '\\' && line.substr(i + 1, 1) == " ";
+            const bool quote = c == '\'' || c == '`' || c == '"';
+            if (quote || (!blank && readings < kReadings &&
+                          std::string_view(" <>()[]{},;:|&\\").contains(c))) {
                 add(path);
+                add(as_it_stands);
                 if (++readings > kReadings) {
                     break;
                 }
             }
+            as_it_stands += c;
             if (c != '\\') {
                 path += c;
-            } else if (line.substr(i, 2) == R"(\\)") {
+            } else if (blank) {
+                as_it_stands += ' ';
+                path += ' ';
                 ++i;
-            } else {
-                break; // JSON's for a `"` or the end of the line
             }
         }
         add(path);
+        add(as_it_stands);
     }
 }
 

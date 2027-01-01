@@ -563,7 +563,10 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
         escaped += R"(\\ )";
     }
     says(std::format("cat tmp/lol/c{}.txt", escaped));
-    std::vector<std::string> kept{"my notes.txt",
+    says(R"(cat 'tmp/lol/build\\debug.log' 'tmp/lol/say \"hi\" twice.txt')");
+    std::vector<std::string> kept{R"(build\debug.log)",
+                                  R"(say "hi" twice.txt)",
+                                  "my notes.txt",
                                   "two words.md",
                                   "the last one.md",
                                   "a" + blanks + ".txt",
