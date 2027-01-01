@@ -2,11 +2,13 @@
 // for .github/workflows/web-images.yml: which are due, one built and started, its tags made.
 //
 // Production takes the newest image with a sha- tag by itself, so: such a tag is made once, only for
-// a commit of main whose gate is green, only after the image has started, and is never moved. And
-// every new relay image restarts the relay and cuts its open terminals, so an image is built only
-// when something it holds has changed.
+// a commit of main whose gate is green, only after the image has started, and is never moved. What
+// proves that to production is the attestation of main's own job. A tag or a cache in the registry is
+// anybody's who may push an image there, so no layer and no digest is taken from one. And every new
+// relay image restarts the relay and cuts its open terminals, so an image is built only when
+// something it holds has changed.
 
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -303,15 +305,10 @@ export function checkCreated(image: Image, created: string, now = Date.now()): v
 
 export async function build(c: Ctx, image: Image, arch: Arch, push: string | undefined) {
   const repo = repository(c, image);
-  // A second try of a run takes nothing from the first one's cache: `created` would be the first's.
-  const inCi = c.env['GITHUB_ACTIONS'] !== undefined;
-  const again = (c.env['GITHUB_RUN_ATTEMPT'] ?? '1') !== '1';
-  const cache = `type=registry,ref=${repo}:cache-${arch}`;
   const argv = [
     ...['docker', 'buildx', 'build', '--file', image.dockerfile, '--platform', `linux/${arch}`],
     ...['--build-arg', `BUILD_ID=${c.sha}`, '--label', `${REVISION}=${c.sha}`],
     ...['--label', 'org.opencontainers.image.source=https://github.com/developerz-ai/lol'],
-    ...(inCi && !again ? ['--cache-from', cache] : []),
   ];
   const local = `${image.name}:try`;
   const limit = 20 * 60_000;
@@ -326,9 +323,8 @@ export async function build(c: Ctx, image: Image, arch: Arch, push: string | und
   try {
     const meta = join(scratch, 'meta.json');
     const output = `type=image,name=${repo},push-by-digest=true,name-canonical=true,push=true`;
-    const keep = inCi ? ['--cache-to', `${cache},mode=max`] : [];
     const out = ['--provenance=mode=max', '--output', output, '--metadata-file', meta];
-    await must(c, [...argv, ...keep, ...out, 'web'], limit);
+    await must(c, [...argv, ...out, 'web'], limit);
     const digest = (JSON.parse(readFileSync(meta, 'utf8')) as Record<string, unknown>)[
       'containerimage.digest'
     ];
@@ -340,7 +336,8 @@ export async function build(c: Ctx, image: Image, arch: Arch, push: string | und
   }
 }
 
-/** Makes the tags of the pushed digests, one per architecture, and answers with the index's. */
+/** Makes the tags of the pushed digests, one per architecture, and answers with the index's: worked
+ * out from them, and red when the tag then names anything else. */
 export async function tag(c: Ctx, image: Image, dir: string): Promise<string> {
   const have = existsSync(dir) ? readdirSync(dir).sort() : [];
   if (have.join() !== [...image.archs].sort().join())
@@ -355,15 +352,20 @@ export async function tag(c: Ctx, image: Image, dir: string): Promise<string> {
   const there = await published(c, sha);
   if (there !== undefined && there.revision !== c.sha)
     throw red(`web-images: ${sha} is of ${there.revision}, not ${c.sha}, and is never moved`);
-  // There already: this job runs again after a later step of it failed.
-  if (there === undefined)
-    await must(c, [
+  const create = (...options: readonly string[]): Promise<string> =>
+    must(c, [
       ...['docker', 'buildx', 'imagetools', 'create', '--annotation', `index:${REVISION}=${c.sha}`],
-      ...['--tag', sha, '--tag', `${repo}:latest`],
+      ...options,
       ...digests.map((d) => `${repo}@${d}`),
     ]);
+  const index = (await create('--dry-run')).replace(/\n$/, ''); // buildx ends what it prints with one
+  const digest = `sha256:${createHash('sha256').update(index).digest('hex')}`;
+  // There already: this job runs again after a later step of it failed.
+  if (there === undefined) await create('--tag', sha, '--tag', `${repo}:latest`);
   const inspect = ['docker', 'buildx', 'imagetools', 'inspect', sha];
-  const digest = (await must(c, [...inspect, '--format', '{{.Manifest.Digest}}'])).trim();
+  const named = (await must(c, [...inspect, '--format', '{{.Manifest.Digest}}'])).trim();
+  if (named !== digest)
+    throw red(`web-images: ${sha} is ${named}, and this run built ${digest}: who made that tag?`);
   c.say(`${sha} = ${digest}\n`);
   return `digest=${digest}\n`;
 }

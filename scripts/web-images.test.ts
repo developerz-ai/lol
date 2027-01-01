@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -250,7 +251,8 @@ test('build: made, checked, pushed by digest, with no tag', async () => {
     globalThis.fetch = answer;
   }
   const pushed = w.lines().at(-1) ?? '';
-  expect(pushed).toContain('--cache-from type=registry,ref=r.example/lol-relay:cache-arm64');
+  // A tag of the registry is anybody's who may push there, a cache as well: none of its layers go in.
+  expect(w.lines().join('\n')).not.toMatch(/--cache-(from|to)/);
   expect(pushed).toContain('--platform linux/arm64');
   expect(pushed).toContain(`BUILD_ID=${sha}`);
   expect(pushed).toContain('--provenance=mode=max');
@@ -266,12 +268,18 @@ describe('the tags', () => {
     for (const arch of archs) writeFileSync(join(path, arch), text);
     return path;
   };
+  // What the run's own digests make, as buildx prints it, and its digest: without the last newline.
+  const made = '{\n  "schemaVersion": 2\n}';
+  const own = `sha256:${createHash('sha256').update(made).digest('hex')}`;
   const registry =
-    (there: FakeReply): Handler =>
+    (there: FakeReply, digest = own): Handler =>
     (argv) => {
       if (argv.includes('--raw')) return there;
-      return argv.includes('{{.Manifest.Digest}}') ? { stdout: 'sha256:index\n' } : {};
+      if (argv.includes('--dry-run')) return { stdout: `${made}\n` };
+      return argv.includes('{{.Manifest.Digest}}') ? { stdout: `${digest}\n` } : {};
     };
+  const creates = (lines: readonly string[]) =>
+    lines.filter((l) => l.includes(' create ') && !l.includes('--dry-run'));
 
   test('a missing architecture or what is no digest is red, and nothing is tagged', async () => {
     const none = join(scratch, 'none');
@@ -285,8 +293,8 @@ describe('the tags', () => {
   test('sha-<7> and latest in one go, with the commit it is of', async () => {
     const w = world(registry(missing));
     const out = await tag(w.c, image('lol-relay'), dir('two', ['amd64', 'arm64']));
-    expect(out).toBe('digest=sha256:index\n');
-    const create = w.lines().find((l) => l.includes(' create ')) ?? '';
+    expect(out).toBe(`digest=${own}\n`);
+    const create = creates(w.lines())[0] ?? '';
     expect(create).toContain(`--annotation index:org.opencontainers.image.revision=${sha}`);
     expect(create).toContain(
       '--tag ghcr.io/developerz-ai/lol-relay:sha-aaaaaaa --tag ghcr.io/developerz-ai/lol-relay:latest',
@@ -297,9 +305,21 @@ describe('the tags', () => {
   test("a re-run finds its own tag and leaves it; another commit's is red", async () => {
     const path = dir('again', ['amd64']);
     const again = world(registry(index(sha)));
-    expect(await tag(again.c, image('lol-web'), path)).toBe('digest=sha256:index\n');
-    expect(again.lines().some((l) => l.includes(' create '))).toBe(false);
+    expect(await tag(again.c, image('lol-web'), path)).toBe(`digest=${own}\n`);
+    expect(creates(again.lines())).toEqual([]);
     const other = await refusal(tag(world(registry(index(old))).c, image('lol-web'), path));
     expect(other.message).toContain('never moved');
+  });
+
+  // Failure first: main's job attested whatever its tag named, and who may push an image may make
+  // that tag before it, or turn it right behind it, with the commit it says it is of.
+  test("somebody else's image under this commit's tag is red, and no digest comes out", async () => {
+    const foreign = `sha256:${'f'.repeat(64)}`;
+    for (const there of [index(sha), missing]) {
+      const w = world(registry(there, foreign));
+      const err = await refusal(tag(w.c, image('lol-web'), dir('foreign', ['amd64'])));
+      expect(err.code).toBe(EXIT.red);
+      expect(err.message).toContain(`is ${foreign}, and this run built ${own}`);
+    }
   });
 });
