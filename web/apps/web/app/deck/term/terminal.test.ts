@@ -381,6 +381,21 @@ describeStage(
       await it.until(() => slow.fake.terminals.length === 1);
       expect(field()).toBeNull();
     });
+
+    test('an Escape that Chrome only reports gives the terminal the keys at once', async () => {
+      // The first key after a load: no page may refuse it, and `close` comes some letters later.
+      const given = () => slow.fake.terminals[0]?.focused ?? 0;
+      it.stage().nav.open({ name: 'keys' });
+      await it.until(() => it.page().find('dialog') !== null);
+      const dialog = it.page().find('dialog');
+      if (dialog === null) expect.unreachable('no sheet');
+      (dialog as unknown as HTMLElement).focus();
+      const before = given();
+      it.page().fire(dialog, 'cancel', { cancelable: false });
+      await it.settle();
+      expect(it.stage().nav.sheet()).toBeUndefined();
+      expect(given()).toBeGreaterThan(before);
+    });
   },
   {
     globals: {

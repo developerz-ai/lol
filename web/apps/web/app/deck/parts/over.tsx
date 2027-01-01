@@ -67,13 +67,22 @@ export function MenuOver(
  * Closes the dialog in it when it is taken away: only then does the browser give the focus back to
  * who opened it, and "Back" takes a sheet away without a word. `focus` has it first.
  */
-const closedOnLeaving = (focus: string | undefined): ((el: HTMLElement) => void) => {
+const closedOnLeaving = (
+  focus: string | undefined,
+  close: () => void,
+): ((el: HTMLElement) => void) => {
   let around: HTMLElement | undefined;
   onSettled(() => {
     if (focus !== undefined) around?.querySelector<HTMLElement>(focus)?.focus();
+    // Chrome lets no page refuse an Escape that is the first key after a load: it closes the dialog
+    // and says so some letters later. This is its notice before that, and the keys are given on now.
+    const dialog = around?.querySelector('dialog');
+    dialog?.addEventListener('cancel', (event) => {
+      if (event.target === dialog && !event.cancelable) close();
+    });
     // Given back here and not in `onCleanup`: whoever gets the focus hears of it within `close()`,
     // and what they write then would be refused as a write of this component.
-    return () => around?.querySelector('dialog')?.close();
+    return () => dialog?.close();
   });
   return (el) => {
     around = el;
@@ -82,7 +91,13 @@ const closedOnLeaving = (focus: string | undefined): ((el: HTMLElement) => void)
 
 export function SheetOver(props: SheetProps): JSX.Element {
   return (
-    <span class={sheet.around} ref={closedOnLeaving(untrack(() => props.focus))}>
+    <span
+      class={sheet.around}
+      ref={closedOnLeaving(
+        untrack(() => props.focus),
+        () => props.onClose(),
+      )}
+    >
       <Dialog
         open
         class={[
