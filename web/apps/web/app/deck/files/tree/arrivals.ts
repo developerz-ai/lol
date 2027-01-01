@@ -35,7 +35,11 @@ export const createArrivals = (put: Put): Arrivals => {
   const [list, setList] = createSignal<readonly Arrival[]>([]);
   const all = createMemo(() => {
     const dirs = new Map<string, Arrival[]>();
-    for (const each of list()) dirs.set(each.dir, [...(dirs.get(each.dir) ?? []), each]);
+    for (const each of list()) {
+      const group = dirs.get(each.dir);
+      if (group === undefined) dirs.set(each.dir, [each]);
+      else group.push(each);
+    }
     return dirs;
   });
   const running = new Map<number, AbortController>();

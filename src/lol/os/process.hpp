@@ -94,6 +94,8 @@ struct Process {
 // asked only for their number; macOS reads every process for a session.
 [[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
 [[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
+// Those that still run in a group or a session that one of `leaders` leads: one look for them all.
+[[nodiscard]] std::map<pid_t, Process> led_by(std::span<const pid_t> leaders);
 
 // Whether anyone still runs in the group `pgid`, which answers kill(-pgid, 0): that alone does not
 // say, as a zombie answers too, for ever in a container whose first process waits for no orphan.

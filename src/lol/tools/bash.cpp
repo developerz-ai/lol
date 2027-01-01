@@ -1084,6 +1084,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     }
     argv.push_back(std::move(run));
     std::optional<TaskTable::Place> place;
+    // What an external `heavy` lets go runs already: as many as it has slots can pass the cap.
     if (background && !behind) { // one behind an external `heavy` counts once it has begun
         auto reserved = svc.tasks.reserve();
         if (!reserved) {

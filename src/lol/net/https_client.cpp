@@ -90,6 +90,7 @@ constexpr std::chrono::seconds kBeforeItCloses{1};
 constexpr std::chrono::seconds kAsleep{1};
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
+constexpr int kMaxLoads = 10;                  // of CA files that change as they are read
 constexpr std::size_t kMaxDnsEntries = 256;
 constexpr std::size_t kMaxLookups = 32; // lookup threads alive in the process
 constexpr unsigned kMaxInterim = 8;     // 1xx heads before the final one
@@ -1454,57 +1455,68 @@ ClientCore::trust(Roots roots) {
         }
         return *context ? std::shared_ptr<ssl::context>(made.context, &**context) : nullptr;
     };
-    const auto files = roots == Roots::directory ? std::string{} : bundle_files(options.ca_file);
+    const auto files_now = [&] {
+        return roots == Roots::directory ? std::string{} : bundle_files(options.ca_file);
+    };
     auto& made = contexts[std::to_underlying(roots)];
-    {
-        const std::scoped_lock lock(mutex);
-        if (made.context && made.files == files) {
-            co_return stored(made);
-        }
-    }
-    Keychain adds;
-    if (roots == Roots::keychain && options.trust_records) {
-        auto answer = co_await await_answer(ask_keychain(), options.connect_timeout);
-        if (!answer) {
-            if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
-                co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
+    std::optional<Keychain> adds;
+    for (int loads = 0; loads < kMaxLoads; ++loads) {
+        const auto files = files_now();
+        {
+            const std::scoped_lock lock(mutex);
+            if (made.context && made.files == files) {
+                co_return stored(made);
             }
-            answer = std::unexpected(std::format("no answer in {}", options.connect_timeout));
         }
-        if (!*answer) {
-            co_return std::unexpected(make_error(
-                Code::tls,
-                std::format("what the keychain trusts cannot be read: {}", answer->error()),
-                "set SSL_CERT_FILE to the CA that signed it"));
-        }
-        adds = std::move(**answer);
-    }
-    // Reading files and parsing them holds up nobody else either. Two that ask at once may both
-    // build it: the first one stored stays.
-    auto context = make_context(roots, options, adds);
-    std::vector<std::unique_ptr<Connection>> stale;
-    std::expected<std::shared_ptr<ssl::context>, Error> out;
-    {
-        const std::scoped_lock lock(mutex);
-        if (!made.context || made.files != files) {
-            // One that cannot be read now, half written perhaps, takes no trust away.
-            if (context || !made.context || !*made.context) {
-                if (made.context) {
-                    ++trust_age;
-                    sessions.clear();
-                    for (auto& [key, idle] : pool) {
-                        std::ranges::move(idle, std::back_inserter(stale));
-                    }
-                    pool.clear();
+        if (!adds && roots == Roots::keychain && options.trust_records) {
+            auto answer = co_await await_answer(ask_keychain(), options.connect_timeout);
+            if (!answer) {
+                if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
+                    co_return std::unexpected(
+                        make_error(Code::cancelled, "TLS handshake cancelled"));
                 }
-                made.context = std::make_shared<Context>(std::move(context));
+                answer = std::unexpected(std::format("no answer in {}", options.connect_timeout));
             }
-            made.files = files;
+            if (!*answer) {
+                co_return std::unexpected(make_error(
+                    Code::tls,
+                    std::format("what the keychain trusts cannot be read: {}", answer->error()),
+                    "set SSL_CERT_FILE to the CA that signed it"));
+            }
+            adds = std::move(**answer);
         }
-        out = stored(made);
+        // Reading files and parsing them holds up nobody else either. Two that ask at once may both
+        // build it: the first one stored stays.
+        auto context = make_context(roots, options, adds.value_or(Keychain{}));
+        std::vector<std::unique_ptr<Connection>> stale;
+        std::expected<std::shared_ptr<ssl::context>, Error> out;
+        {
+            const std::scoped_lock lock(mutex);
+            if (files_now() != files) {
+                continue; // changed since: this may be what another load has replaced already
+            }
+            if (!made.context || made.files != files) {
+                // One that cannot be read now, half written perhaps, takes no trust away.
+                if (context || !made.context || !*made.context) {
+                    if (made.context) {
+                        ++trust_age;
+                        sessions.clear();
+                        for (auto& [key, idle] : pool) {
+                            std::ranges::move(idle, std::back_inserter(stale));
+                        }
+                        pool.clear();
+                    }
+                    made.context = std::make_shared<Context>(std::move(context));
+                }
+                made.files = files;
+            }
+            out = stored(made);
+        }
+        discard(stale);
+        co_return out;
     }
-    discard(stale);
-    co_return out;
+    co_return std::unexpected(
+        make_error(Code::tls, "the CA certificates changed each time they were read"));
 }
 
 // `refused` is the server's chain when `trusted` does not vouch for it. Another set may: that takes

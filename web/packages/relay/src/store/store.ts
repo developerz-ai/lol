@@ -224,8 +224,9 @@ const takePlace = (from: string, of: string): void => {
 
 const beforeOf = (path: string): string => `${path}.before`;
 
-/** A folder of its own for a copy that is not whole yet: whatever else has a name here is not ours. */
+/** A folder of its own for a copy that is not whole yet. */
 const halfOf = (path: string): string => `${path}.half-`;
+/** Of copies that were cut off. Only beside the relay's own data: elsewhere such a name is anybody's. */
 const forgetHalves = (path: string): void => {
   const half = basename(halfOf(path));
   for (const name of readdirSync(dirname(path))) {
@@ -246,7 +247,6 @@ export const backup = (from: string, to: string): void => {
     return relay !== null && relay === relayOf(from) && realpathSync(to) !== realpathSync(from);
   };
   if (existsSync(to) && !isCopy()) throw new NoCopy({ path: to });
-  forgetHalves(to); // of one that was cut off
   const half = mkdtempSync(halfOf(to));
   try {
     const whole = join(half, 'copy.db');

@@ -24,20 +24,18 @@ constexpr int kLookEvery = 5; // polls: a look at who runs costs more than a sig
 // session (`timeout` makes one). None that lol may not signal: another user's, which no lol of ours
 // started. A leader of whom nothing runs is dropped: nobody gets into a session from outside, so it
 // is over, and its number may be a stranger's soon.
-std::vector<pid_t> left_of(std::vector<pid_t>& leaders) {
-    std::set<pid_t> out;
-    std::erase_if(leaders, [&out](pid_t leader) {
-        auto groups = os::groups_of_session(leader);
-        if (os::group_runs(leader)) {
-            groups.insert(leader);
-        }
+std::set<pid_t> left_of(std::vector<pid_t>& leaders) {
+    std::set<pid_t> groups;
+    std::set<pid_t> led; // the numbers of their groups and sessions
+    for (const auto& [pid, process] : os::led_by(leaders)) {
         // Never lol's own group (0) or every process (1).
-        std::erase_if(groups, [](pid_t pgid) { return pgid <= 1 || ::kill(-pgid, 0) != 0; });
-        const bool over = groups.empty();
-        out.merge(groups);
-        return over;
-    });
-    return {out.begin(), out.end()};
+        if (process.pgrp > 1 && ::kill(-process.pgrp, 0) == 0) {
+            groups.insert(process.pgrp);
+            led.insert({process.pgrp, process.session});
+        }
+    }
+    std::erase_if(leaders, [&led](pid_t leader) { return !led.contains(leader); });
+    return groups;
 }
 
 // Sends `signal` to all of it at once, and waits up to `limit` for its end: how long it takes does
@@ -45,19 +43,23 @@ std::vector<pid_t> left_of(std::vector<pid_t>& leaders) {
 // another in a group of its own. `leaders` are then those of whom something still runs.
 void end_all(std::vector<pid_t>& leaders, int signal, std::chrono::milliseconds limit) {
     const auto deadline = std::chrono::steady_clock::now() + limit;
+    std::set<pid_t> left;
     std::set<pid_t> told; // once: many a server takes a second SIGTERM for "at once"
-    for (auto left = left_of(leaders); !left.empty(); left = left_of(leaders)) {
-        for (const pid_t pgid : left) {
-            if (told.insert(pgid).second) {
-                (void)::kill(-pgid, signal);
+    for (int polls = 0; !leaders.empty(); ++polls) {
+        const bool last = std::chrono::steady_clock::now() >= deadline;
+        if (last || polls % kLookEvery == 0 ||
+            std::ranges::none_of(left, [](pid_t pgid) { return ::kill(-pgid, 0) == 0; })) {
+            left = left_of(leaders);
+            for (const pid_t pgid : left) {
+                if (told.insert(pgid).second) {
+                    (void)::kill(-pgid, signal);
+                }
             }
         }
-        const auto rest = std::chrono::ceil<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (rest.count() <= 0) {
+        if (last || leaders.empty()) {
             return;
         }
-        (void)running_after(std::move(left), std::min(rest, kPoll * kLookEvery));
+        std::this_thread::sleep_for(kPoll);
     }
 }
 

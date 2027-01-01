@@ -236,6 +236,7 @@ TEST_CASE("reaper: what a command starts as it is asked to end is ended, too",
         sigemptyset(&term);
         sigaddset(&term, SIGTERM);
         ::pthread_sigmask(SIG_BLOCK, &term, nullptr);
+        (void)!::write(held.get(), "r", 1); // ready: from here on a SIGTERM waits for sigwait
         int signal = 0;
         ::sigwait(&term, &signal);
         const pid_t helper = ::fork();
@@ -250,12 +251,10 @@ TEST_CASE("reaper: what a command starts as it is asked to end is ended, too",
         return 0;
     });
     held.reset();
-    while (os::groups_of_session(leader.pid()).empty()) {
-        std::this_thread::sleep_for(1ms);
-    }
+    char word = 0;
+    REQUIRE(::read(helper_ended.get(), &word, 1) == 1);
     left_by_a_dead_lol(db, leader, "make watch");
     CHECK(app::reap_orphans(db, 2s).has_value());
-    char word = 0;
     CHECK(::read(helper_ended.get(), &word, 1) == 1); // it was made
     pollfd ended{.fd = helper_ended.get(), .events = POLLIN, .revents = 0};
     CHECK(::poll(&ended, 1, 5000) == 1);

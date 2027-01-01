@@ -1,10 +1,15 @@
 #include "lol/net/dial.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/sse.hpp"
+#include "lol/os/fd.hpp"
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
 #include "support/temp_dir.hpp"
+#include "support/tools_fakes.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -297,6 +302,38 @@ TEST_CASE("client: a CA that is taken away takes its sessions and connections al
         give_back();
     }
     const auto refused = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == Code::tls);
+}
+
+TEST_CASE("client: a CA bundle that was replaced while it was read is not put in force",
+          "[net][client][tls][concurrency]") {
+    // Failure first: the slower of two loads, with the old bundle in its hands, stored it over the
+    // new one, and its request went to a server that only the removed CA vouches for.
+    const auto removed = TestCa::generate();
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok(); }, &removed);
+    const FakeServer others([](const Received&) { return ok(); }, &ca);
+    const TempDir dir;
+    const auto file = dir.path() / "bundle.pem";
+    REQUIRE(::mkfifo(file.c_str(), 0600) == 0); // its reader is done when the writer says so
+    HttpsClient client(ClientOptions{.ca_file = file.string()});
+    auto slow = std::async(std::launch::async, [&] {
+        asio::io_context ioc;
+        return run(ioc, client.request({.url = server.url()}));
+    });
+    lol::os::Fd old;
+    REQUIRE(lol::test::poll_until([&] { // there is a reader: it has seen how the files are
+        old = lol::os::Fd{::open(file.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)};
+        return old.get() >= 0;
+    }));
+    REQUIRE(::write(old.get(), removed.ca_pem.data(), removed.ca_pem.size()) ==
+            static_cast<ssize_t>(removed.ca_pem.size()));
+    std::filesystem::rename(ca.write_ca(dir.path(), "new.pem"), file);
+    asio::io_context ioc;
+    CHECK(run(ioc, client.request({.url = others.url("/", "localhost")})).has_value());
+    old.reset();
+    const auto refused = slow.get();
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().code == Code::tls);
 }

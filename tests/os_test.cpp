@@ -387,6 +387,12 @@ TEST_CASE("os: signal_sessions reaches who left the leader's group, and nobody e
     REQUIRE(::read(told.get(), &word, 1) == 1);
     const std::array leaders{leader.pid()};
     CHECK(os::groups_of_session(leader.pid()).size() == 2);
+    CHECK(os::led_by(leaders).size() == 2);
+    const auto both = os::led_by(std::array{leader.pid(), ::getpgrp()}); // one look for the two
+    CHECK(both.size() >= 3);
+    CHECK(both.contains(leader.pid()));
+    CHECK(both.contains(::getpid()));
+    CHECK(os::led_by({}).empty());
     CHECK_FALSE(os::signal_sessions(std::array{pid_t{0x3ffffffe}}, 0)); // above pid_max
     CHECK(os::signal_sessions(leaders, 0));                             // it only looks
     CHECK_FALSE(readable_within(told.get(), 50));

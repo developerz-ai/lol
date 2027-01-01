@@ -257,6 +257,13 @@ std::map<pid_t, Process> session_of(pid_t leader) {
                         [leader](const Process& p) { return p.session == leader && !p.zombie; });
 }
 
+std::map<pid_t, Process> led_by(std::span<const pid_t> leaders) {
+    const auto among = [leaders](pid_t id) { return std::ranges::contains(leaders, id); };
+    return processes_if(
+        [&among](pid_t pid) { return among(::getsid(pid)) || among(::getpgid(pid)); },
+        [&among](const Process& p) { return !p.zombie && (among(p.session) || among(p.pgrp)); });
+}
+
 bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept {
     bool any = false;
     each_pid([&](pid_t pid) {

@@ -330,11 +330,11 @@ test('a backup takes the place of the one before, and of nothing else', () => {
     expect(() => backup(path, wrong)).toThrow('X_LOL_RELAY_COPY');
   }
   expect([theirs, other].map((file) => readFileSync(file))).toEqual(whole);
-  // What only has such a name is not its to delete, and what was cut off is.
-  writeFileSync(`${copy}.half`, 'mine');
+  // What only has such a name is not its to delete.
   mkdirSync(`${copy}.half-abc123`);
+  writeFileSync(`${copy}.half-abc123/notes`, 'mine');
   backup(path, copy);
-  expect(readFileSync(`${copy}.half`, 'utf8')).toBe('mine');
+  expect(readFileSync(`${copy}.half-abc123/notes`, 'utf8')).toBe('mine');
   expect(readFileSync(secret, 'utf8')).toBe(SECRET);
   expect(store.has(me.uid)).toBe(true);
   store.close();

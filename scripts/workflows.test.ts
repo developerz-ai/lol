@@ -1224,12 +1224,17 @@ esac`,
     for (const job of ['verify', 'verify-macos']) {
       expect(jobBody(release, job)).toContain('fetch-depth: 0');
     }
-    for (const script of [
-      jobBody(release, 'verify'),
-      readFileSync(join(root, 'ci/verify-macos.sh'), 'utf8'),
-    ]) {
-      expect(script).toContain('git show "$PREV:install.sh" >');
-    }
+    const linux = jobBody(release, 'verify');
+    expect(linux).toContain('git show "$PREV:install.sh" > "$RUNNER_TEMP/previous.sh"');
+    expect(linux).toContain('-v "$RUNNER_TEMP/previous.sh:/previous.sh:ro"');
+    expect(linux.match(/LOL_VERSION="\$PREV" sh (\S+)/g)).toEqual([
+      'LOL_VERSION="$PREV" sh /previous.sh',
+    ]);
+    const mac = read('ci/verify-macos.sh');
+    expect(mac).toContain('git show "$PREV:install.sh" >"$work/previous.sh"');
+    expect(mac.match(/^install "\$PREV" .*/gm)).toEqual([
+      'install "$PREV" "$work/old" "$work/previous.sh"',
+    ]);
   });
 
   // Failure first: two tags passed their preflights before either was out, and the `verify` of the

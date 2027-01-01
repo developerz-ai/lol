@@ -369,6 +369,15 @@ std::map<pid_t, Process> session_of(pid_t leader) {
     return out;
 }
 
+std::map<pid_t, Process> led_by(std::span<const pid_t> leaders) {
+    const auto among = [leaders](pid_t id) { return std::ranges::contains(leaders, id); };
+    auto out = processes();
+    std::erase_if(out, [&among](const auto& p) {
+        return p.second.zombie || (!among(p.second.session) && !among(p.second.pgrp));
+    });
+    return out;
+}
+
 bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept {
     std::array<pid_t, 16384> pids; // NOLINT(*-member-init): the kernel fills it; more than may run
     const int bytes = ::proc_listpids(PROC_ALL_PIDS, 0, pids.data(), sizeof pids);
