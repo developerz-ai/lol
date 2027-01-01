@@ -670,7 +670,7 @@ void LineExits::read_printed(int exit, std::string_view output) {
             tell(*a.list, code);
             return;
         }
-        a.list->pipe = {code};
+        a.list->pipe.assign(1, code); // GCC 14 warns of `= {code}`, wrongly
         a.list->before = code == 0 ? std::optional{0} : std::nullopt;
     };
     for (std::size_t k = 0; k + 1 < lists_.size(); ++k) {

@@ -127,7 +127,9 @@ struct Services {
         unpushed{};
     // What the user's own line lets pass for the merge of this PR (guards::merge_line).
     // Empty: nobody heard the user, and nothing may pass.
-    std::function<std::optional<guards::MergeAsked>(std::int64_t pr)> merge_asked{};
+    std::function<std::optional<guards::MergeAsked>(std::int64_t pr,
+                                                    const std::filesystem::path& cwd)>
+        merge_asked{};
     // Where the news goes that is main's, whichever agent's call brought it. Empty: the caller's.
     std::function<std::shared_ptr<Reminders>()> main_news{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index

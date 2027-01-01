@@ -399,7 +399,7 @@ namespace {
 
 // What the session answers when the user typed `line`.
 auto heard(std::string line) {
-    return [line = std::move(line)](std::int64_t pr) {
+    return [line = std::move(line)](std::int64_t pr, const std::filesystem::path&) {
         lol::guards::MergesAsked user;
         user.typed(line);
         return user.of(pr);

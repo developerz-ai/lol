@@ -34,7 +34,7 @@ merge #7 although it is red and its review is open
 
 lol then merges #7 past that and past nothing else, and the report names all it went past. No other words do it, and neither does such a line inside a longer message, a paste or piped text: lol does not guess about this. When a merge is refused, the refusal spells out the line that fits.
 
-It works at the prompt, while a task runs and as `lol -p "…"`, and holds until you type anything else or press Esc. After `lol -c` you type it again. Checks that still run are waited for. A conflict or a draft stays in the way, and where a rule of the branch requires the check, you need admin rights on the repo.
+It works at the prompt, while a task runs and as `lol -p "…"`, and holds until you type anything else or press Esc. After `lol -c` you type it again. While nothing is red, checks that still run are waited for. lol cannot type the line itself, nor can a second lol that it starts. A conflict or a draft stays in the way, and where a rule of the branch requires the check, you need admin rights on the repo.
 
 ## Keep it on a shorter lead
 Say it in the task: "draft PR", "open the PR but don't merge", "no PR". For every task, write the rule into your `CLAUDE.md` or `AGENTS.md`. What must never happen belongs in GitHub's branch protection: a rule in a file is only an instruction to the model.

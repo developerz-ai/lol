@@ -296,7 +296,7 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     if (!lands(look.status.decision)) {
         const auto now = gh.state().now();
         const auto asked =
-            ctx.services.merge_asked ? ctx.services.merge_asked(f.number) : std::nullopt;
+            ctx.services.merge_asked ? ctx.services.merge_asked(f.number, ctx.cwd) : std::nullopt;
         if (asked) {
             look.past = decide_past(f, now, asked->checks, asked->reviews);
             look.line = guards::merge_line(*asked);

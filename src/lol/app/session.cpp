@@ -28,6 +28,7 @@
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
+#include "lol/tools/walk.hpp"
 
 #include <signal.h>
 
@@ -63,6 +64,17 @@ constexpr auto kSettlePoll = std::chrono::milliseconds{10}; // an Esc is seen th
 std::string home_dir() {
     const char* home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): read before threads
     return home == nullptr ? std::string{} : std::string{home};
+}
+
+// The git directory that all work trees of the repository around `dir` share; empty outside one.
+fs::path shared_git_dir(const fs::path& dir) {
+    const auto top = tools::search::enclosing_repo(dir);
+    auto git = top.empty() ? fs::path() : tools::search::git_dir(top);
+    if (git.parent_path().filename() == "worktrees") { // <shared>/worktrees/<name>
+        git = git.parent_path().parent_path();
+    }
+    std::error_code ec;
+    return git.empty() ? git : fs::weakly_canonical(git, ec);
 }
 
 asio::awaitable<std::vector<tools::CheckRecord>>
@@ -748,11 +760,19 @@ std::expected<void, Error> Session::open_tools() {
             [this](std::string branch, std::string head, fs::path cwd) {
                 return only_here(*probe_shell_, std::move(cwd), std::move(branch), std::move(head));
             },
-        .merge_asked =
-            [this](std::int64_t pr) {
-                const std::scoped_lock lock(agent_mutex_);
-                return merges_asked_.of(pr);
-            },
+        .merge_asked = [this,
+                        home = shared_git_dir(cwd_),
+                        by_model = config::process_env()("LOL_AGENT").has_value()](
+                           std::int64_t pr,
+                           const fs::path& cwd) -> std::optional<guards::MergeAsked> {
+            // `lol -p "merge #7 although it is red"` in the shell of another lol: its model's
+            // words. And #7 is that of the project, not of a checkout the model went to.
+            if (by_model || home.empty() || shared_git_dir(cwd) != home) {
+                return std::nullopt;
+            }
+            const std::scoped_lock lock(agent_mutex_);
+            return merges_asked_.of(pr);
+        },
         .main_news = [this] { return main_tools_.toolbox->reminders("main"); },
         .blocking = blocking_.get_executor()});
 
