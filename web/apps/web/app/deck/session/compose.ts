@@ -34,7 +34,7 @@ export const situationOf = ({ state }: Pick<Session, 'state'>): Situation => {
 };
 
 /** `/goal …`, `!git status`: said as it is. `/src/a.ts is wrong` is words. */
-const saysItself = (text: string): boolean => /^(\/[a-z][\w.-]*(\s|$)|!)/.test(text.trim());
+const saysItself = (text: string): boolean => /^\s*(\/[a-z][\w.-]*(\s|$)|!)/.test(text);
 
 /** The line for lol's prompt; empty when there is nothing to send. */
 export const lineOf = (text: string, as: As, situation: Situation): string => {
@@ -51,7 +51,7 @@ export const together = (
   all: readonly string[],
 ): { readonly text: string; readonly apart: readonly string[] } => {
   const lines = all.filter(Boolean);
-  if (lines.length < 2 || !lines.some(saysItself)) return { text: lines.join('\n'), apart: [] };
+  if (!lines.some(saysItself)) return { text: lines.join('\n'), apart: [] };
   return { text: lines.at(-1) ?? '', apart: lines.slice(0, -1) };
 };
 
@@ -72,21 +72,27 @@ export interface Draft {
   readonly sent?: readonly string[] | undefined;
 }
 
+interface Kept extends Draft {
+  readonly sent: readonly string[];
+}
+
+const NOTHING: Kept = { text: '', sent: [] };
+
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 const keyOf = (session: string): string => `lol.draft.${session}`;
 
 /** What was typed and not sent, through a reload. A browser that keeps nothing is no reason to fail. */
-export const readDraft = (store: () => Store, session: string): Draft => {
+export const readDraft = (store: () => Store, session: string): Kept => {
   try {
     const kept = JSON.parse(store().getItem(keyOf(session)) ?? '') as Partial<Draft>;
-    if (typeof kept.text !== 'string') return { text: '' };
+    if (typeof kept.text !== 'string') return NOTHING;
     const as = kept.as === 'goal' || kept.as === 'message' ? kept.as : undefined;
     const sent = Array.isArray(kept.sent) ? kept.sent.filter((one) => typeof one === 'string') : [];
-    return { text: kept.text, as, ...(sent.length === 0 ? {} : { sent }) };
+    return { text: kept.text, as, sent };
   } catch {
     // Nothing kept, storage switched off, or cut short.
-    return { text: '' };
+    return NOTHING;
   }
 };
 
@@ -95,7 +101,7 @@ export const writeDraft = (store: () => Store, session: string, draft: Draft): v
     const { text, as, sent = [] } = draft;
     if (text === '' && as === undefined && sent.length === 0) store().removeItem(keyOf(session));
     else {
-      const all = { text, as, ...(sent.length === 0 ? {} : { sent }) };
+      const all = { text, as, sent: sent.length === 0 ? undefined : sent };
       store().setItem(keyOf(session), JSON.stringify(all));
     }
   } catch {

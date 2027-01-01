@@ -35,7 +35,7 @@ A line that starts with `!` runs in your shell and not by the agent. It works wh
 In a script with `lol -p` there is no prompt: call `gh pr merge` in the script, after lol.
 
 ## A task over two repositories
-Name the other repository in the task, with the path of your checkout if you have one: "add the field to the API in ../api and use it here, land both". lol opens, waits for and merges the pull requests of both, each by its own checks. Without a checkout it clones one into its scratch directory. The report lists the other repository's pull requests with its name, since both can have a #7.
+Name the other repository in the task, with the path of your checkout if you have one: "add the field to the API in ../api and use it here, land both". lol opens, waits for and merges the pull requests of both, each by its own checks. You can also start lol in the folder that holds both. Without a checkout it clones one into its scratch directory. The report lists the other repository's pull requests with its name, since both can have a #7.
 
 The table `Checks lol ran` is for the project you started lol in alone. To merge a red one of the other repository yourself, name it: `!gh pr merge 7 --squash -R owner/name`.
 

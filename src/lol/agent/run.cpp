@@ -519,11 +519,13 @@ std::optional<std::string> old_proofs(const Agent& agent,
 std::string merge_commit(const std::vector<CommandRecord>& calls, int pr) {
     const auto merged = std::format("PR #{} merged", pr);
     constexpr std::string_view kSha = ": merge sha ";
+    constexpr std::string_view kElsewhere =
+        "\nThis is about a PR of another repository"; // pr_write
     std::string sha;
     for (const auto& call : calls) {
         const auto at = call.output.find(kSha);
-        // With a `dir` it is that number of another repository.
-        if (call.tool == "pr_write" && !call.command.contains("\"dir\":") &&
+        // It can be that number of another repository, as the answer then says.
+        if (call.tool == "pr_write" && !call.output.contains(kElsewhere) &&
             call.output.starts_with(merged) && at != call.output.npos) {
             const auto from = at + kSha.size();
             sha = call.output.substr(from, call.output.find(' ', from) - from);

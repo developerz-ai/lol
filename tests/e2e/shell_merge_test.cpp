@@ -32,14 +32,14 @@ std::filesystem::path red_gh(const std::filesystem::path& home) {
     const auto bin = home / "gh-bin";
     std::filesystem::create_directories(bin);
     std::ofstream(bin / "gh") << std::format(
-        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n"
+        "#!/bin/sh\necho \"$*\" >> '{0}'\ncase \"$*\" in\n"
         "'auth token'*) echo not-a-token ;;\n"
-        "*graphql*number=12*) sed 's/\"isResolved\": false/\"isResolved\": true/' '{}' ;;\n"
+        "*graphql*number=12*) sed 's/\"isResolved\": false/\"isResolved\": true/' '{1}' ;;\n"
         "'pr create '*) echo https://github.com/acme/widget/pull/12 ;;\n"
         "'pr merge '*) ;;\n"
         "*graphql*'number: 12'*) echo '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"repository\":"
-        "{{\"nameWithOwner\":\"acme/widget\",\"p12\":{{\"number\":12,\"state\":\"MERGED\"}}}}}}}}' "
-        ";;\n"
+        "{{\"nameWithOwner\":\"acme/widget\",\"p12\":{{\"number\":12,\"state\":\"'\"$(grep -q "
+        "'^pr merge ' '{0}' && echo MERGED || echo OPEN)\"'\"}}}}}}}}' ;;\n"
         "*) exit 1 ;;\nesac\n",
         (home / "gh-calls").string(),
         LOL_E2E_FIXTURES "/../../fixtures/gh/status_failing.json");
@@ -69,6 +69,25 @@ void with_red_pr(LolWorld& world, const FixtureRepo& repo) {
     REQUIRE(repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     world.path_first(red_gh(world.home()));
     world.set("LOL_TEST_CLOCK_SPEED=2000");
+}
+
+// `other` is a checkout whose PR #12 is green: gh takes the repository from the directory.
+void with_green_pr_in(LolWorld& world, const FixtureRepo& other) {
+    const auto dir = std::filesystem::canonical(other.root()).string();
+    REQUIRE(other.git({"remote", "add", "origin", "https://github.com/acme/other.git"}));
+    const auto bin = world.home() / "gh-bin";
+    std::filesystem::rename(bin / "gh", bin / "gh-here");
+    std::ofstream(bin / "gh") << std::format(
+        "#!/bin/sh\n[ \"$(pwd -P)\" = '{}' ] || exec '{}' \"$@\"\necho \"$*\" >> '{}'\n"
+        "case \"$*\" in\n*graphql*number=12*) cat '{}' ;;\n*compare/*) echo 0 ;;\n"
+        "'pr merge '*) ;;\n"
+        "'pr view '*) echo '{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"def\"}},\"url\":"
+        "\"https://github.com/acme/other/pull/12\"}}' ;;\n*) exit 1 ;;\nesac\n",
+        dir,
+        (bin / "gh-here").string(),
+        (world.home() / "gh-calls-there").string(),
+        LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json");
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
 }
 
 } // namespace
@@ -149,21 +168,7 @@ TEST_CASE("e2e: a goal over two repositories lands the green PR of the other one
     REQUIRE(provider.has_value());
     LolWorld world{(*provider)->base_url()};
     with_red_pr(world, *repo);
-    REQUIRE(other->git({"remote", "add", "origin", "https://github.com/acme/other.git"}));
-    // gh takes the repository from the directory.
-    const auto bin = world.home() / "gh-bin";
-    std::filesystem::rename(bin / "gh", bin / "gh-here");
-    std::ofstream(bin / "gh") << std::format(
-        "#!/bin/sh\n[ \"$(pwd -P)\" = '{}' ] || exec '{}' \"$@\"\necho \"$*\" >> '{}'\n"
-        "case \"$*\" in\n*graphql*number=12*) cat '{}' ;;\n*compare/*) echo 0 ;;\n"
-        "'pr merge '*) ;;\n"
-        "'pr view '*) echo '{{\"state\":\"MERGED\",\"mergeCommit\":{{\"oid\":\"def\"}},\"url\":"
-        "\"https://github.com/acme/other/pull/12\"}}' ;;\n*) exit 1 ;;\nesac\n",
-        dir,
-        (bin / "gh-here").string(),
-        (world.home() / "gh-calls-there").string(),
-        LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json");
-    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    with_green_pr_in(world, *other);
 
     const auto ran = world.run(repo->root(), {"-p", "--json", "land #12 here and there"});
     REQUIRE(ran.has_value());
@@ -179,4 +184,34 @@ TEST_CASE("e2e: a goal over two repositories lands the green PR of the other one
     CHECK((*provider)->posts_with(kNotGreen) > 0);
     CHECK(ran->out.contains(
         R"("prs":[{"number":12,"state":"merged","repo":"acme/other","url":"https://github.com/acme/other/pull/12"}])"));
+}
+
+TEST_CASE("e2e: started above the repositories, lol lands a PR of one of them", "[e2e]") {
+    // Failure first: a directory of no repository had no PR tools, and the shell merges none.
+    const auto other = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(other.has_value());
+    const auto dir = std::filesystem::canonical(other->root()).string();
+    const TempDir above{"above"};
+    ScriptedModel model{"claude-e2e-1"};
+    model.main(
+        {merges("nowhere"),
+         {Call{
+             "there", "pr_write", std::format(R"({{"action":"merge","pr":12,"dir":"{}"}})", dir)}},
+         over(),
+         over()}); // the watch of the merge wakes it
+    model.judge({ScriptedModel::met()});
+    const auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    LolWorld world{(*provider)->base_url()};
+    world.path_first(red_gh(world.home()));
+    world.set("LOL_TEST_CLOCK_SPEED=2000");
+    with_green_pr_in(world, *other);
+    const auto ran = world.run(above.path(), {"-p", "--json", "land #12 of the other one"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran) << model.misses_text());
+    CHECK(ran->exit.code == 0);
+    CHECK((*provider)->posts_with("is in no git repository: name the checkout") > 0);
+    CHECK((*provider)->posts_with("PR #12 merged: merge sha def") > 0);
+    CHECK_FALSE(gh_calls(world).contains("pr merge"));
+    CHECK(ran->out.contains(R"("prs":[{"number":12,"state":"merged","repo":"acme/other")"));
 }

@@ -570,7 +570,9 @@ std::vector<Fold> fold_into_earlier(std::string_view text,
     std::vector<Fold> folds(specs.size());
     for (std::size_t i = 1; i < specs.size(); ++i) {
         const auto& old = specs[i].old;
-        if (old.empty() || (!specs[i].foreign && simd::find_literal(text, old) != simd::kNpos)) {
+        // What an earlier one writes is in the file's encoding by now: one it lacks is not in
+        // there.
+        if (old.empty() || specs[i].foreign || simd::find_literal(text, old) != simd::kNpos) {
             continue;
         }
         const auto earlier = specs.first(i);

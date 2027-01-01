@@ -2153,6 +2153,18 @@ TEST_CASE("edit: an old that the file's encoding cannot hold is not in the file"
             CHECK((slurp(h.dir, "a.txt") == text));
         }
     }
+    // Nor in what an earlier edit of the call writes: as that goes in, `Ð°` is those two bytes too.
+    {
+        ToolHarness h;
+        const auto p = put(h.dir, "a.txt", was);
+        read_it(h, p);
+        auto args = one_edit(p, "said", "\u00d0\u00b0");
+        args["edits"].as_array().push_back({{"old", "\u0430"}, {"new", "x"}});
+        const auto r = h.call(lol::tools::edit_tool(), args);
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK((slurp(h.dir, "a.txt") == was));
+    }
     // On no looser rung either, where the line has more than its quotes otherwise.
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", was);

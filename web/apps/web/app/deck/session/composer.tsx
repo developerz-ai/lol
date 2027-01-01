@@ -42,6 +42,8 @@ export interface ComposerProps {
   readonly onSend: (line: string) => Promise<void>;
 }
 
+const stored = (): Storage => localStorage;
+
 /** With a finger Enter is a new line and a button sends. */
 const byFinger = (): boolean => matchMedia('(pointer: coarse)').matches;
 
@@ -70,24 +72,6 @@ const Chip = (props: {
   );
 };
 
-const FileChip = (props: { readonly file: Upload; readonly onDrop: () => void }): JSX.Element => {
-  const t = useT();
-  const words = (): string => {
-    const { why, name, sent, size } = props.file;
-    if (why !== undefined) return `${name}: ${why.message}`;
-    const part = percent(t.locale, size === 0 ? 0 : (sent / size) * 100);
-    return t('session.compose.uploading', { name, percent: part });
-  };
-  return (
-    <Chip
-      words={words()}
-      name={props.file.name}
-      isBad={props.file.why !== undefined}
-      onDrop={props.onDrop}
-    />
-  );
-};
-
 export function Composer(props: ComposerProps): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -95,9 +79,9 @@ export function Composer(props: ComposerProps): JSX.Element {
   const actions = useActions();
   const { id, session } = useSession();
   const listId = createUniqueId();
-  const kept = readDraft(() => localStorage, id);
+  const kept = readDraft(stored, id);
   // What an earlier page has sent and had no answer to. Of a line of this one the answer comes yet.
-  const unsure = (kept.sent ?? []).filter((line) => !onWay(id).includes(line));
+  const unsure = kept.sent.filter((line) => !onWay(id).includes(line));
   const first = together([...unsure, kept.text]);
   const [text, setText] = createSignal(first.text);
   // Beside the signal, which is written later.
@@ -116,7 +100,7 @@ export function Composer(props: ComposerProps): JSX.Element {
   const marked = (): Offer | undefined => offers()[Math.min(at(), offers().length - 1)];
 
   const keep = (next: string, nextAs: As | undefined): void =>
-    writeDraft(() => localStorage, id, { text: next, as: nextAs, sent: [...unsaid, ...onWay(id)] });
+    writeDraft(stored, id, { text: next, as: nextAs, sent: [...unsaid, ...onWay(id)] });
   const type = (next: string): void => {
     setText(next);
     setAt(0);
@@ -155,23 +139,23 @@ export function Composer(props: ComposerProps): JSX.Element {
   });
 
   let isGone = false;
-  const typed = (): string =>
-    isGone ? readDraft(() => localStorage, id).text : (field?.value ?? '');
+  const typed = (): string => (isGone ? readDraft(stored, id).text : (field?.value ?? ''));
   const leaveApart = (lines: readonly string[]): void => {
     unsaid = lines;
     setApart(lines);
   };
-  /** One that was refused goes before what was typed since: that is the reader's. */
-  const ended = (refused: string | undefined): void => {
-    if (refused === undefined) {
-      setChosen(undefined);
-      keep(typed(), undefined);
+  /** Those that were refused go before what was typed since: that is the reader's. */
+  const ended = (refused: readonly string[]): void => {
+    const since = typed();
+    if (refused.length === 0) {
+      // What is written since keeps what was chosen for it.
+      const next = since === '' ? undefined : chosen();
+      setChosen(next);
+      keep(since, next);
       return;
     }
-    const next = together([refused, typed()]);
+    const next = together([...refused, since]);
     leaveApart([...unsaid, ...next.apart]);
-    // As with a file: the next may be refused in the same turn, before a signal is written.
-    if (field !== undefined) field.value = next.text;
     type(next.text);
   };
   const leave = fieldOf(id, ended);
@@ -180,9 +164,8 @@ export function Composer(props: ComposerProps): JSX.Element {
     leave();
   });
 
-  const say = async (words: string): Promise<void> => {
-    const line = lineOf(words, as(), situation());
-    const said = sayOn(id, words, () => props.onSend(line), ended);
+  const say = async (line: string): Promise<void> => {
+    const said = sayOn(id, line, () => props.onSend(line), ended);
     keep(typed(), chosen());
     await said.catch(toast.fail);
   };
@@ -198,7 +181,6 @@ export function Composer(props: ComposerProps): JSX.Element {
       write(`${line} `);
       return;
     }
-    const before = field?.value ?? '';
     type('');
     if (field !== undefined) field.value = '';
     if (meant === 'close') {
@@ -212,7 +194,7 @@ export function Composer(props: ComposerProps): JSX.Element {
       });
       return;
     }
-    await say(before);
+    await say(line);
   };
 
   const take = (offer: Offer | undefined): void => {
@@ -280,6 +262,12 @@ export function Composer(props: ComposerProps): JSX.Element {
     }
   };
 
+  const fileSays = ({ why, name, sent, size }: Upload): string => {
+    if (why !== undefined) return `${name}: ${why.message}`;
+    const part = percent(t.locale, size === 0 ? 0 : (sent / size) * 100);
+    return t('session.compose.uploading', { name, percent: part });
+  };
+
   props.ref({ write, add: (files) => uploads.add(files) });
 
   return (
@@ -311,7 +299,14 @@ export function Composer(props: ComposerProps): JSX.Element {
               )}
             </For>
             <For each={uploads.all()} keyed={(file) => file.id}>
-              {(file) => <FileChip file={file()} onDrop={() => uploads.drop(file().id)} />}
+              {(file) => (
+                <Chip
+                  words={fileSays(file())}
+                  name={file().name}
+                  isBad={file().why !== undefined}
+                  onDrop={() => uploads.drop(file().id)}
+                />
+              )}
             </For>
           </ul>
         </Show>

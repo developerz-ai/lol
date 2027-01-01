@@ -151,24 +151,32 @@ describeStage('task-works', (it) => {
     await it.type(FIELD, '');
   });
 
-  test('two that are refused in one turn are both in the field', async () => {
-    const refuse: (() => void)[] = [];
-    it.stage().answer(
-      'session.say',
-      () =>
-        new Promise((_, fail) => {
-          refuse.push(() => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' })));
-        }),
-    );
-    for (const line of ['one', 'two']) {
-      await it.type(FIELD, line);
-      await it.press('Send');
+  test('lines that are refused are back in the order they were sent, whichever is refused first', async () => {
+    for (const turns of [[[0], [1]], [[1], [0]], [[0, 1]], [[1, 0]]]) {
+      const refuse: (() => void)[] = [];
+      it.stage().answer(
+        'session.say',
+        () =>
+          new Promise((_, fail) => {
+            refuse.push(() => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' })));
+          }),
+      );
+      for (const line of ['one', 'two']) {
+        await it.type(FIELD, line);
+        await it.press('Send');
+      }
+      await it.type(FIELD, 'typed since');
+      for (const turn of turns) {
+        // Until then a page that is loaded anew has both to know of.
+        expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"typed since","sent":["one","two"]}');
+        for (const each of turn) refuse[each]?.();
+        await it.settle();
+      }
+      expect({ turns, field: fieldSays(it) }).toEqual({ turns, field: 'one\ntwo\ntyped since' });
+      expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"one\\ntwo\\ntyped since"}');
+      it.stage().answer('session.say', () => null);
+      await it.type(FIELD, '');
     }
-    for (const each of refuse) each();
-    await it.until(() => fieldSays(it) !== '');
-    expect(fieldSays(it).split('\n').toSorted()).toEqual(['one', 'two']);
-    it.stage().answer('session.say', () => null);
-    await it.type(FIELD, '');
   });
 
   test('lol’s commands are found as one types', async () => {
@@ -259,6 +267,70 @@ describeStage('task-works', (it) => {
     expect(it.text('dialog')).toContain('lol is still working.');
     await it.press('Keep it');
     expect(it.asked('session.close')).toEqual([]);
+  });
+});
+
+describeStage('task-done', (it) => {
+  const kept = (): string | undefined => it.kept.get('lol.draft.home/3');
+  /** Sent, refused once the other is typed, and then over the field. */
+  const refused = async (line: string, since: string): Promise<void> => {
+    let refuse = (): void => undefined;
+    it.stage().answer(
+      'session.say',
+      () =>
+        new Promise((_, fail) => {
+          refuse = () => fail(it.stage().refuse({ code: 'offline', message: 'Not now.' }));
+        }),
+    );
+    await it.type(FIELD, line);
+    await it.press('Send');
+    await it.type(FIELD, since);
+    refuse();
+    await it.settle();
+    it.stage().answer('session.say', () => null);
+  };
+  const last = (): unknown => it.asked('session.say').at(-1);
+
+  test('what is sent again is the line as it went out, whatever lol does by then', async () => {
+    await it.until(() => it.page().find(FIELD) !== null);
+    it.stage().set('home/3', { state: 'working' });
+    await it.settle();
+    await refused('also the docs', '/effort high');
+    it.stage().set('home/3', { state: 'done' });
+    await it.settle();
+    await it.press('Send again');
+    expect(last()).toEqual({ session: 'home/3', text: 'also the docs' });
+
+    await refused('fix the cart', 'and the docs');
+    it.stage().set('home/3', { state: 'working' });
+    await it.settle();
+    await it.press('Send again');
+    expect(last()).toEqual({ session: 'home/3', text: '/goal fix the cart' });
+    it.stage().set('home/3', { state: 'done' });
+    await it.type(FIELD, '');
+  });
+
+  test('a goal is back in the field as the goal it was, a message as what was chosen for it', async () => {
+    await refused('fix the cart', '');
+    expect(fieldSays(it)).toBe('/goal fix the cart');
+    await it.press('Send');
+    expect(last()).toEqual({ session: 'home/3', text: '/goal fix the cart' });
+    await it.press('Message');
+    await refused('why?', '');
+    expect(fieldSays(it)).toBe('why?');
+    expect(kept()).toBe('{"text":"why?","as":"message"}');
+    await it.press('Send');
+    expect(last()).toEqual({ session: 'home/3', text: 'why?' });
+    expect(kept()).toBeUndefined();
+  });
+
+  test('a line that arrives leaves what is written since with what was chosen for it', async () => {
+    await refused('/effort high', 'why?');
+    await it.press('Message');
+    await it.press('Send again');
+    expect(last()).toEqual({ session: 'home/3', text: '/effort high' });
+    await it.press('Send');
+    expect(last()).toEqual({ session: 'home/3', text: 'why?' });
   });
 });
 

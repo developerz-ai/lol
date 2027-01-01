@@ -489,6 +489,25 @@ Redirect use_pr_write(std::string_view pr, std::string_view dir, const Where& wh
                           scratch))};
 }
 
+// The repository in a PR's address, `https://github.com/o/r/pull/7` or `repos/o/r/pulls/7/merge`;
+// with its host where that is another one. Empty: none, or gh fills it in.
+std::string_view repo_in(std::string_view arg) {
+    constexpr std::string_view kHub = "github.com/";
+    constexpr std::string_view kRepos = "repos/";
+    if (const auto scheme = arg.find("://"); scheme != arg.npos) {
+        arg.remove_prefix(scheme + 3);
+        arg = arg.substr(0, std::min(arg.find("/pull/"), arg.find("/pulls/")));
+        arg.remove_prefix(arg.starts_with(kHub) ? kHub.size() : 0);
+    } else {
+        arg.remove_prefix(arg.starts_with('/') ? 1 : 0);
+        const auto end = arg.find("/pulls/");
+        arg = arg.starts_with(kRepos) && end != arg.npos
+                  ? arg.substr(kRepos.size(), end - kRepos.size())
+                  : std::string_view();
+    }
+    return arg.contains('{') || arg.contains('$') ? std::string_view() : arg;
+}
+
 // The checkout of another repository that a `gh` line with the words `args` goes to, by the
 // repository it names or by the `cd` in front of it. Empty: to none that is known.
 std::string other_checkout(std::span<const std::string> before,
@@ -509,6 +528,9 @@ std::string other_checkout(std::span<const std::string> before,
         }
         if (arg.starts_with("--repo=")) {
             return of(arg.substr(arg.find('=') + 1));
+        }
+        if (const auto repo = repo_in(arg); !repo.empty()) {
+            return of(repo);
         }
     }
     std::error_code ec;

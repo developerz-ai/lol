@@ -56,6 +56,7 @@ The remote line says where finished work can go, from `git remote -v` (`origin`,
 | a host gh knows no GitHub at | `origin on <host>: no GitHub that gh knows, so no PRs from here` | pushed |
 | github.com, or an Enterprise host by its name (`github.<company>`, `<company>.ghe.com`), and no login | `origin on <host>, but no PRs from here: gh is missing or not logged in (…)`, with the `gh auth login` that helps | pushed |
 | GitHub or GitHub Enterprise, gh logged in | `origin on <host>: PRs work`; `pr` and `pr_write` are offered | merged |
+| no repository, as a folder that holds several, gh logged in to github.com | none; `pr` and `pr_write` are offered, and each call names a checkout (`dir`) | as the checkout says |
 
 The line stands for the whole session, as the prefix does. gh's yes at the last start (`lol.db`) is taken at once; a no is asked again at every start and waited for (about 0.1 s), because the user may have logged in since. Agents other than main get the remote without the word on PRs.
 

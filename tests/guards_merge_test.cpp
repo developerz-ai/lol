@@ -96,7 +96,7 @@ EOF)j",
          }) {
         CAPTURE(merges);
         CHECK(refusal(merges).starts_with(
-            "not run: merge a PR with pr_write {action: \"merge\", pr: <number>}"));
+            "not run: merge a PR with pr_write {action: \"merge\", pr: <number>"));
     }
 }
 
@@ -122,6 +122,11 @@ TEST_CASE("guards: the refusal of a merge in another repository names its checko
              {"gh pr merge 7 -R o/r", "<a checkout of o/r>"},
              {"gh pr merge --repo=o/r 7", "<a checkout of o/r>"},
              {"GH_REPO=o/r gh pr merge 7", "<a checkout of o/r>"},
+             {"gh pr merge https://github.com/o/r/pull/7/files -s", "<a checkout of o/r>"},
+             {"gh pr merge https://git.corp.test/o/r/pull/7", "<a checkout of git.corp.test/o/r>"},
+             {"gh api -X PUT repos/o/r/pulls/7/merge", "<a checkout of o/r>"},
+             {"gh api -X PUT /repos/o/r/pulls/7/merge -f merge_method=squash",
+              "<a checkout of o/r>"},
              {"gh pr list -q '.[].number' | xargs -n1 gh -R o/r pr merge", "<a checkout of o/r>"},
          }) {
         CAPTURE(line);

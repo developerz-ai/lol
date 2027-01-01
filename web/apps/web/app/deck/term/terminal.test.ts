@@ -361,3 +361,34 @@ describeStage(
   },
   { globals: card.globals },
 );
+
+const slow = browser();
+const came = Promise.withResolvers<void>();
+describeStage(
+  'terminal',
+  (it) => {
+    test('what lay over a terminal that is still coming leaves it the keys', async () => {
+      // As after a reload: a browser gives none to what lies under an open window.
+      const field = () => it.page().find('[data-state] textarea');
+      await it.until(() => field() !== null);
+      it.stage().nav.open({ name: 'keys' });
+      await it.settle();
+      (it.page().find('dialog') as unknown as HTMLElement | null)?.focus();
+      expect(document.activeElement).not.toBe(field() as unknown as Element);
+      it.stage().nav.close();
+      await it.until(() => document.activeElement === (field() as unknown));
+      came.resolve();
+      await it.until(() => slow.fake.terminals.length === 1);
+      expect(field()).toBeNull();
+    });
+  },
+  {
+    globals: {
+      ...slow.globals,
+      lolXterm: async () => {
+        await came.promise;
+        return slow.fake.module;
+      },
+    },
+  },
+);

@@ -342,7 +342,11 @@ export function Desk(props: DeskProps): JSX.Element {
               fallback={
                 <div class={styles.coming}>
                   <Show when={is.focused()}>
-                    <EarlyKeys early={opener.early} place={pane} />
+                    <EarlyKeys
+                      early={opener.early}
+                      place={pane}
+                      onKeys={(focus) => keys.set(pane, focus)}
+                    />
                   </Show>
                   {t('term.opening')}
                 </div>

@@ -117,15 +117,30 @@ bool made_by_worker(std::string_view agent) {
     return !agent.empty() && agent != "main" && agent != "judge" && agent != "pulse";
 }
 
-// The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Each git or gh call ends
-// at probe_limit(). Blocks: for the pool.
-bool forge_available(const fs::path& repo_root, const CommandOwner& owner) {
+// The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. In a directory of no
+// repository, as one that holds several, the login alone: each call names a checkout then (`dir`).
+// Each git or gh call ends at probe_limit(). Blocks: for the pool.
+bool forge_available(const fs::path& repo_root, const fs::path& cwd, const CommandOwner& owner) {
     SecretEnv hidden; // from gh: its own tokens are its login, whatever else they are used for
     if (owner.secrets != nullptr) {
         hidden.add(tools::forge::kept_from_gh(owner.secrets->names()));
     }
     auto gh_owner = owner;
     gh_owner.secrets = &hidden;
+    // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
+    const auto logged_in = [&gh_owner](const fs::path& dir) {
+        const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
+        const auto authed = run_command(gh_auth, dir, probe_limit(), gh_owner);
+        if (!authed || authed->exit != 0) {
+            log::warn("forge tools off: gh auth token: {}",
+                      authed ? authed->err.shown() : authed.error());
+            return false;
+        }
+        return true;
+    };
+    if (repo_root.empty()) {
+        return logged_in(cwd);
+    }
     const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
     const auto url = run_command(remote, repo_root, probe_limit(), owner);
     if (!url || url->exit != 0 || !url->out.contains("github.com")) {
@@ -143,15 +158,7 @@ bool forge_available(const fs::path& repo_root, const CommandOwner& owner) {
         return named && named->exit == 0 &&
                named->out.find_first_not_of(" \t\r\n") != std::string::npos;
     }
-    // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
-    const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
-    const auto authed = run_command(gh_auth, repo_root, probe_limit(), gh_owner);
-    if (!authed || authed->exit != 0) {
-        log::warn("forge tools off: gh auth token: {}",
-                  authed ? authed->err.shown() : authed.error());
-        return false;
-    }
-    return true;
+    return logged_in(repo_root);
 }
 
 // Where lol.db keeps what forge_available said of a checkout at the last start.
@@ -504,21 +511,19 @@ void Session::probe_repo() {
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
     probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), probe_limit(), owner);
     repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
-    if (!repo_root_.empty()) {
-        // gh takes 100 ms to say it is logged in: where it was at the last start, the first request
-        // does not wait for it. Logged out since, gh's own error tells the model.
-        {
-            const std::scoped_lock lock(db_mutex_);
-            const auto before = store::kv::get(*db_, forge_key(repo_root_));
-            if (before) {
-                if (const auto& answer = *before; answer) {
-                    forge_before_ = *answer == "1";
-                }
+    // gh takes 100 ms to say it is logged in: where it was at the last start, the first request
+    // does not wait for it. Logged out since, gh's own error tells the model.
+    {
+        const std::scoped_lock lock(db_mutex_);
+        const auto before = store::kv::get(*db_, forge_key(repo_root_));
+        if (before) {
+            if (const auto& answer = *before; answer) {
+                forge_before_ = *answer == "1";
             }
         }
-        forge_ = forge_before_.value_or(false);
-        repo_probe_.forge = asio::post(blocking_, asio::use_future([this] { return ask_forge(); }));
     }
+    forge_ = forge_before_.value_or(false);
+    repo_probe_.forge = asio::post(blocking_, asio::use_future([this] { return ask_forge(); }));
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
         repo_probe_.gate = look_at_gate(*probe_shell_);
     }
@@ -526,7 +531,7 @@ void Session::probe_repo() {
 
 bool Session::ask_forge() {
     const auto owner = harness_owner();
-    const bool works = forge_available(repo_root_, owner);
+    const bool works = forge_available(repo_root_, cwd_, owner);
     log::info("forge tools {}", works ? "on" : "off");
     if (works != forge_before_ && !owner.stop.stop_requested()) { // an exit cut the question short
         const std::scoped_lock lock(db_mutex_);
@@ -806,9 +811,7 @@ std::expected<void, Error> Session::open_tools() {
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
         auto& set = tier == tools::Tier::main ? main_tools_ : read_only_tools_;
-        if (auto ok = tools::register_builtins(set.registry,
-                                               {.forge = !repo_root_.empty(), .tier = tier});
-            !ok) {
+        if (auto ok = tools::register_builtins(set.registry, {.forge = true, .tier = tier}); !ok) {
             return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
         }
         if (auto ok = set.registry.add(tools::mcp::gateway_tool(*mcp_, tier)); !ok) {

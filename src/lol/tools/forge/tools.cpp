@@ -168,6 +168,10 @@ std::expected<Ctx, std::string> in_checkout(const Args& args, const Ctx& ctx) {
                 there.cwd.string(),
                 ctx.scratch_dir.string()));
         }
+    } else if (!of_project(ctx) && search::enclosing_repo(ctx.cwd).empty()) {
+        return std::unexpected(std::format("{} is in no git repository: name the checkout of the "
+                                           "PR's repository with `dir`",
+                                           ctx.cwd.string()));
     }
     return there;
 }

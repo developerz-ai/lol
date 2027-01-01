@@ -603,9 +603,9 @@ describe.concurrent('the end', () => {
 
   test('GitHub shows a name in the report with its underscores', async () => {
     const report =
-      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: __init__.py, pkg/__main__.py.';
+      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: __init__.py, pkg/__main__.py. See https://example.com/__init__.py and [it](../src/__init__.py).';
     const shown =
-      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: `__init__.py`, `pkg/__main__.py`.';
+      'MADE **both**, `__all__` too:\n```py\ndef __init__(self):\n```\nChanged, not committed: `__init__.py`, `pkg/__main__.py`. See https://example.com/__init__.py and [it](../src/__init__.py).';
     const r = await use({ ...issue, lol: runs(0, [{ t: 'done', exit: 0, report }]) });
     expect(r.posted).toContain(shown);
     expect(r.summary).toContain(shown.replaceAll('\n', '  \n'));

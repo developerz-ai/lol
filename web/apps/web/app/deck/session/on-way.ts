@@ -3,14 +3,22 @@
 // field again or over it, and nothing sends it by itself, as it may be there already.
 import type { DeckId } from '../store/types';
 
-/** With the line when it was refused: it belongs in the field again. */
-type Ended = (refused: string | undefined) => void;
+/** With those that were refused, as they were sent: they belong in the field again. */
+type Ended = (refused: readonly string[]) => void;
 
-const lines = new Map<DeckId, readonly string[]>();
+interface Line {
+  /** As it went out, `/goal` and all: sent again later it means the same. */
+  readonly says: string;
+  isRefused: boolean;
+}
+
+const lines = new Map<DeckId, readonly Line[]>();
 const fields = new Map<DeckId, Ended>();
 
+const linesOf = (id: DeckId): readonly Line[] => lines.get(id) ?? [];
+
 /** The lines of this page to that task, oldest first. */
-export const onWay = (id: DeckId): readonly string[] => lines.get(id) ?? [];
+export const onWay = (id: DeckId): readonly string[] => linesOf(id).map(({ says }) => says);
 
 /** Loaded anew now, the page could not say whether they arrived. */
 export const isSaying = (): boolean => lines.size > 0;
@@ -26,22 +34,31 @@ export const fieldOf = (id: DeckId, ended: Ended): (() => void) => {
   };
 };
 
-/** `ended` is told when no field is in view. Rejects as `send` does. */
+/**
+ * `ended` is told when no field is in view. Rejects as `send` does, at once. The line itself is given
+ * back when no other to that task waits for its answer: only then the order of all is known.
+ */
 export const sayOn = async (
   id: DeckId,
-  text: string,
+  says: string,
   send: () => Promise<void>,
   ended: Ended,
 ): Promise<void> => {
-  lines.set(id, [...onWay(id), text]);
-  let refused: string | undefined = text;
+  const line: Line = { says, isRefused: false };
+  lines.set(id, [...linesOf(id), line]);
   try {
     await send();
-    refused = undefined;
+    lines.set(
+      id,
+      linesOf(id).filter((each) => each !== line),
+    );
+  } catch (error) {
+    line.isRefused = true;
+    throw error;
   } finally {
-    const left = onWay(id).toSpliced(onWay(id).indexOf(text), 1);
-    if (left.length > 0) lines.set(id, left);
-    else lines.delete(id);
-    (fields.get(id) ?? ended)(refused);
+    const isOver = linesOf(id).every(({ isRefused }) => isRefused);
+    const back = isOver ? onWay(id) : [];
+    if (isOver) lines.delete(id);
+    if (isOver || !line.isRefused) (fields.get(id) ?? ended)(back);
   }
 };

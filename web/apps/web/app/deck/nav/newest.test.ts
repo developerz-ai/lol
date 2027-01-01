@@ -177,7 +177,7 @@ test('a sheet, a question, or a file that is not saved keeps the page as it is',
 
 test('a line on its way to lol keeps the page, whatever becomes of it', async () => {
   const page = { querySelector: () => null, querySelectorAll: () => [] } as never;
-  const told: (string | undefined)[] = [];
+  const told: (readonly string[])[] = [];
   const [one, two] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const say = (answer: Promise<void>) =>
     sayOn(
@@ -194,7 +194,7 @@ test('a line on its way to lol keeps the page, whatever becomes of it', async ()
   two.reject(relayError({ code: 'offline', message: 'Not now.' }));
   await expect(all[1]).rejects.toThrow('Not now.');
   expect(nothingOpen(undefined, page)).toBe(true);
-  expect(told).toEqual([undefined, 'go on']);
+  expect(told).toEqual([[], ['go on']]);
 });
 
 test('a file on its way to a task keeps the page too, until it is there or was refused', async () => {
