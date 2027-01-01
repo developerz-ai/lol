@@ -1,11 +1,20 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
 import { Database } from 'bun:sqlite';
-import { renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { defineError } from '@ultimat3/core/page';
 import type { Me, Millis } from '@web/protocol';
 import type { KeyPair } from '../box/port';
 import { type Seal, sealWith } from '../secret';
 import { MemberStore } from './member-store';
 import { migrate } from './schema';
+
+const NoCopy = defineError<{ readonly path: string }>({
+  code: 'X_LOL_RELAY_COPY',
+  title: 'the copy would write over something else',
+  offSocket: true,
+  cause: (p) => `${p.path} is there, and is no copy of a relay's data`,
+  fix: 'relay backup /data/copy.db   # a new name, or that of a copy made before',
+});
 
 const PROBE = 'seal';
 /** The time somebody joined who has not. */
@@ -33,26 +42,26 @@ export class Store {
 
   static open(path: string, secret: string): Store {
     const db = new Database(path, { create: true, strict: true });
+    // Before all that another program may hold: a command can start at the same moment as the relay.
+    db.run('PRAGMA busy_timeout = 5000');
     db.run('PRAGMA journal_mode = WAL');
     db.run('PRAGMA synchronous = NORMAL');
     db.run('PRAGMA foreign_keys = ON');
-    db.run('PRAGMA busy_timeout = 5000');
+    // What is deleted is written over in the file, not only left out of the tables.
+    db.run('PRAGMA secure_delete = ON');
     migrate(db);
     return new Store(db, secret);
   }
 
   /** Another secret is found at the start, not at the first key somebody needs. */
   private probeSeal(): void {
+    this.db
+      .query('INSERT INTO meta (name, value) VALUES (?, ?) ON CONFLICT DO NOTHING')
+      .run(PROBE, this.seal.seal(PROBE, PROBE));
     const row = this.db
       .query<{ value: Uint8Array }, [string]>('SELECT value FROM meta WHERE name = ?')
       .get(PROBE);
-    if (row === null) {
-      this.db
-        .query('INSERT INTO meta (name, value) VALUES (?, ?)')
-        .run(PROBE, this.seal.seal(PROBE, PROBE));
-    } else {
-      this.seal.open(PROBE, row.value);
-    }
+    if (row !== null) this.seal.open(PROBE, row.value);
   }
 
   /** Made once: how a page tells this relay from another, also when its address changes. */
@@ -122,6 +131,8 @@ export class Store {
   /** Everything of a member goes with the row. */
   leave(uid: string): void {
     this.db.query('DELETE FROM members WHERE uid = ?').run(uid);
+    // They stand in the file beside as well, until that begins anew.
+    this.db.run('PRAGMA wal_checkpoint(TRUNCATE)');
   }
 
   of(uid: string): MemberStore {
@@ -147,24 +158,52 @@ export class Store {
   }
 }
 
-/** A whole copy of a database in use. */
-export const backup = (from: string, to: string): void => {
-  const db = new Database(from, { readonly: true, strict: true });
+/** How far its tables are; `null` when it cannot be read. */
+const stepOf = (path: string): number | null => {
   try {
-    db.query('VACUUM INTO ?').run(to);
-  } finally {
-    db.close();
+    using db = new Database(path, { readonly: true, strict: true });
+    return (
+      db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? null
+    );
+  } catch {
+    return null; // not there, or broken
   }
 };
 
-const beforeOf = (path: string): string => `${path}.before`;
-const halfOf = (path: string): string => `${beforeOf(path)}.half`;
+/**
+ * A database takes the name of another. What that one has written and not yet put into its file
+ * goes with it: over the new one it would break it.
+ */
+const takePlace = (from: string, of: string): void => {
+  for (const rest of ['-wal', '-shm']) rmSync(of + rest, { force: true });
+  renameSync(from, of);
+};
 
-/** Before an update: the data as the relay of now can read it. It has its name once it is whole. */
+const beforeOf = (path: string): string => `${path}.before`;
+const halfOf = (path: string): string => `${path}.half`;
+
+/**
+ * A whole copy of a database in use. It has its name once it is whole. It takes the place of a copy
+ * from before, as one that is made every day has to, and of nothing else.
+ */
+export const backup = (from: string, to: string): void => {
+  const isCopy = (): boolean => !!stepOf(to) && realpathSync(to) !== realpathSync(from);
+  if (existsSync(to) && !isCopy()) throw new NoCopy({ path: to });
+  const half = halfOf(to);
+  rmSync(half, { force: true });
+  const db = new Database(from, { readonly: true, strict: true });
+  try {
+    db.query('VACUUM INTO ?').run(half);
+  } finally {
+    db.close();
+  }
+  takePlace(half, to);
+};
+
+/** Before an update: the data as the relay of now can read it. */
 export const keep = (path: string): void => {
   forgetKept(path);
-  backup(path, halfOf(path));
-  renameSync(halfOf(path), beforeOf(path));
+  backup(path, beforeOf(path));
 };
 
 /** Which copy is there, by what the next one has otherwise; `null`: none. */
@@ -179,19 +218,8 @@ export const keptOf = (path: string): string | null => {
  */
 export const forgetKept = (path: string, which: string | null = keptOf(path)): void => {
   if (keptOf(path) !== which) return;
-  for (const copy of [beforeOf(path), halfOf(path)]) rmSync(copy, { force: true });
-};
-
-/** How far its tables are; `null` when it cannot be read. */
-const stepOf = (path: string): number | null => {
-  try {
-    using db = new Database(path, { readonly: true, strict: true });
-    return (
-      db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? null
-    );
-  } catch {
-    return null; // not there, or broken: the copy is what counts then
-  }
+  const copy = beforeOf(path);
+  for (const one of [copy, halfOf(copy)]) rmSync(one, { force: true });
 };
 
 /**
@@ -206,8 +234,6 @@ export const goBack = (path: string): boolean => {
     forgetKept(path);
     return false;
   }
-  // What was written and not yet put into the file is of the new one: over the copy it would break it.
-  for (const rest of ['-wal', '-shm']) rmSync(path + rest, { force: true });
-  renameSync(copy, path);
+  takePlace(copy, path);
   return true;
 };

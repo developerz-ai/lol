@@ -5,6 +5,7 @@ import { RelayAddressError, RelaysFullError, RelayUnknownError } from './errors'
 import {
   deleteRelay,
   insertRelay,
+  inTurn,
   placeRelays,
   RELAYS_MAX,
   type Relay,
@@ -24,9 +25,12 @@ export interface AddRelay {
 
 /** Adding one that is there already answers it, so opening a join link twice is no error. */
 export async function addRelay(input: AddRelay): Promise<Relay> {
-  const { personId } = input;
   const address = relayAddress(input.typed, input.localHttp);
   if (address === null || address.length > URL_MAX) throw new RelayAddressError();
+  return await inTurn(() => addTo(input, address));
+}
+
+async function addTo({ personId, name }: AddRelay, address: string): Promise<Relay> {
   const known = await relaysOf(personId);
   const same = known.find((relay) => relay.address === address);
   if (same !== undefined) return same;
@@ -35,7 +39,7 @@ export async function addRelay(input: AddRelay): Promise<Relay> {
   await insertRelay({
     personId,
     address,
-    name: input.name ?? relayName(address).slice(0, 60),
+    name: name ?? relayName(address).slice(0, 60),
     position: last === undefined ? 0 : last.position + 1,
   });
   const added = await relayAt(personId, address);

@@ -17,5 +17,6 @@ unitTest('these are the calls the deck has, and only one of them is for everybod
     'relayRemove',
     'relayRename',
     'relayToken',
+    'sessionsEnd',
   ]);
 });

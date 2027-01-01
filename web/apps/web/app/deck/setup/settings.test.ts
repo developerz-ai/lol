@@ -284,6 +284,15 @@ describeStage(
       await go('account');
       expect(main()).toContain('Signed in with GitHub as octo');
       expect(it.page().find('main form')?.getAttribute('action')).toBe('/auth/sign-out');
+      // Nothing is asked, as this device stays in; a refusal is said, and one can try again.
+      await it.press('Sign out other devices');
+      expect(wrong()).toHaveLength(1);
+      hub.refuses = false;
+      await it.press('Sign out other devices');
+      await it.until(() => main().includes('Your other devices are signed out.'));
+      expect([wrong(), went]).toEqual([[], []]);
+      expect(hub.calls.at(-1)).toContain('sessions');
+      hub.refuses = true;
       await it.press('Delete account');
       expect(it.text('dialog')).toContain('Delete your account here?');
       await it.press('Delete account');

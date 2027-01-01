@@ -74,6 +74,18 @@ test('the keys are asked for once, and again for a new one, at most once a minut
   expect(hub.asked).toBe(2);
 });
 
+test('a key that the hub takes back, as it leaked, counts ten minutes more', async () => {
+  const { clock, hub, why } = await make();
+  const forged = await hub.token({ exp: seconds(clock, 86_400) });
+  expect(await why(forged)).toBe('accepted');
+  await hub.rotate();
+  clock.now += 9 * 60_000;
+  expect(await why(forged)).toBe('accepted');
+  clock.now += 61_000;
+  expect(await why(forged)).toContain('key is unknown');
+  expect(hub.asked).toBe(2);
+});
+
 test('a hub that was away for a moment is asked again in a moment, and less often the longer it is', async () => {
   const { clock, hub, why } = await make();
   const token = await hub.token();

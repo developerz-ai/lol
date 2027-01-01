@@ -19,6 +19,10 @@ One image, two roles. `ROLE=migrate` applies the migrations that are missing and
 at every release, and running it twice does no harm. `ROLE=web` serves. There is no worker, no
 scheduler, no Redis and no NATS: two replicas share a Postgres 18 and nothing else.
 
+**Going back to an image from before a migration**: start it with `ROLE=web` alone. Its `ROLE=migrate`
+ends with 1 on tables it does not know (`X_DB_DRIFT`, `As of Ultimate 33.5`) and changes nothing. The
+web role does not mind what a migration added; where one took something away, only a newer image helps.
+
 It runs as user 1000 with a read-only root. `/tmp` and `/app/.x` are writable mounts, and nothing in
 them has to survive. `/healthz` says that it is alive, `/readyz` that it may have traffic; the second
 says 503 from SIGTERM on. Metrics are on `METRICS_PORT`, for inside the cluster only.
@@ -34,8 +38,12 @@ day:
 | readiness | `/readyz` | 30 s | 2 times |
 | liveness | `/healthz` | 60 s | 3 times |
 
-The price: a pod that hangs gets requests for up to a minute. A Postgres that is away is away for both
-replicas, however often they are asked.
+The price: a pod that hangs gets requests for up to a minute.
+
+**While Postgres is away both pods stay in**, `health.readiness` in `app.config.ts`. It is away for
+both, so the balancer would have none left, and `/`, `/deck` and the keys that every relay asks for
+need no database. What needs one answers with an error meanwhile. Watch `/readyz?deep=1`: it says 503
+as long as Postgres does not answer.
 
 It calls `github.com`, `api.github.com` and the push services of the browsers; with hCaptcha's keys
 `api.hcaptcha.com` as well, and `js.hcaptcha.com` when a browser says that it could not load that.
@@ -74,4 +82,5 @@ People are known by GitHub's number for them, so nobody's mail address is asked 
 **A new signing key**, without signing anybody out: put it in `HUB_SIGNING_KEY_OTHER` and deploy; swap
 the two and deploy; after 90 days, the life of the longest token, take the old one out. If the key
 has leaked, take it out at once: every page gets new tokens by itself when it is next opened, and a
-relay sends no messages until then.
+relay sends no messages until then. Relays believe the old one for ten minutes more, those that were
+not updated since v1.17 for an hour.

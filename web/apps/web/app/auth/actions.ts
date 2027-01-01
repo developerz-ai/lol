@@ -1,11 +1,26 @@
 import { action, t } from '@ultimat3/action';
-import { signOutHeaders } from '@ultimat3/auth';
+import { revokeOtherSessions, signOutHeaders } from '@ultimat3/auth';
 import { hasRequest, useRequestContext } from '@ultimat3/http';
 import { can } from '@ultimat3/policy';
 import { USE_DECK } from '../../shared/roles';
 import { appAuth } from './auth';
 import { nobodyCookie } from './cookie';
 import { deleteAccount } from './service';
+
+/**
+ * Signs out every other browser of the person, for somebody who lost one. Their push messages end
+ * with it. This one stays in, so nothing is asked before and no cookie goes.
+ */
+export const sessionsEnd = action({
+  input: t.object({}),
+  output: t.object({ ok: t.boolean }),
+  policy: can(USE_DECK),
+  async handle({ ctx }) {
+    // Without a session of its own there is none to spare.
+    await revokeOtherSessions(appAuth().sessions, ctx.actor.id, ctx.actor.sessionId ?? '');
+    return { ok: true };
+  },
+});
 
 /** Deletes everything this hub knows of the person. Their relays keep theirs until they leave them. */
 export const accountDelete = action({
