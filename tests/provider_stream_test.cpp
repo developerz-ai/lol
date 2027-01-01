@@ -930,6 +930,16 @@ TEST_CASE("stream: the halves of a character are put together within one field a
     CHECK(text_of(parts) == "A\xEF\xBF\xBD"
                             "B" +
                                 smile);
+
+    // Also where two of them come side by side.
+    const auto beside = reply_to(
+        Dialect::openai_responses,
+        {R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":0,"delta":"\ud83d"})",
+         R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":1,"delta":"\ud83c"})",
+         R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":0,"delta":"\ude00"})",
+         R"({"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":1,"delta":"\udf55"})",
+         R"({"type":"response.completed","response":{"output":[]}})"});
+    CHECK(std::get<Thinking>(beside.parts.at(0)).text == std::string(smile) + std::string(pizza));
 }
 
 TEST_CASE("stream: what lol does not read of a chunk is not kept", "[provider][stream]") {

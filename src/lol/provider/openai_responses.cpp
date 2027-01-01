@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -305,22 +306,34 @@ private:
         out.on_event(ThinkingDelta{.signature = text, .block_start = !streamed});
     }
 
+    // The parts that wait for the other half of a character: a server may send several side by
+    // side.
+    using Cuts = std::map<std::uint64_t, detail::Cut>;
+
     struct Call {
         std::string item_id{};
         std::string call_id{};
         std::string streamed{}; // the argument deltas so far; once closed, the accepted value
-        detail::Cut cut{};      // of them
+        Cuts cut{};             // of them
         bool closed = false;
     };
 
     // A piece of one part of one item: each part is a text of its own.
-    std::string_view delta_of(const boost::json::object& o, detail::Cut& cut) {
+    std::string_view delta_of(const boost::json::object& o, Cuts& cuts) {
         std::uint64_t part = 0;
         for (const auto* key : {"output_index", "content_index", "summary_index"}) {
             constexpr std::uint64_t kMost = 1U << 20U;
             part = part * kMost + static_cast<std::uint64_t>(json::int_at(o, key).value_or(-1)) + 1;
         }
-        return detail::join_halves(cut, json::string_at(o, "delta"), spare_, part);
+        constexpr std::size_t kSideBySide = 16; // none has more: the first of them gives up
+        auto& cut = cuts[part];
+        const auto delta = detail::join_halves(cut, json::string_at(o, "delta"), spare_, part);
+        if (cut.half == 0) {
+            cuts.erase(part);
+        } else if (cuts.size() > kSideBySide) {
+            cuts.erase(cuts.begin());
+        }
+        return delta;
     }
 
     // The final arguments of a call, to compare with what was streamed of them.
@@ -450,9 +463,9 @@ private:
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
     std::string phase_{};   // of the message item that is streaming
     std::string refusal_{}; // the model's own words for no
-    detail::Cut text_{};
-    detail::Cut refusing_{};
-    detail::Cut thinking_{};
+    Cuts text_{};
+    Cuts refusing_{};
+    Cuts thinking_{};
     std::string spare_{}; // join_halves()'s
     bool done_ = false;
     bool reasoning_open_ = false; // the summary of a reasoning item is streaming
