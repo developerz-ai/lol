@@ -41,14 +41,27 @@ struct Pricing {
         bool operator==(const Step&) const = default;
     };
 
+    // What a host asks at some hours, in UTC: DeepSeek twice as much on a weekday morning.
+    struct Hours {
+        std::uint8_t days = 0; // it begins on: bit 0 is Sunday, bit 6 Saturday
+        int from = 0;          // minute of the day
+        int to = 0;            // the first minute after it; not past `from`: on the next day
+        Step price{};          // of any prompt
+
+        bool operator==(const Hours&) const = default;
+    };
+
     double in = 0;
     double out = 0;
     std::optional<double> cache_read{};
     std::optional<double> cache_write{};
     std::vector<Step> steps{}; // by `from`, ascending
+    std::vector<Hours> hours{};
 
     // What a request with a prompt of that many tokens is billed at: the last step it reaches.
     [[nodiscard]] Pricing at(std::int64_t prompt) const;
+    // What holds at that moment, without `hours`: of two that do, the dearer.
+    [[nodiscard]] Pricing at_hour(SystemTime now) const;
 
     bool operator==(const Pricing&) const = default;
 };
@@ -174,7 +187,7 @@ struct CatalogResult {
 
 // What a model costs during one run.
 struct RunPrice {
-    Pricing shown{}; // from the run's first use of the model, so its numbers do not jump
+    Pricing shown{}; // on the list of the run's first use of the model, so numbers do not jump
     Pricing cap{};   // what --max-cost counts: the dearer of `shown` and the latest, per class
 };
 
@@ -221,7 +234,7 @@ public:
 
     // A run starts: prices seen from here on are the ones it shows.
     void begin_run();
-    // nullopt = no price known.
+    // At this hour; nullopt = no price known.
     [[nodiscard]] std::optional<RunPrice> run_price(std::string_view provider,
                                                     std::string_view model) const;
 

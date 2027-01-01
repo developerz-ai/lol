@@ -583,6 +583,71 @@ TEST_CASE("catalog: a run keeps the prices it started with; a cap counts the dea
     CHECK_THAT(cap.at(1000).out, Catch::Matchers::WithinAbs(2.0, 1e-9));
 }
 
+TEST_CASE("catalog: a price by the hour counts in the hours it holds", "[provider][catalog]") {
+    // Failure first: the hours were ignored, so lol showed $0.30 where $0.60 was due, and a cap
+    // let a run go to twice its limit.
+    FakeTransport t;
+    MemoryKv kv;
+    using namespace std::chrono_literals;
+    const auto monday = SystemTime{std::chrono::sys_days{std::chrono::year{2026} / 12 / 14}};
+    FakeClock clock(monday + 30min);
+    Catalog catalog(t, kv, clock);
+    const auto router = ep("r", "https://models.example.test/v1");
+    t.push(ok(R"({"data":[
+      {"id":"acme/peak","pricing":{"prompt":"0.00000015","completion":"0.0000006","overrides":[
+        {"utc_days":["monday","tuesday","wednesday","thursday","friday"],"utc_start":100,
+         "utc_end":400,"prompt":"0.0000003","completion":"0.0000012"},
+        {"utc_days":["monday","tuesday","wednesday","thursday","friday"],"utc_start":1000,
+         "utc_end":0,"prompt":"0.00000015","completion":"0.0000006"}]}},
+      {"id":"acme/night","pricing":{"prompt":"0.000002","completion":"0.000002","overrides":[
+        {"utc_start":1500,"utc_end":130,"prompt":"0.000001","completion":"0.000001"}]}},
+      {"id":"acme/friday","pricing":{"prompt":"0.000001","completion":"0.000001","overrides":[
+        {"utc_days":["friday"],"utc_start":2200,"utc_end":200,"prompt":"0.000004",
+         "completion":"0.000001"},
+        {"utc_days":["saturday"],"prompt":"0.000003","completion":"0.000003"},
+        {"utc_days":["someday"],"prompt":"0.000009","completion":"0.000009"},
+        {"utc_start":2570,"prompt":"0.000009","completion":"0.000009"}]}}]})"));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(router)).has_value());
+    const auto at = [&](std::chrono::minutes since_monday, std::string_view model) {
+        FakeClock then(monday + since_monday);
+        Catalog later(t, kv, then); // from the cache: the hours are kept with the list
+        REQUIRE(run(later.models(router)).has_value());
+        const auto price = must(later.run_price("r", model));
+        CHECK(price.shown == price.cap);
+        CHECK(price.shown.hours.empty());
+        return price.cap;
+    };
+    const auto costs = [&](std::chrono::minutes when, std::string_view model, double in) {
+        INFO(model << " at " << when.count() << " min");
+        CHECK_THAT(at(when, model).in, Catch::Matchers::WithinAbs(in, 1e-9));
+    };
+    costs(59min, "acme/peak", 0.15);
+    costs(1h, "acme/peak", 0.3);
+    costs(3h + 59min, "acme/peak", 0.3);
+    costs(4h, "acme/peak", 0.15);
+    CHECK_THAT(at(2h, "acme/peak").out, Catch::Matchers::WithinAbs(1.2, 1e-9));
+    // Past midnight, every day.
+    costs(1h + 29min, "acme/night", 1);
+    costs(1h + 30min, "acme/night", 2);
+    costs(5h + 15h, "acme/night", 1);
+    // Friday's night is over on Saturday, and of two that hold at once the dearer counts.
+    constexpr auto kFriday = 4 * 24h;
+    costs(kFriday + 1h, "acme/friday", 1);
+    costs(kFriday + 22h, "acme/friday", 4);
+    costs(kFriday + 25h, "acme/friday", 4);
+    CHECK_THAT(at(kFriday + 25h, "acme/friday").out, Catch::Matchers::WithinAbs(3, 1e-9));
+    costs(kFriday + 27h, "acme/friday", 3);
+    costs(kFriday + 48h, "acme/friday", 1);
+
+    // One run goes through the hours: what it shows is that of the hour, too.
+    CHECK_THAT(must(catalog.run_price("r", "acme/peak")).shown.in,
+               Catch::Matchers::WithinAbs(0.15, 1e-9));
+    clock.advance(1h);
+    CHECK_THAT(must(catalog.run_price("r", "acme/peak")).shown.in,
+               Catch::Matchers::WithinAbs(0.3, 1e-9));
+}
+
 TEST_CASE("catalog: a long prompt's prices are read from every list that has them",
           "[provider][catalog]") {
     // Failure first: they were ignored, so a 150k prompt to Claude Haiku showed, and counted for

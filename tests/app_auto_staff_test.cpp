@@ -211,7 +211,7 @@ TEST_CASE("auto staff: picks from main's profile only, and asks for the scores o
     World w;
     const auto picks = w.pick("work/z-ai/glm-5.4");
     CHECK(picks.plan == "work/anthropic/claude-fable-5.2");
-    CHECK(picks.worker == "work/meta/muse-ember-1.1");
+    CHECK(picks.worker == "work/deepseek/deepseek-v4.1-flash-1017");
     for (const auto& p : picks.choices) {
         CHECK(p.ref.starts_with("work/"));
     }
@@ -241,7 +241,7 @@ TEST_CASE("auto staff: a provider that hangs on its first list is passed over, t
     const auto picks = w.pick("work/z-ai/glm-5.4");
     CHECK(w.web.asked("three.example.test") > 0);
     CHECK(picks.plan == "work/anthropic/claude-fable-5.2");
-    CHECK(picks.worker == "work/meta/muse-ember-1.1");
+    CHECK(picks.worker == "work/deepseek/deepseek-v4.1-flash-1017");
 }
 
 TEST_CASE("auto staff: a score index that hangs is no index: prices stand for strength",

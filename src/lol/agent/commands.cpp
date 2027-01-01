@@ -641,12 +641,16 @@ prepare(const Invocation& inv,
         p.goal = inv.args;
         co_return p;
     case K::goal:
-        if (inv.args.empty()) {
-            co_return std::unexpected("nothing to do: type a goal");
-        }
-        [[fallthrough]];
     case K::feature:
     case K::planx:
+        if (inv.args.empty()) { // the plan the session wrote is `args` by now
+            co_return std::unexpected(std::format("nothing to do: type a goal{}",
+                                                  inv.kind == K::feature
+                                                      ? " (alone it builds the plan this session "
+                                                        "wrote, and this session wrote no plan)"
+                                                      : ""));
+        }
+        [[fallthrough]];
     case K::init: {
         p.goal = inv.args.empty() ? std::string("/") + inv.name : inv.args;
         p.run = true;

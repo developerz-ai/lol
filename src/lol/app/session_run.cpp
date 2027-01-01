@@ -51,6 +51,12 @@ judge_checks(asio::awaitable<std::vector<CheckList::Check>> checks) {
     co_return for_judge(now);
 }
 
+asio::awaitable<std::vector<std::string>> check_pins(std::shared_ptr<RunFacts> facts,
+                                                     asio::any_io_executor pool) {
+    co_await checks_now(facts, pool);
+    co_return as_pins(facts->check_rows());
+}
+
 constexpr std::size_t kNamed = 5; // of what a run leaves, in a line under its question
 
 // The answers to `ask` as a compaction pins them: they hold at every one, not only at a hand-over.
@@ -714,6 +720,9 @@ Outcome Session::run_input(const std::string& line,
         invocation.name = "goal";
     }
     const bool plain = invocation.kind == Kind::plain;
+    if (invocation.kind == Kind::feature && invocation.args.empty()) {
+        invocation.args = plan_to_build(); // empty without one, which is refused
+    }
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
                                             commands,
@@ -1000,6 +1009,7 @@ Outcome Session::run(Work work) {
             if (working != nullptr) {
                 note_sent(*working, model);
             }
+            none_under_way();
             (void)save_messages(history, work_state()); // logged; the next one saves it too
             if (auto prs = facts_->ledger().entries(); prs != ledger_seen) {
                 ledger_seen = std::move(prs);
@@ -1012,12 +1022,13 @@ Outcome Session::run(Work work) {
             save_work();
             keep_plan_status();
         },
-        [&loaded_run](const provider::ToolCall& call) {
+        [this, &loaded_run](const provider::ToolCall& call) {
+            note_under_way(call);
             if (const auto name = run_loaded_by(call); !name.empty()) {
                 loaded_run = name;
             }
         });
-    // What a compaction pins of the run's progress: its plan, what changed, its PRs.
+    // What a compaction pins of the run's progress: its plan, its checks, what changed, its PRs.
     agent::RunProgress progress(
         *shell_,
         repo_root_.empty() ? cwd_ : repo_root_,
@@ -1032,7 +1043,8 @@ Outcome Session::run(Work work) {
                             : std::move(wrote);
              },
          .start = [&work] { return work.run.start_commit; },
-         .ledger = &facts_->ledger()});
+         .ledger = &facts_->ledger(),
+         .checks = [this] { return check_pins(facts_, blocking_.get_executor()); }});
     agent::AgentSpec spec;
     spec.models = {model};
     spec.session = session_secret_; // the session key's secret (RT1)
@@ -1375,6 +1387,7 @@ Outcome Session::run(Work work) {
         work.run.user_work.value().as_of = agent::wall_clock_ns();
     }
     fanout_.finish_text("main");
+    none_under_way();
     history_ = agent.history();
     note_sent(agent, model);
     if (agent.heard()) {
@@ -1535,6 +1548,9 @@ Outcome Session::run(Work work) {
                     : out.interrupted ? std::optional{CutOff::esc}
                     : closing         ? std::optional{CutOff::closed}
                                       : std::optional{CutOff::failed});
+    }
+    if (finished) {
+        note_plan(work.run.goal);
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
     // An Esc on news paused the run beside it, and so do questions asked on news: that is what

@@ -440,10 +440,11 @@ private:
 // False turns it off everywhere: the one switch if the eval A/B says it does not pay.
 inline constexpr bool kReasonByDefault = true;
 
-// Under this input price (USD per million tokens, the catalog's Pricing::in) a model is cheap
-// (02 § Reasoning): good value at more thinking. Frontier models cost more; an unknown price is
-// taken as smart.
+// Under both prices (USD per million tokens, the catalog's Pricing) a model is cheap (02 §
+// Reasoning): good value at more thinking, which is billed as output. Frontier models cost more; an
+// unknown price is taken as smart.
 inline constexpr double kCheapInputUsdPerMtok = 1.0;
+inline constexpr double kCheapOutputUsdPerMtok = 5.0;
 
 enum class Tier : std::uint8_t { smart, cheap };
 

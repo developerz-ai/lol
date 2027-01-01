@@ -569,7 +569,7 @@ TEST_CASE("models: one slow router holds no screen, and the others' accounts are
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,
-                                       .blocking = blocking,
+                                       .blocking = blocking.get_executor(),
                                        .main_model = [] { return std::string{"home.router/x"}; },
                                        .accounts_wait = std::chrono::milliseconds{100}}};
     CHECK(models.profile_in_use() == "home");
@@ -620,7 +620,7 @@ TEST_CASE("models: a provider whose list hangs holds up the others' for a moment
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,
-                                       .blocking = blocking,
+                                       .blocking = blocking.get_executor(),
                                        .main_model = [] { return std::string{"home/x"}; }}};
     auto work = boost::asio::make_work_guard(io);
     std::jthread thread([&] { io.run(); });
@@ -4136,12 +4136,15 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     CHECK(app::effort_for("judge", Tier::cheap) == R::high);
     CHECK(app::effort_for("plan", Tier::cheap) == R::high);
     CHECK(app::effort_for("review:src/net", Tier::cheap) == R::high);
-    // The tier from the catalog's input price; an unknown one is smart.
+    // The tier from the catalog's prices; an unknown one is smart.
     CHECK(app::tier_of(std::nullopt) == Tier::smart);
     CHECK(app::tier_of(provider::Pricing{.in = 0.07, .out = 1.4}) == Tier::cheap);
     CHECK(app::tier_of(provider::Pricing{.in = app::kCheapInputUsdPerMtok, .out = 5}) ==
           Tier::smart);
     CHECK(app::tier_of(provider::Pricing{.in = 3, .out = 15}) == Tier::smart);
+    // Failure first: a low input price alone had Kimi K3 think much, at $15.90 per million tokens.
+    CHECK(app::tier_of(provider::Pricing{.in = 0.19, .out = 15.9}) == Tier::smart);
+    CHECK(app::tier_of(provider::Pricing{.in = 0.75, .out = 4.5}) == Tier::cheap);
 
     Rig r;
     auto hub = r.hub(false);
@@ -4424,7 +4427,7 @@ TEST_CASE("failover: the words resolve to a chain that changes nothing until it 
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,
-                                       .blocking = blocking,
+                                       .blocking = blocking.get_executor(),
                                        .main_model = [] { return std::string{}; }}};
     const app::ModelListing listing{
         .providers = {{.name = "openrouter",
@@ -4462,7 +4465,7 @@ TEST_CASE("models: which host is said in words, beside `then`, `from` and a full
                                        .catalog = r.catalog,
                                        .scrubber = scrubber,
                                        .io = io,
-                                       .blocking = blocking,
+                                       .blocking = blocking.get_executor(),
                                        .main_model = [] { return std::string{}; }}};
     const app::ModelListing listing{
         .providers = {{.name = "openrouter",

@@ -572,6 +572,20 @@ void RunFacts::meet_locked(Pending& fresh) {
     }
 }
 
+void RunFacts::queued(std::string_view agent, std::string_view name, bool waits) {
+    constexpr std::string_view kCut = " …"; // a long one is its first words
+    if (name.ends_with(kCut)) {
+        name.remove_suffix(kCut.size());
+    }
+    const std::scoped_lock lock(mutex_);
+    for (auto& [key, pending] : calls_) {
+        if (key.first == agent && text_arg(pending.call, "command").contains(name)) {
+            pending.queues = waits;
+            pending.dequeued = waits ? std::nullopt : std::optional{clock_()};
+        }
+    }
+}
+
 void RunFacts::starts(const std::string& agent,
                       const std::string& call,
                       const fs::path& cwd,
@@ -848,6 +862,9 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
             gates_.insert_or_assign(pending.agent, checks_.checks().back().command);
         }
     }
+    if (const auto other = other_run(pending.call, result, ended.shown, pending.scripts)) {
+        checks_.other(*other, pending.started);
+    }
     stopwatch_.ended(ended);
 }
 
@@ -868,8 +885,11 @@ std::vector<PastCheck> RunFacts::cut_off_locked(std::span<const PastCheck> known
         if (key.first != "main") {
             continue;
         }
-        const auto after =
-            std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
+        const auto after = std::chrono::duration_cast<std::chrono::milliseconds>(
+            clock_() - pending.dequeued.value_or(pending.at));
+        // One that is stopped in the queue leaves it then.
+        const bool began =
+            !pending.queues && (!pending.dequeued || after >= std::chrono::seconds{1});
         // As if it had passed: which of them it was at, nobody knows.
         for (const auto& check : check_facts(pending.call,
                                              {.call_id = {}, .content = "exit=0"},
@@ -879,6 +899,9 @@ std::vector<PastCheck> RunFacts::cut_off_locked(std::span<const PastCheck> known
                     return past.command == check.command && past.exit > 0;
                 })) {
                 out.push_back(cut_off(check.command, after));
+                if (!began) {
+                    out.back().hidden_by = "never began: it waited for a heavy slot";
+                }
             }
         }
     }

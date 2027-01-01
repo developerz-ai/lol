@@ -220,6 +220,19 @@ TEST_CASE("prepare: built-in commands render, /feature and /goal are judged", "[
     CHECK(g->goal == "why is it slow?"); // the judge holds it to the words, not to the prompt
 }
 
+TEST_CASE("prepare: a run without a goal is refused, as the name of its command is none",
+          "[agent][commands]") {
+    FakeShell sh;
+    const TempDir d;
+    for (const std::string_view line : {"/goal", "/planx", "/planx  ", "/feature"}) {
+        INFO(line);
+        const auto p = prep(parse_input(line, {}), {}, sh, d.path());
+        REQUIRE_FALSE(p);
+        CHECK(p.error().starts_with("nothing to do: type a goal"));
+        CHECK(p.error().contains("this session wrote no plan") == (line == "/feature"));
+    }
+}
+
 TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any other is a message",
           "[agent][commands]") {
     imports::CommandCatalog cat;
@@ -228,8 +241,14 @@ TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any oth
     }
     FakeShell sh;
     const TempDir d;
-    for (const std::string_view run :
-         {"/goal x", "/feature x", "/planx x", "/lgoal", "/lfeature", "/lplanx", "/linit"}) {
+    for (const std::string_view run : {"/goal x",
+                                       "/feature x",
+                                       "/planx x",
+                                       "/init",
+                                       "/lgoal",
+                                       "/lfeature",
+                                       "/lplanx",
+                                       "/linit"}) {
         INFO(run);
         const auto p = prep(parse_input(run, cat), cat, sh, d.path());
         CHECK((p && p->run));

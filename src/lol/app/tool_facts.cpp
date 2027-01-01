@@ -647,6 +647,61 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
     return out;
 }
 
+std::optional<CheckFact> other_run(const provider::ToolCall& call,
+                                   const provider::ToolResult& result,
+                                   const std::function<std::string(const std::string&)>& shown,
+                                   const Scripts& scripts) {
+    static constexpr auto kNoCheck = std::to_array<std::string_view>(
+        {"for",   "case",  "done",   "fi",     "esac",   "}",      "cd",      "set",  "exit",
+         "true",  "false", "echo",   "printf", "export", "source", ".",       "test", "[",
+         "[[",    "cat",   "head",   "tail",   "less",   "grep",   "egrep",   "rg",   "ls",
+         "tree",  "find",  "fd",     "sed",    "awk",    "sort",   "wc",      "diff", "cmp",
+         "stat",  "file",  "du",     "df",     "jq",     "yq",     "which",   "type", "git",
+         "gh",    "glab",  "mkdir",  "rmdir",  "rm",     "cp",     "mv",      "ln",   "touch",
+         "chmod", "chown", "ps",     "pgrep",  "pkill",  "kill",   "killall", "lsof", "ss",
+         "sleep", "wait",  "curl",   "wget",   "ssh",    "scp",    "rsync",   "nc",   "ping",
+         "dig",   "psql",  "docker", "podman", "kubectl"});
+    const auto exit = agent::bash_exit_code(result.content);
+    if (call.name != "bash" || !exit) {
+        return std::nullopt;
+    }
+    const auto line = arg(call, "command");
+    const auto commands = commands_of(line);
+    const LineExits exits(commands, *exit, printed_by(result.content));
+    const auto dirs = dirs_of(commands);
+    for (auto i = commands.size(); i-- > 0;) {
+        if (is_check(commands[i], dirs[i], scripts)) {
+            return std::nullopt;
+        }
+        const auto words = words_of(commands[i].text);
+        const auto program = program_of(words);
+        if (program.empty() || exits.left_out(i) ||
+            std::ranges::contains(kNoCheck,
+                                  std::string_view{program[0]}.substr(program[0].rfind('/') + 1))) {
+            continue;
+        }
+        const auto ended = exits.of(i);
+        if (!ended) {
+            return std::nullopt;
+        }
+        // Red, any command of its list may have been: all of them are its name.
+        auto [first, last] = exits.list_of(i);
+        if (*ended == 0) {
+            first = i;
+            last = i + 1;
+        }
+        while (first < i && starts(program_of(words_of(commands[first].text)), {"cd"})) {
+            ++first; // it is in `dirs`
+        }
+        auto name = without_redirects(past_keywords(as_written(commands, first, last - 1)));
+        const auto dir = shown ? shown(dirs[first]) : dirs[first];
+        return CheckFact{.command =
+                             dir.empty() ? std::move(name) : std::format("cd {} && {}", dir, name),
+                         .exit = ended};
+    }
+    return std::nullopt;
+}
+
 namespace {
 
 // A check that failed behind a command that worked: `make test | tail -5` ends 0.

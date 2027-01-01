@@ -115,6 +115,9 @@ public:
                std::string_view result,
                const std::stop_token& stop);
     void task_ended(const std::string& task, std::string result, const std::stop_token& stop);
+    // The command of `agent`'s that lol calls `name` waits for a heavy slot, or waits no more: it
+    // has one, or it was stopped.
+    void queued(std::string_view agent, std::string_view name, bool waits);
     // agent::Toolbox::files_now(): a TreePrint of the checkout `cwd` is in, as text. From where
     // starts() is, for kLookBound at most.
     [[nodiscard]] std::string files_now(const std::filesystem::path& cwd,
@@ -167,6 +170,8 @@ private:
         std::chrono::steady_clock::time_point at{};
         std::chrono::system_clock::time_point since{}; // the same by the clock on the wall
         std::optional<std::chrono::steady_clock::time_point> over{};
+        bool queues = false; // for a heavy slot: it has not begun
+        std::optional<std::chrono::steady_clock::time_point> dequeued{};
         std::set<std::string> trees{}; // the checkouts it may write to
         bool beside = false;           // another one was at work in one of them meanwhile
         std::uint64_t as_of = 0;       // CheckList::Ran::as_of

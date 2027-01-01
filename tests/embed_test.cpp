@@ -403,7 +403,10 @@ TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]")
     contains("prompts/subagent.md", "(`skill pr-land`)");
     contains("prompts/commands/init.md", "**A walking skeleton**");
     contains("prompts/commands/init.md", "`gh repo create --private`");
-    contains("prompts/commands/init.md", "No `.claude/commands/planx.md` or `feature.md`");
+    // Failure first: it said that a repo's file shadows the built-in, and nothing of how lol finds
+    // the gate (gate_commands()).
+    contains("prompts/commands/init.md", "a second workflow (`lfeature`) to keep in step");
+    contains("prompts/commands/init.md", "its line ending in `# the gate`");
     contains("prompts/commands/planx.md", "each writing its own `findings/<area>.md`");
     contains("prompts/commands/planx.md", "one `<NN>-<pr>.md` per PR, few and big");
     contains("skills/deep-dive/SKILL.md", "**Hunt**");
@@ -529,7 +532,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/commands/goal.md", "none → committed on the branch you were on");
     // Beside a remote that is no GitHub, 4 runs of 14 looked for a login, and 3 told the user to
     // fix one; others left the work unpushed (plan 2026/12/23/104).
-    contains("prompts/commands/goal.md", "a remote without PRs → pushed, with no hunt for a login");
+    contains("prompts/commands/goal.md", "a remote without PRs → pushed, no login hunt, say so");
     contains("prompts/commands/feature.md", "ends at a verified commit on the branch you were on");
     // 19 of 92 turns held nothing but a `todo` call, the last one before the report among them.
     contains("prompts/system.md", "a `todo` update always goes with another call");
