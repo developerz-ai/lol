@@ -392,6 +392,10 @@ TEST_CASE("os: signal_sessions reaches who left the leader's group, and nobody e
     CHECK_FALSE(readable_within(told.get(), 50));
     CHECK(os::signal_sessions(leaders, SIGKILL));
     CHECK(readable_within(told.get(), 3000));
+    siginfo_t info{}; // what became of the leader, should it not run
+    (void)::waitid(P_PID, static_cast<id_t>(leader.pid()), &info, WEXITED | WNOWAIT | WNOHANG);
+    CAPTURE(info.si_pid, info.si_code, info.si_status, ::kill(leader.pid(), 0));
+    CHECK(info.si_pid == 0);
     CHECK(os::start_time(leader.pid()));
 }
 

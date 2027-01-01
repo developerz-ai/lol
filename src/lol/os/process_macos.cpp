@@ -375,8 +375,8 @@ bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept {
     bool any = false;
     for (std::size_t i = 0; bytes > 0 && i < static_cast<std::size_t>(bytes) / sizeof(pid_t); ++i) {
         const pid_t session = pids.at(i) > 0 ? ::getsid(pids.at(i)) : -1;
-        if (session > 0 && std::ranges::contains(leaders, session) &&
-            ::getpgid(pids.at(i)) != session) {
+        const pid_t group = session > 0 ? ::getpgid(pids.at(i)) : -1; // -1: nobody can say
+        if (group > 0 && group != session && std::ranges::contains(leaders, session)) {
             any = ::kill(pids.at(i), signal) == 0 || any;
         }
     }
