@@ -87,8 +87,9 @@ private:
     [[nodiscard]] bool done_since(const std::string& key, TimePoint since);
     // Whether a lol other than this process holds a session open (or that cannot be told).
     [[nodiscard]] bool another_lol_live();
-    [[nodiscard]] Result<std::set<std::string, std::less<>>>
-    referenced(const std::vector<std::filesystem::path>& dirs);
+    // Takes the files out of `old`, found in `dirs`, that an open session's messages name.
+    [[nodiscard]] Result<void> spare_referenced(const std::vector<std::filesystem::path>& dirs,
+                                                std::set<std::string, std::less<>>& old);
     Db* db_;
     Paths paths_;
 

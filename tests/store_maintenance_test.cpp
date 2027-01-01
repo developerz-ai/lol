@@ -552,10 +552,10 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     };
     says("cat ./tmp/lol/plan.md|head -3 && wc -l tmp/lol/out/a.log");
     says("What is left is in tmp/lol/left.txt.");
-    // A name may hold what ends one elsewhere: where nobody can tell, the file stays.
+    // A name may hold what ends one elsewhere.
     says("see tmp/lol/build:debug.log, tmp/lol/a|b&c.txt: (tmp/lol/out(1).txt).");
     says(R"(cat 'tmp/lol/my notes.txt' \"tmp/lol/two words.md\" tmp/lol/the\\ last\\ one.md\nls)");
-    // However many of them it holds: in quotes, or with the shell's backslash, its end is known.
+    // However many of them it holds.
     const auto blanks = std::string(40, ' ');
     says(std::format(R"(cat 'tmp/lol/a{}.txt' \"tmp/lol/b{}.txt\")", blanks, blanks));
     std::string escaped;
@@ -564,7 +564,15 @@ TEST_CASE("maintenance: a scratch file an open session names from its checkout s
     }
     says(std::format("cat tmp/lol/c{}.txt", escaped));
     says(R"(cat 'tmp/lol/build\\debug.log' 'tmp/lol/say \"hi\" twice.txt')");
+    // Nor do quotes end one that stands in the other kind, or behind a backslash.
+    says(std::format(R"(cat \"tmp/lol/d{}'s.txt\" 'tmp/lol/e{}\"s.txt')", blanks, blanks));
+    says(R"(cat 'tmp/lol/it'\\''s.txt' tmp/lol/\"my own\".txt tmp/lol/one\\ \\(1\\).txt)");
     std::vector<std::string> kept{R"(build\debug.log)",
+                                  "d" + blanks + "'s.txt",
+                                  "e" + blanks + "\"s.txt",
+                                  "it's.txt",
+                                  "my own.txt",
+                                  "one (1).txt",
                                   R"(say "hi" twice.txt)",
                                   "my notes.txt",
                                   "two words.md",
@@ -926,8 +934,10 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
           "[store]") {
     Fixture f;
     const auto repo = make_repo(f.dir.path() / "repo");
-    // A window holds a session: the scratch job reads its messages for the spills it names.
+    // A window holds a session: the scratch job asks its messages for the old file it found.
     const auto window = SessionLock::acquire(f.paths.locks(), f.session_in(repo)).value();
+    const auto old = repo / "tmp" / "lol" / "old.log";
+    write_file(old, "x");
     // Each lol exits while the scratch job works: the stop lands as its query starts.
     std::stop_source stop;
     const auto cut_at_scratch = [&stop](Db& db) {
@@ -955,6 +965,7 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
     cut_at_scratch(f.db);
     REQUIRE(f.maintenance.claim().value());
     CHECK(jobs_of(f.maintenance.run(stop.get_token())) == std::vector<std::string>{"sessions"});
+    CHECK(fs::exists(old)); // nobody said yet that no message names it
     REQUIRE(f.maintenance.unclaim().value());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
 
