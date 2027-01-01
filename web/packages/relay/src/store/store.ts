@@ -1,6 +1,15 @@
 // relay.db: who is a member, and through `MemberStore` what is theirs.
 import { Database, SQLiteError } from 'bun:sqlite';
-import { existsSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { defineError } from '@ultimat3/core/page';
 import type { Me, Millis } from '@web/protocol';
 import type { KeyPair } from '../box/port';
@@ -12,7 +21,7 @@ const NoCopy = defineError<{ readonly path: string }>({
   code: 'X_LOL_RELAY_COPY',
   title: 'the copy would write over something else',
   offSocket: true,
-  cause: (p) => `${p.path} is there, and is no copy of a relay's data`,
+  cause: (p) => `${p.path} is there, and is no copy of this relay's data`,
   fix: 'relay backup /data/copy.db   # a new name, or that of a copy made before',
 });
 
@@ -175,17 +184,34 @@ export class Store {
   }
 }
 
-/** How far its tables are; `null` when it cannot be read. */
-const stepOf = (path: string): number | null => {
+/** What `ask` answers of a database; `null` when it cannot be read. */
+const ofFile = <T>(path: string, ask: (db: Database) => T | null): T | null => {
   try {
     using db = new Database(path, { readonly: true, strict: true });
-    return (
-      db.query<{ user_version: number }, []>('PRAGMA user_version').get()?.user_version ?? null
-    );
+    return ask(db);
   } catch {
-    return null; // not there, or broken
+    return null; // not there, broken, or another program's
   }
 };
+
+/** How far its tables are. */
+const stepOf = (path: string): number | null =>
+  ofFile(
+    path,
+    (db) =>
+      db.query<{ n: number }, []>('SELECT user_version AS n FROM pragma_user_version').get()?.n ??
+      null,
+  );
+
+/** Whose data it is: the probe is sealed once, with a salt of its own, when a relay's data begins. */
+const relayOf = (path: string): string | null =>
+  ofFile(
+    path,
+    (db) =>
+      db
+        .query<{ seal: string }, [string]>('SELECT hex(value) AS seal FROM meta WHERE name = ?')
+        .get(PROBE)?.seal ?? null,
+  );
 
 /**
  * A database takes the name of another. What that one has written and not yet put into its file
@@ -197,24 +223,39 @@ const takePlace = (from: string, of: string): void => {
 };
 
 const beforeOf = (path: string): string => `${path}.before`;
-const halfOf = (path: string): string => `${path}.half`;
+
+/** A folder of its own for a copy that is not whole yet: whatever else has a name here is not ours. */
+const halfOf = (path: string): string => `${path}.half-`;
+const forgetHalves = (path: string): void => {
+  const half = basename(halfOf(path));
+  for (const name of readdirSync(dirname(path))) {
+    // As `mkdtemp` ends them.
+    if (name.startsWith(half) && name.length === half.length + 6) {
+      rmSync(join(dirname(path), name), { recursive: true, force: true });
+    }
+  }
+};
 
 /**
  * A whole copy of a database in use. It has its name once it is whole. It takes the place of a copy
- * from before, as one that is made every day has to, and of nothing else.
+ * of the same relay's from before, as one that is made every day has to, and of nothing else.
  */
 export const backup = (from: string, to: string): void => {
-  const isCopy = (): boolean => !!stepOf(to) && realpathSync(to) !== realpathSync(from);
+  const isCopy = (): boolean => {
+    const relay = relayOf(to);
+    return relay !== null && relay === relayOf(from) && realpathSync(to) !== realpathSync(from);
+  };
   if (existsSync(to) && !isCopy()) throw new NoCopy({ path: to });
-  const half = halfOf(to);
-  rmSync(half, { force: true });
-  const db = new Database(from, { readonly: true, strict: true });
+  forgetHalves(to); // of one that was cut off
+  const half = mkdtempSync(halfOf(to));
   try {
-    db.query('VACUUM INTO ?').run(half);
+    const whole = join(half, 'copy.db');
+    using db = new Database(from, { readonly: true, strict: true });
+    db.query('VACUUM INTO ?').run(whole);
+    takePlace(whole, to);
   } finally {
-    db.close();
+    rmSync(half, { recursive: true, force: true });
   }
-  takePlace(half, to);
 };
 
 /** Before an update: the data as the relay of now can read it. */
@@ -236,7 +277,8 @@ export const keptOf = (path: string): string | null => {
 export const forgetKept = (path: string, which: string | null = keptOf(path)): void => {
   if (keptOf(path) !== which) return;
   const copy = beforeOf(path);
-  for (const one of [copy, halfOf(copy)]) rmSync(one, { force: true });
+  rmSync(copy, { force: true });
+  forgetHalves(copy);
 };
 
 /**

@@ -113,9 +113,14 @@ if (import.meta.main) {
   const dirs = process.argv.slice(2);
   const found = dirs.map((dir) => ({ dir, packages: packagesIn(dir) }));
   const empty = found.filter(({ packages }) => packages.length === 0).map(({ dir }) => dir);
-  const { text, without } = notices([...found.flatMap(({ packages }) => packages), await bunOwn()]);
-  for (const name of without) console.error(`notices: ${name} has no licence text`);
   for (const dir of empty) console.error(`notices: no packages in ${dir}`);
-  if (dirs.length === 0 || without.length > 0 || empty.length > 0) process.exit(1);
-  await Bun.write(Bun.stdout, text);
+  const whole = (packages: readonly Package[]): string => {
+    const { text, without } = notices(packages);
+    for (const name of without) console.error(`notices: ${name} has no licence text`);
+    if (dirs.length === 0 || without.length > 0 || empty.length > 0) process.exit(1);
+    return text;
+  };
+  const packages = found.flatMap((each) => each.packages);
+  whole(packages); // what is wrong here is said without the network
+  await Bun.write(Bun.stdout, whole([...packages, await bunOwn()]));
 }
