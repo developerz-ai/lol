@@ -283,6 +283,9 @@ struct Kinds : Trash {
         INFO(kept_why(r, wt));
         CHECK(kept_why(r, wt).starts_with("ignored " + why));
         CHECK(files(wt) == before);
+        // Each prune looks at every worktree there is: with the kept ones left, the eighteenth of a
+        // case was the eighteenth time for the first.
+        git.git(root, {"worktree", "remove", "--force", wt.string()});
     }
 };
 

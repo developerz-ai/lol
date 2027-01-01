@@ -17,6 +17,9 @@ vcpkg_from_github(
         wake.patch # ic_set_wake_handler: a line that comes from elsewhere (LOL_LINK) while it waits for a key
         history.patch # ic_history_add_older; an older line that is changed leaves the draft alone
         typing.patch # a letter that is typed draws its own row, and several rows show at once
+        picture.patch # an emoji of several code points is one character of two columns
+        search.patch # Ctrl-R starts empty, and takes no line that does not match
+        modified-keys.patch # Shift-Enter as xterm's modifyOtherKeys sends it
         no-locale.patch # setlocale() and a fork() on another thread deadlock on macOS
 )
 

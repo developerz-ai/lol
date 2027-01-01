@@ -121,6 +121,26 @@ TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
         CHECK(run_of({"-p", word}).prompt == word); // a script's prompt is never guessed at
         CHECK(run_of({word, "the", "parser"}).prompt == std::string{word} + " the parser");
     }
+    // Beside a flag too, where a subcommand's own name is none: it has to come first.
+    for (const auto& args : {Args{"-m", "small", "models"},
+                             Args{"models", "-m", "small"},
+                             Args{"-w", "wt1", "modles"},
+                             Args{"--max-cost", "5", "help"}}) {
+        INFO(args.front() << " " << args[1]);
+        const bool first = args.front() == "models"; // a subcommand's usage error, as it was
+        const auto parsed = parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().message.contains(
+            first ? "usage: lol models" : "beside a flag is no command: did you mean "));
+    }
+    CHECK(parse(Args{"-m", "small", "models"}).error().message ==
+          "models beside a flag is no command: did you mean lol models?\n"
+          "fix: lol models, or, when it is your prompt, -- before it: -- models");
+    CHECK(run_of({"-m", "small", "--", "models"}).prompt == "models");
+    CHECK(run_of({"-m", "small", "-p", "models"}).prompt == "models");
+    CHECK(run_of({"-m", "small", "refactor"}).prompt == "refactor");
+    CHECK(run_of({"-m", "small", "models", "are", "slow"}).prompt == "models are slow");
+    CHECK(run_of({"-c", "continue"}).prompt == "continue"); // to the session: an answer
     // A command of the REPL and a `!` line are what they say, however near.
     for (const auto* prompt : {"/init",
                                "/resume",
@@ -150,6 +170,29 @@ TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") 
         CHECK(parsed.error().message.find("\nusage: lol " + std::string{args.front()}) !=
               std::string::npos);
     }
+}
+
+TEST_CASE("cli: a flag a subcommand does not have is named as one, not as a profile", "[cli]") {
+    for (const auto* sub : {"models", "use"}) {
+        const auto parsed = lol::cli::parse(Args{sub, "--json"});
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(
+            parsed.error().message.starts_with(std::string{sub} + " has no flag --json\nusage: "));
+        CHECK_FALSE(parsed.error().json); // it prints no events
+    }
+}
+
+TEST_CASE("cli: a usage error says when it is a --json run's", "[cli]") {
+    const auto json = [](const Args& args) {
+        const auto parsed = lol::cli::parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        return parsed.error().json;
+    };
+    CHECK(json({"-p", "--json", "--nope", "hi"}));
+    CHECK(json({"-p", "--max-cost", "0", "hi", "--json"}));
+    CHECK(json({"--json", "hi"}));
+    CHECK_FALSE(json({"-p", "--nope", "hi"}));
+    CHECK_FALSE(json({"-p", "--nope", "--", "--json"}));
 }
 
 TEST_CASE("cli: -h after a subcommand is that subcommand's help", "[cli]") {

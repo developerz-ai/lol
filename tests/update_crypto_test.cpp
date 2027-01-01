@@ -20,7 +20,7 @@ TEST_CASE("ed25519 rejects a wrong key, a tampered message and a bad signature",
     CHECK(!ed25519_verify(signer.public_key(), message, flipped));
     CHECK(!ed25519_verify(signer.public_key(), message, sig.substr(0, 63)));
     CHECK(!ed25519_verify(signer.public_key(), message, ""));
-    CHECK(!ed25519_verify(kReleasePublicKey, message, sig));
+    CHECK(!ed25519_verify(kReleaseKeys.front(), message, sig));
 }
 
 TEST_CASE("ed25519 accepts a valid signature", "[update]") {

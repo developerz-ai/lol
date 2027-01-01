@@ -355,11 +355,6 @@ void Ledger::on_failover(const provider::Error& /*error*/, const provider::Targe
     ++failovers_;
 }
 
-std::size_t Ledger::failovers() const {
-    const std::scoped_lock lock(mutex_);
-    return failovers_;
-}
-
 Ledger::Totals operator+(const Ledger::Totals& a, const Ledger::Totals& b) {
     const bool priced = (a.tokens == 0 || a.cost_usd) && (b.tokens == 0 || b.cost_usd);
     return {.tokens = a.tokens + b.tokens,

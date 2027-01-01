@@ -507,7 +507,8 @@ TEST_CASE("ui repl: a command from the history or a paste opens no list, but for
     REQUIRE(window.shows(said + live("/co", {"status"})));
     window.type("m"); // typed on
     REQUIRE(window.shows(said + live("/com", fitting)));
-    window.type("\x12"); // Ctrl-R has the rows
+    window.type("\x12" // Ctrl-R has the rows
+                "com");
     REQUIRE(window.shows(said + V{rule(60), "history search❯ com", "1. /compact", "", rule(60)} +
                          V{"status"}));
     window.type("\r");
@@ -937,6 +938,48 @@ TEST_CASE("ui repl: Ctrl-R finds what was sent and gives its rows back", "[ui][p
     REQUIRE(window.shows(sent + prompt({"❯ fix it"})));
     window.type("\x12zzz\x1b"); // Esc leaves the search, with what stood there before it
     CHECK(window.shows(sent + prompt({"❯ fix it"})));
+}
+
+TEST_CASE("ui repl: Ctrl-R searches for what is typed after it, and takes no other line",
+          "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("fix it\r");
+    window.type("ship it\r");
+    const V sent{"", "❯ fix it", "", "❯ ship it"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("a draft"); // whose last word nobody looks for
+    window.type("\x12");
+    REQUIRE(window.shows(sent + prompt({"history search❯", "1. ship it", ""})));
+    window.type("fix");
+    REQUIRE(window.shows(sent + prompt({"history search❯ fix", "2. fix it", ""})));
+    window.type("es");
+    REQUIRE(window.shows(sent + prompt({"history search❯ fixes", "no match", ""})));
+    window.type("\r");
+    CHECK(window.shows(sent + prompt({"❯ a draft"})));
+}
+
+TEST_CASE("ui repl: a picture of several code points is one character on the prompt", "[ui][pty]") {
+    Window window{12, 40};
+    const auto prompt = [](const V& input) { return V{rule(40)} + input + V{rule(40), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("⚠️👍🏽👩‍💻");
+    REQUIRE(window.shows(prompt({"❯ ⚠️👍🏽👩‍💻"})));
+    window.type("\x1b[Dx"); // ←
+    REQUIRE(window.shows(prompt({"❯ ⚠️👍🏽x👩‍💻"})));
+    window.type("\x7f\x7f");
+    CHECK(window.shows(prompt({"❯ ⚠️👩‍💻"})));
+}
+
+TEST_CASE("ui repl: Shift-Enter makes a new line in both ways terminals send it", "[ui][pty]") {
+    Window window{12, 40};
+    const auto prompt = [](const V& input) { return V{rule(40)} + input + V{rule(40), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\x1b[27;2;13~two");
+    REQUIRE(window.shows(prompt({"❯ one", "  two"})));
+    window.type("\x1b[13;2uthree");
+    CHECK(window.shows(prompt({"❯ one", "  two", "  three"})));
 }
 
 TEST_CASE("ui repl: the arrows are the questions' while some are on the screen", "[ui][pty]") {

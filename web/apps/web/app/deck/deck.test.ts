@@ -9,6 +9,7 @@ import { furnish } from '../../test/stage';
 
 const root = join(import.meta.dir, '..', '..', '..', '..');
 const BUILD_MS = 240_000;
+const SHOWN_MS = 10_000;
 const RELAY = { id: 'r1', name: 'home', address: 'https://relay.example.com' };
 
 const memory = (kept: Map<string, string>) => ({
@@ -72,6 +73,7 @@ const open = async (
         addEventListener: () => undefined,
         removeEventListener: () => undefined,
       }),
+      visualViewport: null,
       location: {
         get hash() {
           return place.hash;
@@ -97,7 +99,13 @@ const open = async (
       page.flush();
     }
   };
-  return { page, sockets, left, session, local, place, screen, quiet };
+  /** A view is a file of its own, which comes when it comes. */
+  const shows = async (words: string): Promise<void> => {
+    const end = performance.now() + SHOWN_MS;
+    while (!page.text('main').includes(words) && performance.now() < end) await quiet();
+    expect(page.text('main')).toContain(words);
+  };
+  return { page, sockets, left, session, local, place, screen, quiet, shows };
 };
 
 test(
@@ -160,10 +168,9 @@ test(
     const local = {
       'lol.deck': copy([{ ...aSession('s1', 'b1'), goal: 5 }, aSession('s2', 'b1')]),
     };
-    const { page, quiet } = await open(away, {}, { local });
+    const { page, shows } = await open(away, {}, { local });
     using _ = page;
-    await quiet();
-    expect(page.text('main')).toContain('shop');
+    await shows('shop');
     expect(page.text('main')).toContain('sell more');
     expect(page.text('aside')).toContain('Settings');
   },
@@ -192,7 +199,7 @@ test(
 test(
   'back from the sign-in it is where one wanted to go, and shows what the relay says',
   async () => {
-    const { page, sockets, session, local, place, screen, quiet } = await open(
+    const { page, sockets, session, local, place, screen, quiet, shows } = await open(
       (path) =>
         Response.json(
           path.includes('tart')
@@ -216,8 +223,7 @@ test(
       'hello',
       aSnapshot({ boxes: [aBox('b1', { name: 'shop' })], sessions: [aSession('s1', 'b1')] }),
     );
-    await quiet();
-    expect(page.text('main')).toContain('shop');
+    await shows('shop');
     expect(page.text('main')).toContain('sell more');
     expect(page.text('main')).toContain('40%');
     page[Symbol.dispose]();

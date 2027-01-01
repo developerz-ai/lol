@@ -321,6 +321,88 @@ describe('ci/llvm-apt.sh', () => {
   });
 });
 
+test('bin/setup says of a bun that is not on PATH where it is, not to install it again', async () => {
+  if (process.platform === 'darwin') return; // there it names Homebrew's
+  const dir = mkdtempSync(join(scratch, 'no-bun-'));
+  const tools = join(dir, 'tools');
+  mkdirSync(tools);
+  for (const tool of ['bash', 'dirname', 'head', 'sed', 'sort'])
+    symlinkSync(Bun.which(tool) ?? '', join(tools, tool));
+  const setup = () => run(['bash', 'bin/setup'], { cwd: root, env: { PATH: tools, HOME: dir } });
+  const none = await setup();
+  expect(none).toMatchObject({ code: 75, stderr: expect.stringContaining('bun.sh/install') });
+  mkdirSync(join(dir, '.bun/bin'), { recursive: true });
+  writeFileSync(join(dir, '.bun/bin/bun'), '', { mode: 0o755 });
+  const hidden = await setup();
+  expect(hidden.code).toBe(75);
+  expect(hidden.stderr).toContain(`export PATH="${dir}/.bun/bin:$PATH"`);
+  expect(hidden.stderr).not.toContain('bun.sh/install');
+});
+
+// vcpkg looks up a version in the files its clone has checked out: one that only fetched the new
+// baseline ended every configure with "no version database entry for tomlplusplus at 3.5.3".
+test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it', async () => {
+  const dir = mkdtempSync(join(scratch, 'setup-'));
+  const checkout = join(dir, 'lol');
+  const vcpkg = join(dir, 'vcpkg');
+  for (const made of [join(checkout, 'bin'), vcpkg]) mkdirSync(made, { recursive: true });
+  for (const file of ['bin/setup', 'bin/lib.sh', 'package.json'])
+    writeFileSync(join(checkout, file), read(file));
+  const path = process.env['PATH'] ?? '';
+  const git = async (...args: string[]) => {
+    const who = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+    const r = await run(['git', ...who, ...args], {
+      cwd: vcpkg,
+      env: { PATH: path, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    if (r.code !== 0) throw new Error(r.stderr);
+    return r.stdout.trim();
+  };
+  await git('init', '-q');
+  writeFileSync(join(vcpkg, 'vcpkg'), '', { mode: 0o755 });
+  writeFileSync(join(vcpkg, 'bootstrap-vcpkg.sh'), 'bootstrapped\n', { mode: 0o755 });
+  await git('add', '.');
+  await git('commit', '-qm', 'old');
+  const old = await git('rev-parse', 'HEAD');
+  await git('commit', '-qm', 'new', '--allow-empty');
+  const baseline = await git('rev-parse', 'HEAD');
+  writeFileSync(join(checkout, 'vcpkg.json'), `{ "builtin-baseline": "${baseline}" }`);
+  const f = fakes({
+    cmake: 'echo cmake version 3.31.6',
+    bun: 'echo 99.0.0',
+    bootstrapped: ':',
+    'g++-14': 'cat >/dev/null', // what it is given to compile: unread, the pipe breaks at times
+    ...Object.fromEntries(['ninja', 'zip', 'unzip', 'pkg-config'].map((tool) => [tool, ':'])),
+  });
+  const setup = () =>
+    run(['bash', join(checkout, 'bin/setup')], {
+      cwd: dir,
+      env: {
+        ...{ PATH: `${f.dir}:${path}`, HOME: dir, CXX: 'g++-14' },
+        ...{ VCPKG_ROOT: vcpkg, GITHUB_ACTIONS: 'true' },
+      },
+    });
+  const bootstraps = () => f.calls().filter((call) => call.startsWith('bootstrapped')).length;
+
+  await git('reset', '-q', '--hard', old);
+  const moved = await setup();
+  expect({ code: moved.code, err: moved.stderr }).toMatchObject({ code: 0 });
+  expect({ head: await git('rev-parse', 'HEAD'), runs: bootstraps() }).toEqual({
+    head: baseline,
+    runs: 1,
+  });
+  expect((await setup()).code).toBe(0); // and a newer one stays as it is
+  expect(bootstraps()).toBe(1);
+
+  await git('reset', '-q', '--hard', old);
+  await git('commit', '-qm', 'my own', '--allow-empty');
+  const mine = await git('rev-parse', 'HEAD');
+  const refused = await setup();
+  expect(refused.code).toBe(75);
+  expect(refused.stderr).toContain(`git -C ${vcpkg} checkout ${baseline}`);
+  expect(await git('rev-parse', 'HEAD')).toBe(mine);
+});
+
 describe("bin/setup installs CI's clang-tidy on Ubuntu (#208)", () => {
   const update = 'apt-get update';
   const install = `apt-get install -y clang-tidy-${TIDY_MAJOR}`;
@@ -655,6 +737,23 @@ test('the key of the packages names all that decides them: manifest, ports and t
   }
 });
 
+// Failure first: every Linux leg fetched a CMake for vcpkg from github.com, past the three tries of
+// one (53086723606). The machine's own can change with its image, and with it every package.
+test('vcpkg fetches no tool of its own on Linux, and the CMake it takes is in the key of the packages', () => {
+  const linux = jobIds(ci)
+    .map((id) => jobBody(ci, id))
+    .filter((body) => /key: vcpkg-(?!clone)/.test(body) && !body.includes('runs-on: macos'));
+  expect(linux.length).toBe(2); // the build legs and the fuzz run
+  for (const body of linux) {
+    expect(body).toMatch(/^ {6}VCPKG_FORCE_SYSTEM_BINARIES: 1\b/m);
+    expect(body).toMatch(/echo "cmake=\$\(cmake --version /);
+    expect(body).toMatch(
+      /key: vcpkg-(?!clone)[^\n]*-cmake\$\{\{ steps\.keys\.outputs\.cmake \}\}-/,
+    );
+  }
+  expect(read('ci/build-musl.sh')).toContain('\nexport VCPKG_FORCE_SYSTEM_BINARIES=1');
+});
+
 describe('whose caches a run restores', () => {
   interface Step {
     readonly id?: string;
@@ -973,8 +1072,12 @@ esac`,
     for (const dir of ['dist', 'temp', 'ci']) mkdirSync(join(cwd, dir));
     writeFileSync(join(cwd, 'ci/ssh-sign.sh'), read('ci/ssh-sign.sh'));
     for (const target of ['linux-x86_64', 'linux-aarch64', 'macos-aarch64'])
-      for (const kind of ['gz', 'tar.gz'])
-        writeFileSync(join(cwd, `dist/lol-${target}.${kind}`), `${target} ${kind}`);
+      for (const file of [
+        `lol-${target}.gz`,
+        `lol-${target}.tar.gz`,
+        `THIRD-PARTY-NOTICES-${target}.txt`,
+      ])
+        writeFileSync(join(cwd, 'dist', file), file);
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString().trim();
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
@@ -1006,7 +1109,7 @@ esac`,
     expect(good.stdout).toContain('Good "lol-release" signature');
     expect(readdirSync(b.temp)).not.toContain('release-key.pem');
     const sums = readFileSync(join(b.cwd, 'dist/SHA256SUMS'), 'utf8');
-    expect(sums.trim().split('\n')).toHaveLength(7);
+    expect(sums.trim().split('\n')).toHaveLength(10);
     const ships = () =>
       runStep('publish', 'What was signed is what ships', { cwd: b.cwd }).then((r) => r.code);
     expect(await ships()).toBe(0);
@@ -1020,6 +1123,29 @@ esac`,
     rmSync(join(b.cwd, 'dist/lol-macos-aarch64.gz'));
     expect((await b.sign()).code).not.toBe(0);
     expect(existsSync(join(b.cwd, 'dist/SHA256SUMS'))).toBe(false);
+  });
+
+  // Apache-2.0, MIT and BSD ask for it: their text goes wherever a binary with their code goes.
+  test('release.yml: no build is packed without the licences of what is linked in', async () => {
+    for (const [job, preset, target] of [
+      ['build', 'dist-linux', expr('matrix.target')],
+      ['build-macos', 'dist-macos', 'macos-aarch64'],
+    ] as const) {
+      const cwd = mkdtempSync(join(scratch, 'package-'));
+      mkdirSync(join(cwd, 'build', preset), { recursive: true });
+      const script = step(jobBody(release, job), 'Package').split('run: |\n')[1];
+      const pack = () =>
+        run(['bash', '-e', '-c', (script ?? '').replaceAll(target, 'this')], { cwd, env });
+      for (const file of ['LICENSE', 'README.md', `build/${preset}/lol`])
+        writeFileSync(join(cwd, file), file);
+      expect({ job, code: (await pack()).code }).not.toEqual({ job, code: 0 });
+      writeFileSync(join(cwd, `build/${preset}/THIRD-PARTY-NOTICES`), 'theirs');
+      const packed = await pack();
+      expect({ job, err: packed.stderr, code: packed.code }).toMatchObject({ code: 0 });
+      const archive = await run(['tar', '-tzf', 'dist/lol-this.tar.gz'], { cwd });
+      expect(archive.stdout).toContain('lol-this/THIRD-PARTY-NOTICES\n');
+      expect(readdirSync(join(cwd, 'dist'))).toContain('THIRD-PARTY-NOTICES-this.txt');
+    }
   });
 
   test('release.yml: nobody is given a release before it was verified, and a second try goes on', async () => {
@@ -1094,6 +1220,21 @@ esac`,
       expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
     expect(jobBody(release, 'publish')).toContain('needs: [old-update, bench]');
     expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
+    // After a change of the key, the installer of now refuses what the old key signed.
+    for (const job of ['verify', 'verify-macos']) {
+      expect(jobBody(release, job)).toContain('fetch-depth: 0');
+    }
+    const linux = jobBody(release, 'verify');
+    expect(linux).toContain('git show "$PREV:install.sh" > "$RUNNER_TEMP/previous.sh"');
+    expect(linux).toContain('-v "$RUNNER_TEMP/previous.sh:/previous.sh:ro"');
+    expect(linux.match(/LOL_VERSION="\$PREV" sh (\S+)/g)).toEqual([
+      'LOL_VERSION="$PREV" sh /previous.sh',
+    ]);
+    const mac = read('ci/verify-macos.sh');
+    expect(mac).toContain('git show "$PREV:install.sh" >"$work/previous.sh"');
+    expect(mac.match(/^install "\$PREV" .*/gm)).toEqual([
+      'install "$PREV" "$work/old" "$work/previous.sh"',
+    ]);
   });
 
   // Failure first: two tags passed their preflights before either was out, and the `verify` of the
@@ -1184,7 +1325,8 @@ describe('caches (CI16)', () => {
       { id: 2, key: `bun-${hash('b')}`, ref: 'refs/heads/refs/tags/v1.0.0', createdAt: at(1) },
       { id: 3, key: `vcpkg-clang-19-${hash('c')}`, ref: main, createdAt: at(1) },
       { id: 4, key: `vcpkg-clang-19-${hash('d')}`, ref: main, createdAt: at(2) },
-      { id: 5, key: `vcpkg-gcc-14-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 5, key: `vcpkg-gcc-14-cmake3.31.6-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 19, key: `vcpkg-gcc-14-cmake4.2.1-${hash('c')}`, ref: main, createdAt: at(2) },
       { id: 17, key: `bun-web-${hash('c')}`, ref: main, createdAt: at(1) },
       { id: 18, key: `bun-web-${hash('d')}`, ref: main, createdAt: at(2) },
       { id: 6, key: `vcpkg-musl-linux-x86_64-${hash('e')}`, ref: main, createdAt: at(1) },
@@ -1204,7 +1346,7 @@ describe('caches (CI16)', () => {
       { id: 15, key: `tidy-1-main-${sha('6')}`, ref: main, createdAt: at(2) },
       { id: 16, key: `tidy-2-main-${sha('5')}`, ref: main, createdAt: at(1) },
     ];
-    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12, 14, 17]);
+    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 5, 6, 8, 10, 12, 14, 17]);
   });
 
   test('of the clang-tidy results the newest entry of each leg and branch stays', async () => {

@@ -16,10 +16,11 @@ import {
   Show,
   untrack,
 } from 'solid-js';
+import { asShown } from '../../parts/from-relay';
 import { PathText } from '../../parts/path-text';
 import { useT } from '../../parts/text';
 import { FileIcon } from '../file-icon';
-import { above, inFolder, nameOf } from '../paths';
+import { above, inFolder, nameOf, shownName } from '../paths';
 import { isOldRelay, usePlainWords } from '../words';
 import { grouped, pieces, type Search, type Sought } from './search';
 import styles from './search.module.scss';
@@ -164,10 +165,10 @@ export function SearchSide(props: SearchSideProps): JSX.Element {
         <For each={groups()}>
           {(group) => (
             // biome-ignore lint/a11y/useSemanticElements: a <fieldset> is of a form, this is of a list
-            <div role="group" class={styles.group} aria-label={group.name}>
-              <p class={styles.file} title={group.name} role="presentation">
+            <div role="group" class={styles.group} aria-label={asShown(group.name)}>
+              <p class={styles.file} title={asShown(group.name)} role="presentation">
                 <FileIcon name={nameOf(group.name)} />
-                <span class={styles.name}>{nameOf(group.name)}</span>
+                <span class={styles.name}>{shownName(group.name)}</span>
                 <span class={styles.folder}>
                   <PathText path={group.name.includes('/') ? above(group.name) : ''} />
                 </span>

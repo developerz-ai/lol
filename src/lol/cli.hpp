@@ -63,6 +63,7 @@ using Command = std::variant<Help, Version, Update, Init, Models, Use, Bug, Run>
 
 struct ParseError {
     std::string message;
+    bool json = false; // of a run with --json: whoever reads its events gets the last one, `done`
 };
 
 [[nodiscard]] std::expected<Command, ParseError> parse(std::span<const std::string_view> args);

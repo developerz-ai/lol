@@ -13,7 +13,7 @@
     "guide": "Guide",
     "headline": "lol writes the code on your servers.",
     "headlineYou": "You steer from any device.",
-    "keysBody": "They are kept, encrypted, on a relay: a container you start with one line on any server. This site sees no key, no server address and no code.",
+    "keysBody": "They are kept, encrypted, on a relay: a container you start with one line on a Linux server with a public address. This site sees no key, no server address and no code.",
     "keysTitle": "Your keys stay with you",
     "logo": "lol",
     "phone": "The page on a phone: two tasks wait for you, one with a question, and below them each server with its load and its tasks.",

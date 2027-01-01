@@ -121,6 +121,20 @@
   display: grid;
 }
 
+.asked {
+  position: relative;
+}
+
+// In the field, until somebody writes in it: a press on it is one on the field.
+.key {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: t.space(2);
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
 // One field and one list under it, over the side and the file: `.side` is what it is placed in.
 .find {
   --field: #{t.space(8)};
@@ -230,6 +244,10 @@
   font: t.weight(bold) #{t.rem(10px)} / 1 var(--font-mono);
   letter-spacing: -0.04em;
 
+  &[data-sign]::before {
+    content: attr(data-sign);
+  }
+
   svg {
     inline-size: t.rem(15px);
     block-size: t.rem(15px);
@@ -333,4 +351,46 @@
 
 .pick {
   margin: auto;
+}
+
+// Nothing is open: as quiet as an empty page, in the middle of it.
+.nothing {
+  flex: 1;
+  min-block-size: 0;
+  display: grid;
+  place-content: center;
+  overflow: auto;
+
+  @media (hover: hover) {
+    > .pick {
+      display: none;
+    }
+  }
+}
+
+.can {
+  @include t.type(small);
+
+  display: grid;
+  // What is done at the left of the middle, its key at the right.
+  grid-template-columns: auto auto;
+  gap: t.space(3) t.space(6);
+  margin: 0;
+  color: t.role('fg-muted');
+
+  > div {
+    display: contents;
+  }
+
+  dt {
+    text-align: end;
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  @media (hover: none) {
+    display: none;
+  }
 }

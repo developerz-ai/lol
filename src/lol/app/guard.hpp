@@ -19,12 +19,13 @@ namespace lol::app {
 // The kill -9 half of "zero leftovers" (16 § FS and process essentials): a tiny child process
 // that holds the read end of a pipe from lol. lol tells it every process group it starts
 // (`watch`) and every group that is gone (`unwatch`). When the pipe closes — lol exited, or was
-// killed with SIGKILL — the guard sends SIGTERM to each group still listed, SIGKILL after
-// `grace`, and exits. PDEATHSIG only reaches direct children; a group reaches what bash put in
-// the background too. Destroying the guard closes the pipe and reaps it. Signals do not end it
-// (`pkill lol` reaches it too), only the EOF. When lol started on a terminal, the guard puts the
-// terminal's settings back at the EOF: a kill -9 leaves no terminal without echo. And it deletes
-// the session's scratchpad (`remove_at_exit`) when lol could not: a SIGTERM to the REPL, a kill -9.
+// killed with SIGKILL — the guard sends SIGTERM to each group still listed and to the others of
+// its session (`timeout` makes one), SIGKILL after `grace`, and exits. PDEATHSIG only reaches
+// direct children; a group reaches what bash put in the background too. Destroying the guard closes
+// the pipe and reaps it. Signals do not end it (`pkill lol` reaches it too), only the EOF. When lol
+// started on a terminal and its mode is still one of lol's at the EOF, the guard puts the settings
+// back: a kill -9 leaves no terminal without echo. And it deletes the session's scratchpad
+// (`remove_at_exit`) when lol could not: a SIGTERM to the REPL, a kill -9.
 class ProcessGuard {
 public:
     // `terminal`: fd 0's settings before any raw mode, put back at the EOF; nullopt: fd 0's as

@@ -125,17 +125,19 @@ test('a member who is removed while the relay runs loses the page and the server
   expect(world.ssh.at(kept.id).calls).not.toContain('close');
 });
 
-test('a backup is a store of its own, and never overwrites one', async () => {
+test('a backup is a store of its own, and is made again under the same name', async () => {
   const { command, database, data } = make('backup');
   const store = Store.open(database, SECRET);
   store.join(me, key, 1);
   const copy = join(data, 'copy.db');
   expect((await command('backup', copy)).code).toBe(0);
+  expect((await command('backup', copy)).code).toBe(0);
+  writeFileSync(join(data, 'secret'), SECRET);
+  await expect(command('backup', join(data, 'secret'))).rejects.toThrow('is no copy of this relay');
   store.close();
   const restored = Store.open(copy, SECRET);
   expect(restored.of('gh:1').key()).toEqual(key);
   restored.close();
-  expect(command('backup', copy)).rejects.toThrow('exists');
 });
 
 test('before an update and after one that did not work: what is kept, and what counts then', async () => {

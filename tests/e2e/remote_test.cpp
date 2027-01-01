@@ -138,6 +138,9 @@ TEST_CASE("e2e: the first request says where work can go from here", "[e2e]") {
             INFO(show(*result));
             CHECK(result->exit.code == 0);
             CHECK(remote_line(*r.provider, seen) == row.line);
+            // Who leaves it alone for the night hears that too, where a login would change it.
+            const bool login_helps = row.line.contains("gh auth login");
+            CHECK(result->err.contains("no pull requests from here") == login_helps);
         }
         for (const auto& request : r.provider->requests()) {
             CHECK_FALSE(request.body.contains("s3cr3t-word"));

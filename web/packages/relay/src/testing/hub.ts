@@ -11,6 +11,8 @@ export interface TestHub {
   /** How often its keys were asked for. */
   asked: number;
   down: boolean;
+  /** It answers once this is over. */
+  slow: Promise<void>;
   token(claims?: Record<string, unknown>, head?: Record<string, unknown>): Promise<string>;
   /** Signs with a new key from now on; the old one is gone from the list. */
   rotate(): Promise<void>;
@@ -23,12 +25,16 @@ export const makeHub = async (now: () => number): Promise<TestHub> => {
   const hub: TestHub = {
     asked: 0,
     down: false,
+    slow: Promise.resolve(),
     async fetch(url) {
       if (url !== `${HUB}/.well-known/jwks.json`) return new Response(null, { status: 404 });
       hub.asked += 1;
+      await hub.slow;
       if (hub.down) return new Response(null, { status: 503 });
       const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
-      return Response.json({ keys: [{ ...jwk, kid, use: 'sig', alg: 'EdDSA' }, { kty: 'RSA' }] });
+      // And one of a kind that the relay does not know, as a hub of later may have.
+      const other = { kty: 'RSA', kid: 'other', alg: 'RS256', n: 'AQAB', e: 'AQAB' };
+      return Response.json({ keys: [other, { ...jwk, kid, use: 'sig', alg: 'EdDSA' }] });
     },
     async token(claims = {}, head = {}) {
       const body = {

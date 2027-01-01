@@ -257,6 +257,37 @@ TEST_CASE("e2e: a plan whose PR merged is compacted once, before the first slice
     CHECK_FALSE(next.contains("PLANNING-CHATTER"));
 }
 
+TEST_CASE("e2e: /feature alone builds the plan this session wrote, once", "[e2e][plan]") {
+    Rig r({write("overview", std::string{kPlanDir} + "/overview.md"),
+           write("status", std::string{kPlanDir} + "/status.yml"),
+           done(),
+           write("slice", "src/a.txt"),
+           done()});
+    {
+        const auto session = r.open();
+        const auto none = session->run_line("/feature");
+        INFO(none.report);
+        CHECK(none.exit != app::Exit::done);
+        CHECK(none.report.contains("type a goal"));
+        CHECK(r.provider->requests().size() ==
+              static_cast<std::size_t>(std::ranges::count(
+                  r.provider->requests(), std::string{"GET"}, &HttpRequest::method)));
+        REQUIRE(session->run_line("/planx THE-GOAL").exit == app::Exit::done);
+    }
+    const auto session = r.open(/*resume=*/true); // another lol knows it, too
+    const auto out = session->run_line("/feature");
+    INFO(out.report);
+    CHECK(out.exit == app::Exit::done);
+    CHECK(r.after("slice").contains(std::format("{}/", kPlanDir)));
+    const auto all = r.provider->requests();
+    const auto judged = std::ranges::find_if(all, [](const HttpRequest& q) {
+        return q.body.contains("You are the judge of an autonomous engineering run");
+    });
+    REQUIRE(judged != all.end());
+    CHECK(judged->body.contains(kPlanDir)); // the goal it holds the run to, not "/feature"
+    CHECK(session->run_line("/feature").report.contains("type a goal")); // it is built
+}
+
 TEST_CASE("e2e: without a PR flow the plan's commit is the moment", "[e2e][plan]") {
     Rig r({plan(),
            bash("look", "git add docs", kBig), // not committed yet

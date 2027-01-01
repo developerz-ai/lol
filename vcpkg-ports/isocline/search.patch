@@ -1,0 +1,71 @@
+isocline: the history search starts empty, and takes no line that does not match. Applies after
+picture.patch.
+
+Why: stock isocline searches for the word the cursor is on at once, so Ctrl-R with a draft on the
+prompt looked for its last word plus what was typed then. And where nothing matched, the newest line
+stood there as if it did, and Enter took it.
+
+What: Ctrl-R begins with an empty search; a search no line has says `no match`, and Enter leaves it
+as Esc does, with the draft as it was.
+
+diff --git a/src/editline.c b/src/editline.c
+index 3669b2c..704d79f 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -1097,7 +1097,7 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+         break;
+       case KEY_CTRL_R:
+       case KEY_CTRL_S:
+-        edit_history_search_with_current_word(env,&eb);
++        edit_history_search(env,&eb,NULL);  // lol: what stands on the prompt is no search
+         break;
+       case KEY_CTRL_P:
+         edit_history_prev(env, &eb);
+diff --git a/src/editline_history.c b/src/editline_history.c
+index 318c783..e920f04 100644
+--- a/src/editline_history.c
++++ b/src/editline_history.c
+@@ -191,7 +191,12 @@ static void edit_history_search(ic_env_t* env, editor_t* eb, char* initial ) {
+   // Incremental search
+ again:
+   hentry = history_get(env->history,hidx);
+-  if (hentry != NULL) {
++  // lol: a line without what is searched for is no match, and is neither shown nor taken
++  const bool found = (hentry != NULL && strstr(hentry, sbuf_string(eb->input)) != NULL);
++  if (hentry != NULL && !found) {
++    sbuf_append(eb->extra, "[ic-info]no match[/]\n");
++  }
++  if (found) {
+     sbuf_appendf(eb->extra, "[ic-info]%zd. [/][ic-diminish][!pre]", hidx);
+     sbuf_append_n( eb->extra, hentry, match_pos );      
+     sbuf_append(eb->extra, "[/pre][u ic-emphasis][!pre]" ); 
+@@ -216,7 +221,7 @@ again:
+ 
+   // Process commands
+   const bool event = (c == KEY_EVENT_PASTE || c == KEY_EVENT_WAKE || c == KEY_EVENT_STOP);
+-  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C || event) {
++  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C || event || (c == KEY_ENTER && !found)) {
+     if (!event) c = 0;  // an event ends the search, and is the editor's
+     eb->disable_undo = false;
+     editor_undo_restore(eb, false);
+@@ -293,20 +298,3 @@ again:
+   edit_refresh(env,eb);
+   if (c != 0) tty_code_pushback(env->tty, c);
+ }
+-
+-// Start an incremental search with the current word 
+-static void edit_history_search_with_current_word(ic_env_t* env, editor_t* eb) {
+-  char* initial = NULL;
+-  ssize_t start = sbuf_find_word_start( eb->input, eb->pos );
+-  if (start >= 0) {
+-    const ssize_t next = sbuf_next(eb->input, start, NULL);
+-    if (!ic_char_is_idletter(sbuf_string(eb->input) + start, (long)(next - start))) { 
+-      start = next; 
+-    }
+-    if (start >= 0 && start < eb->pos) {
+-      initial = mem_strndup(eb->mem, sbuf_string(eb->input) + start, eb->pos - start);
+-    }
+-  }
+-  edit_history_search( env, eb, initial);
+-  mem_free(env->mem, initial);
+-}

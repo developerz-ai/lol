@@ -129,13 +129,14 @@ export const createFilesState = (
     },
     /** Its tab stays. */
     keep: (path: string): void => change((was) => kept(was, path)),
-    close: (path: string): void => settled((was) => closed(was, path)),
+    /** `keys`: the file that comes to the front in its place gets them. */
+    close: (path: string, keys?: 'file'): void => {
+      const next = openIn(closed(now, path));
+      if (keys !== undefined && next !== undefined) setTo({ path: next, line: undefined });
+      settled((was) => closed(was, path));
+    },
     /** On a phone, from the file to what stands beside it. */
     back: (): void => settled((was) => ({ ...was, isOpen: false })),
-    /** Something else has written the file in front: it is drawn from the start. */
-    anew: (path: string): void => {
-      if (openIn(now) === path) setTurn((was) => was + 1);
-    },
     unfold: (dirs: readonly string[]): void => change((was) => unfold(was, dirs)),
     fold: (dirs: readonly string[]): void => change((was) => fold(was, dirs)),
     /** This folder on top of the tree; the ones it comes from stay unfolded. */

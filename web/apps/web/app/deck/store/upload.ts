@@ -9,8 +9,8 @@ export type UploadCode = 'cancelled' | 'too_large' | 'unreachable' | 'bad_answer
 export interface UploadInput {
   /** `https://relay.example.com` */
   readonly address: string;
-  /** As the relay knows it. */
-  readonly session: string;
+  /** What it is for, as the relay knows it: a session and a name, or a server and a path. */
+  readonly to: Readonly<Record<string, string>>;
   readonly file: File;
   readonly token: () => Promise<string>;
   readonly host: Pick<Host, 'post' | 'later'>;
@@ -23,14 +23,23 @@ export interface UploadInput {
 const TRIES = 4;
 const PAUSE_MS = 700;
 
+let running = 0;
+/** A file is on its way from this page: what it is for hears of it only once it is there. */
+export const isSending = (): boolean => running > 0;
+
 export const upload = async (input: UploadInput): Promise<string> => {
+  running += 1;
+  try {
+    return await sent(input);
+  } finally {
+    running -= 1;
+  }
+};
+
+const sent = async (input: UploadInput): Promise<string> => {
   const { file, host, words, signal } = input;
   if (file.size > MAX_UPLOAD_BYTES) throw relayError(words('too_large'));
-  const query = new URLSearchParams({
-    session: input.session,
-    name: file.name,
-    size: String(file.size),
-  });
+  const query = new URLSearchParams({ ...input.to, size: String(file.size) });
 
   const part = async (id: string | undefined, at: number): Promise<Uploaded> => {
     const url = new URL('/upload', input.address);
@@ -57,11 +66,11 @@ export const upload = async (input: UploadInput): Promise<string> => {
     }
   };
 
-  let sent = await part(undefined, 0);
-  input.onProgress?.(sent.at);
-  while (sent.path === null) {
-    sent = await part(sent.id, sent.at);
-    input.onProgress?.(sent.at);
+  let said = await part(undefined, 0);
+  input.onProgress?.(said.at);
+  while (said.path === null) {
+    said = await part(said.id, said.at);
+    input.onProgress?.(said.at);
   }
-  return sent.path;
+  return said.path;
 };

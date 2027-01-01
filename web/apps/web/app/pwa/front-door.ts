@@ -66,12 +66,18 @@ export const asInstalled = (manifest: string): string =>
  */
 const UNDER_CLOCK =
   '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">';
-export const underClock = (page: string): string => page.replace('<head>', `<head>${UNDER_CLOCK}`);
+
+/** The script that is the deck is asked for with the page, and not when the page has been read. */
+export const atOnce = (page: string): string => {
+  const script = /data-x-entry="([^"]+)"/.exec(page)?.[1];
+  const ahead = script === undefined ? '' : `<link rel="modulepreload" href="${script}">`;
+  return page.replace('<head>', `<head>${UNDER_CLOCK}${ahead}`);
+};
 
 const EDITS: Readonly<Record<string, (text: string) => string>> = {
   // And what a film on a server is played through, and what a tapped message does.
   '/sw.js': (worker) => withPlays(withPeople(deckFirst(worker), DECK_PATH)),
-  [DECK_PATH]: underClock,
+  [DECK_PATH]: atOnce,
   '/manifest.webmanifest': asInstalled,
 };
 

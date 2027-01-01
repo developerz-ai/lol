@@ -8,6 +8,9 @@ export const BESIDE = '(min-width: 64rem)';
 /** From `xl` on. */
 export const LARGE = '(min-width: 80rem)';
 
+/** `t.low` of the sheets: the page scrolls a task, and nothing stands still around it. */
+export const LOW = '(max-height: 30rem)';
+
 export const createMedia = (query: string): (() => boolean) => {
   const media = matchMedia(query);
   const [fits, setFits] = createSignal(media.matches);

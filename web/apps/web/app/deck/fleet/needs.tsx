@@ -5,6 +5,7 @@ import type { Session } from '@web/protocol';
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { linkOf } from '../nav/place';
 import { Button } from '../parts/button';
+import { asShown } from '../parts/from-relay';
 import { age, stateWord } from '../parts/session-state';
 import { goalOf } from '../parts/state';
 import { type DeckTranslator, useT } from '../parts/text';
@@ -21,7 +22,7 @@ const whatItSays = (t: DeckTranslator, session: Session): string => {
       : t('deck.needs.questions', { first: first.q, count: rest.length });
   }
   if (session.state === 'blocked' && session.reason !== undefined) return session.reason;
-  return goalOf(session) ?? session.reason ?? session.dir;
+  return goalOf(session) ?? session.reason ?? asShown(session.dir);
 };
 
 /** More than these push the servers off the page. */

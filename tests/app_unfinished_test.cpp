@@ -1,12 +1,16 @@
 // What lol.db keeps of the work of a session, and what the next one tells the model of it.
 #include "lol/agent/judge.hpp"
 #include "lol/app/unfinished.hpp"
+#include "lol/config/scrub.hpp"
 
+#include <boost/json/object.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -38,6 +42,20 @@ TEST_CASE("unfinished: what was the user's at the last line is kept for the next
     CHECK_FALSE(back.user_work.has_value());
     REQUIRE(back.run.has_value());
     CHECK(back.run.value_or(Unfinished{}).as_message);
+}
+
+TEST_CASE("unfinished: the last report and a plan nobody has built are kept", "[app]") {
+    WorkState state;
+    state.last = {.report = "Added auth.\n\nChanged: src/auth.cpp",
+                  .rows = {"verified  make test", "done · 41m · $6.10"}};
+    state.plan = "docs/plans/2027/01/01/101-auth";
+    const auto back = work_state_from(to_json(state));
+    CHECK(back.last == state.last);
+    CHECK(back.plan == state.plan);
+    // A session without them reads as it always did, and one of an older lol has none.
+    CHECK_FALSE(to_json(WorkState{}).contains("last"));
+    CHECK_FALSE(to_json(WorkState{}).contains("plan"));
+    CHECK(work_state_from("{}").last == LastReport{});
 }
 
 TEST_CASE("unfinished: that a part of the cost was lol's own estimate is kept", "[app]") {
@@ -114,4 +132,40 @@ TEST_CASE("unfinished: a cut-off line says by what, and that it is not to be tak
         CHECK(note.ends_with(
             "Go on with it only if the user's next message says so.</lol-reminder>"));
     }
+}
+
+TEST_CASE("unfinished: the calls a kill cut are kept, and named to the model", "[app]") {
+    // Failure first: nothing named them, so a `gh pr create` that had run was sent again.
+    const lol::config::Scrubber scrubber(std::vector<std::string>{"SECRET-KEY-VALUE"});
+    const auto call = [&](std::string name, boost::json::object args) {
+        return call_line({.id = "1", .name = std::move(name), .args = std::move(args)}, scrubber);
+    };
+    CHECK(call("read", {{"path", "a"}}).empty()); // changes nothing
+    const auto opens = call("bash", {{"command", "gh pr create\n--body SECRET-KEY-VALUE"}});
+    CHECK(opens.starts_with(R"(bash {"command":"gh pr create\n--body )"));
+    CHECK_FALSE(opens.contains("SECRET-KEY-VALUE"));
+    CHECK(call("write", {{"content", std::string(100'000, 'x')}}).size() < 1'000);
+    // Failure first: as JSON a tab is a backslash and a letter, so a key that holds one was stored.
+    const lol::config::Scrubber lines(std::vector<std::string>{"FIRST-HALF\tSECOND\nTHIRD-PART"});
+    const auto line = call_line({.id = "1",
+                                 .name = "write",
+                                 .args = {{"content", "k=FIRST-HALF\tSECOND\nTHIRD-PART;"},
+                                          {"more", {{"deep", "FIRST-HALF\tSECOND\nTHIRD-PART"}}}}},
+                                lines);
+    INFO(line);
+    CHECK_FALSE(line.contains("FIRST-HALF"));
+    CHECK_FALSE(line.contains("THIRD-PART"));
+
+    WorkState state;
+    state.under_way = {opens};
+    CHECK(work_state_from(to_json(state)).under_way == state.under_way);
+    state.under_way.clear();
+    CHECK_FALSE(to_json(state).contains("under_way")); // reads as it always did
+
+    Unfinished run;
+    run.goal = "THE-GOAL";
+    CHECK_FALSE(after_resume(run, "").contains("under way"));
+    run.under_way = {opens};
+    CHECK(after_resume(run, "").contains(std::format("- {}\nGoal:\nTHE-GOAL", opens)));
+    CHECK(cut_off_note(CutOff::closed, run.under_way).contains(std::format("- {}\n", opens)));
 }

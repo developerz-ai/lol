@@ -13,6 +13,7 @@ import { useOpener } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
 import { useSide } from '../nav/side';
 import { Button, LinkButton } from '../parts/button';
+import { Flag } from '../parts/flag';
 import { bytes, duration, percent, share } from '../parts/format';
 import { createMedia, ROOMY } from '../parts/media';
 import { Meter } from '../parts/meter';
@@ -56,6 +57,7 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
               </Show>
               <h2 class={styles.name}>
                 <a class={styles.link} href={linkOf({ at: 'box', box: props.id })}>
+                  <Flag of={one().country} />
                   {one().name}
                 </a>
               </h2>

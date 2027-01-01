@@ -1,13 +1,19 @@
 @use '../../../shared/tokens' as t;
 
+.top {
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  margin-block-end: t.space(2);
+}
+
 // Looks like the field it leads to: that one opens the keyboard.
 .find {
   @include t.type(read);
   @include t.focus-ring;
 
-  inline-size: 100%;
+  flex: 1;
   min-block-size: t.touch(target);
-  margin-block-end: t.space(2);
   padding-inline: t.space(3);
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(md);

@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -53,8 +54,9 @@ struct JobSpec {
     // command itself has begun. Until it has, no silence counts and no time of its own passes.
     // Empty: it begins at once.
     std::function<std::optional<std::chrono::milliseconds>()> begun{};
-    // That it waits there, two seconds after it was put in; then `false`, once that is over.
-    std::function<void(bool waits)> on_queue{};
+    // That it waits there, two seconds after it was put in; then `waits` false, once that is over,
+    // and whether it gave up: it ended and had not begun.
+    std::function<void(bool waits, bool gave_up)> on_queue{};
     std::function<const config::Scrubber*()> scrubber{}; // Services::scrubber, for its output
 };
 
@@ -203,15 +205,36 @@ public:
 
     // Reserves the next id (bg_1, bg_2, …): ids never carry command text (it may hold a secret).
     [[nodiscard]] std::string next_id();
+
+    // A place under the running cap, free again when it is dropped.
+    class Place {
+    public:
+        Place(Place&& other) noexcept : table_(std::exchange(other.table_, nullptr)) {}
+
+        Place& operator=(Place&&) = delete;
+        Place(const Place&) = delete;
+        Place& operator=(const Place&) = delete;
+        ~Place();
+
+    private:
+        friend class TaskTable;
+
+        explicit Place(TaskTable& table) noexcept : table_(&table) {}
+
+        TaskTable* table_;
+    };
+
+    // For a command that is to start in the background: taken before it starts, as one that is
+    // refused must not have run. The error is for the model.
+    [[nodiscard]] std::expected<Place, std::string> reserve();
     // Takes ownership; on settle a reminder with the exit code and output tail goes to `notify`.
-    // A new task past the running cap is refused; one that already runs (a foreground command
-    // moved to the background) is always taken: refusing it would kill work in progress.
-    enum class Origin : std::uint8_t { started, moved };
+    // Without a place: a foreground command that moves to the background is always taken, as
+    // refusing it would kill work in progress.
     [[nodiscard]] std::expected<void, std::string> adopt(std::string id,
                                                          std::shared_ptr<Job> job,
                                                          std::string description,
                                                          std::shared_ptr<Reminders> notify,
-                                                         Origin origin = Origin::started);
+                                                         std::optional<Place> place = std::nullopt);
 
     // Told of every task that ends, on its strand and before `notify` is. Before the first adopt().
     void on_end(std::function<void(const std::string& id, const Job& job)> told) {
@@ -226,6 +249,10 @@ public:
     void kill_all() noexcept;
 
 private:
+    // Those that count for the cap: one that waits in the queue of an external `heavy` takes no
+    // place from a server. Under mutex_.
+    [[nodiscard]] std::size_t live() const;
+
     struct Entry {
         std::shared_ptr<Job> job;
         std::string description;
@@ -241,6 +268,7 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, Entry, Oldest> tasks_;
     std::size_t max_running_;
+    std::size_t reserved_ = 0; // places nobody has adopted a task in yet
     std::size_t seq_ = 0;
     std::function<void(const std::string& id, const Job& job)> told_;
 };

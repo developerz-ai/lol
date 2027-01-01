@@ -2,6 +2,8 @@
 // after it was closed.
 import { afterEach, expect, test } from '@ultimat3/testing';
 import { type Driver, describeStage } from '../../../test/stage';
+import { keyNames } from '../parts/key-names';
+import { KEYS } from '../parts/keys-of';
 
 const tab = new Map<string, string>();
 const globals = {
@@ -353,6 +355,64 @@ const windows = (it: Driver): void => {
     expect(it.text('dialog [role="listbox"]')).toBe(
       'This relay is older than the page and cannot list names. Update it.',
     );
+  });
+
+  test('with nothing open the pane names the keys that lead on', async () => {
+    await open();
+    const can = it
+      .page()
+      .all('dialog dl > div')
+      .map((row) => row.textContent);
+    expect(can).toEqual([
+      ...['Go to fileCtrl P', 'Search in all filesCtrl Shift F', 'New fileAlt N'],
+      ...['ChangesCtrl Shift G', 'CloseEsc'],
+    ]);
+    await close();
+  });
+
+  test('? shows every key over the window, which is as it was once that is closed', async () => {
+    await open();
+    const press = async (key: string, on?: unknown): Promise<boolean> => {
+      const none = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: true, code: '' };
+      const event = Object.assign(new Event('keydown', { cancelable: true }), { key, ...none });
+      (on as { focus?(): void } | undefined)?.focus?.();
+      // As it comes from there: the window alone hears it here.
+      Object.defineProperty(event, 'target', { value: on });
+      dispatchEvent(event);
+      await it.settle();
+      return event.defaultPrevented;
+    };
+    const sheets = () => it.page().all('dialog');
+    // In a field it is a letter.
+    expect(await press('?', it.page().find('dialog input'))).toBe(false);
+    expect(sheets()).toHaveLength(1);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    expect(await press('?', it.page().find('dialog [role="treeitem"]'))).toBe(true);
+    await it.until(() => sheets().length === 2);
+    const shown = (sheets().at(-1)?.querySelectorAll('dd') ?? []).length;
+    expect(shown).toBeGreaterThan(20);
+    // Those of this window first.
+    const titles = [...(sheets().at(-1)?.querySelectorAll('h3') ?? [])].map(
+      (one) => one.textContent,
+    );
+    expect(titles).toEqual([
+      'In the files window',
+      'Everywhere',
+      'Panes, also from inside a terminal',
+    ]);
+    const keys = new Set(
+      [...(sheets().at(-1)?.querySelectorAll('dd > *') ?? [])].map((key) => key.textContent),
+    );
+    // Those of the field of the search stand on its own buttons.
+    const { nextMatch: _, previousMatch: __, startAgain: ___, ...all } = KEYS;
+    const named = Object.values(all).flatMap((combos) =>
+      combos.map((combo) => keyNames(combo, false)),
+    );
+    expect([...new Set(named)].filter((name) => !keys.has(name))).toEqual([]);
+    it.page().fire(sheets().at(-1)?.querySelector('button') as never, 'click');
+    await it.until(() => sheets().length === 1);
+    expect(it.page().all('dialog [role="treeitem"]').length).toBeGreaterThan(2);
+    await close();
   });
 
   test('Alt+Shift+O takes the keys to the field: over a file, and from the terminal', async () => {

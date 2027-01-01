@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { allowHost } from '@ultimat3/testing';
 import { problemIn } from './problem';
 import { HUB, makeHub, RELAY } from './testing/hub';
 import { hubVerifier } from './token';
@@ -51,6 +52,27 @@ test('refuses a changed body and a signature of somebody else', async () => {
   expect(await why(await other.token())).toContain('signature is wrong');
 });
 
+// Who can make the hub answer with a redirect, or sits in front of it, would say whose keys count.
+test('the keys are the ones at the address of the hub: a redirect is not followed', async () => {
+  const other = await makeHub(() => Date.now());
+  const keys = await (await other.fetch(`${HUB}/.well-known/jwks.json`, {})).text();
+  using elsewhere = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(keys) });
+  const to = `http://127.0.0.1:${elsewhere.port}/`;
+  using front = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => Response.redirect(to, 302),
+  });
+  const hub = `http://127.0.0.1:${front.port}`;
+  for (const { port } of [elsewhere, front]) allowHost(`127.0.0.1:${port}`);
+  const verifier = hubVerifier({ hub, audience: RELAY, now: () => Date.now() });
+  const answer = verifier.verify(await other.token({ iss: hub })).then(
+    () => 'accepted',
+    (thrown) => problemIn(thrown)?.message,
+  );
+  expect(await answer).toContain('hub does not answer');
+});
+
 test('says who it is, with a minute for clocks that differ', async () => {
   const { clock, hub, verifier } = await make();
   const exp = seconds(clock, -30);
@@ -71,6 +93,18 @@ test('the keys are asked for once, and again for a new one, at most once a minut
   clock.now += 60_000;
   expect(await why(fresh)).toBe('accepted');
   expect(await why(await hub.token({}, { kid: 'made-up' }))).toContain('key is unknown');
+  expect(hub.asked).toBe(2);
+});
+
+test('a key that the hub takes back, as it leaked, counts ten minutes more', async () => {
+  const { clock, hub, why } = await make();
+  const forged = await hub.token({ exp: seconds(clock, 86_400) });
+  expect(await why(forged)).toBe('accepted');
+  await hub.rotate();
+  clock.now += 9 * 60_000;
+  expect(await why(forged)).toBe('accepted');
+  clock.now += 61_000;
+  expect(await why(forged)).toContain('key is unknown');
   expect(hub.asked).toBe(2);
 });
 

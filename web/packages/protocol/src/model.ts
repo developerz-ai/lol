@@ -158,6 +158,11 @@ export interface Box {
   /** Where tasks and terminals were started from here, the latest first, at most eight. */
   readonly recent?: readonly Pick<Dir, 'path' | 'name'>[];
   readonly facts?: Facts;
+  /**
+   * Where it stands, as it hears that itself: two letters A-Z (ISO 3166-1). Not told by a relay of
+   * before 1.18, nor for a server that could not find out.
+   */
+  readonly country?: string;
   readonly vitals?: Vitals;
   readonly setup: readonly Step[];
   readonly care: Care;
@@ -262,7 +267,10 @@ export interface ChangedFile {
   /** Lines since the last commit. Unset where nobody counted: no text, too much of it. */
   readonly added?: number;
   readonly removed?: number;
-  /** A third text of it is staged: neither the one in the folder nor the last commit's. */
+  /**
+   * A third text of it is staged: neither the one in the folder nor the last commit's. For a page of
+   * before 1.18, which has a button that loses it.
+   */
   readonly isStagedApart?: boolean;
   /** When it was last written, so that a page sees that it was written again. Unset when it is gone. */
   readonly at?: Millis;

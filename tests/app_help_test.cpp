@@ -40,6 +40,23 @@ TEST_CASE("help: every command of lol's own has a row that says what it does", "
           "   /feature <goal>    the same, straight to the build and the merged PR");
 }
 
+TEST_CASE("help: every key the REPL takes is listed", "[app]") {
+    const auto rows = help_rows({}, 80, {});
+    for (const auto* key : {"Esc",
+                            "Ctrl-C",
+                            "Ctrl-R",
+                            "Ctrl-J",
+                            "Ctrl-Z",
+                            "Ctrl-O",
+                            "Ctrl-T",
+                            "Ctrl-S",
+                            "@path",
+                            "!command"}) {
+        INFO(key);
+        CHECK(std::ranges::any_of(rows, [&](const auto& row) { return row.contains(key); }));
+    }
+}
+
 TEST_CASE("help: the list under the prompt has the most used first, then the files'", "[app]") {
     const std::vector<FileCommand> files{
         {.name = "ship", .takes = "<v>", .does = "Ship it. Use it on Fridays."},

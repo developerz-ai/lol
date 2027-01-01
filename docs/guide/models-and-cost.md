@@ -69,7 +69,7 @@ The model you pick runs the main agent, always: it talks to you, decides and han
 | Role | Runs on |
 |---|---|
 | main | your model |
-| plan | the strongest model of the profile |
+| plan | the strongest model of the profile that costs at most 50 times yours |
 | workers, explore, summaries | the cheapest one that is good enough, never dearer than yours |
 | judge, review | a strong one of another family than the one that did the work |
 | advisor | the planner's model; called rarely, for a hard question or a second opinion: it gets a brief and gives advice, with no tools |
@@ -124,7 +124,7 @@ In a session you took up again, a row `of that` says how much of it was used sin
 
 The last line is what is left on the account, for the two that say it: a [router's pool](providers.md#pool-your-subscriptions-and-keys), and the credit limit of an OpenRouter key (`openrouter · $41.70 of $50 left`). lol reads it again every 5 minutes while it works.
 
-A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. OpenRouter lists one price for a model and its hosts ask others, so such a part can be off, most of all with `fastest`. On a flat-rate plan, go by the tokens.
+A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. OpenRouter lists one price for a model and its hosts ask others, so such a part can be off, most of all with `fastest`. Where a list has dearer hours, the hour counts in which the reply ended. models.dev has no hours, and DeepSeek charges twice its listed price from 01:00 to 04:00 and from 06:00 to 10:00 UTC on weekdays: with a key of DeepSeek's own, what lol shows and what `--max-cost` counts is half of the bill then. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
 There is none unless you set one. A big task can cost a lot.
@@ -144,4 +144,4 @@ fix: pick a model with a known price (lol models), or cap with --max-turns
 ## Long conversations
 When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. By default that is at 70 % of a window over 500k tokens, and when it is full on a smaller one. `/compact` does it now. `/autocompact` opens a slider for it, from 50 % to never, that says at how many tokens each step is; what you take holds for every session from now on, and `auto` is the default again.
 
-Vendors keep a conversation for a while and charge a tenth for what they still have. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.
+Vendors keep a conversation for a while and charge little for what they still have: a tenth of the input price with most, a twentieth with the newest Claude, GPT and Gemini models. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.

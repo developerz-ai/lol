@@ -6,11 +6,14 @@
 #include "lol/app/run_facts.hpp"
 #include "lol/app/sent.hpp"
 #include "lol/app/so_far.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/guards/user_work.hpp"
+#include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,6 +48,9 @@ struct Unfinished {
     // It stopped to ask with nobody at the keyboard: the next line holds the answers.
     bool asked = false;
     SoFar so_far{}; // for its last report
+    // WorkState::under_way, of the lol that was closed. Not kept with the run: the line that goes
+    // on with it names them.
+    std::vector<std::string> under_way{};
 
     bool operator==(const Unfinished&) const = default;
 };
@@ -55,6 +61,15 @@ struct Unfinished {
     return said.kind == agent::Invocation::Kind::plain;
 }
 
+// How the last run or message of a session ended, as the screen showed it: who takes the session up
+// again sees it under the banner (10 § Done report).
+struct LastReport {
+    std::string report{};            // markdown; empty: what main said last is all of it
+    std::vector<std::string> rows{}; // what lol measured, without colours
+
+    bool operator==(const LastReport&) const = default;
+};
+
 // What lol.db keeps about a session's work besides its messages (sessions.run_json).
 struct WorkState {
     std::optional<Unfinished> run;
@@ -64,8 +79,13 @@ struct WorkState {
     // What was the user's at the last line, for the next one (agent::carried); a run has its own.
     std::optional<guards::UserWork> user_work{};
     std::vector<tools::TodoItem> todo{};
+    // main's calls that may have changed something and have no result yet (call_line): after a kill
+    // nobody else knows of them, as a step is stored once it is over.
+    std::vector<std::string> under_way{};
     Sent sent{};            // what the stored messages were last sent behind
     bool estimated = false; // part of what the session used is lol's own count
+    LastReport last{};
+    std::string plan{}; // the directory of one the session wrote and has not built: for /feature
 };
 
 [[nodiscard]] std::string to_json(const WorkState& state);
@@ -80,8 +100,13 @@ enum class CutOff : std::uint8_t {
 };
 
 // What the conversation says where a plain line was cut off: the next one is only the next message,
-// and the model has to know that the last is not done.
-[[nodiscard]] std::string cut_off_note(CutOff by);
+// and the model has to know that the last is not done. `under_way`: WorkState's.
+[[nodiscard]] std::string cut_off_note(CutOff by, std::span<const std::string> under_way = {});
+
+// A call as WorkState::under_way names it, `bash {"command":"gh pr create …"}`; empty for one that
+// changes nothing, which can simply be sent again.
+[[nodiscard]] std::string call_line(const provider::ToolCall& call,
+                                    const config::Scrubber& scrubber);
 
 // The user turn that goes on with a run in this lol: what the user typed since it stopped.
 [[nodiscard]] std::string after_stop(const Unfinished& run, std::string_view line);

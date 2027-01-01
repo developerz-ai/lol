@@ -257,11 +257,11 @@ TEST_CASE("e2e: a slow model list holds no first request: its staff joins the ru
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
         REQUIRE(lol::store::kv::set(*db,
-                                    "epoch.eci:v1",
+                                    "epoch.eci:v2",
                                     "Display name,eci,eci_ci_low,eci_ci_high\n"
                                     "GLM E2E,157,155,159\nMuse E2E,160,158,162\n"));
         REQUIRE(lol::store::kv::set(
-            *db, "epoch.eci:v1:fetched", std::format(R"({{"at":{},"etag":""}})", now)));
+            *db, "epoch.eci:v2:fetched", std::format(R"({{"at":{},"etag":""}})", now)));
     }
 
     const auto ran = world.run(repo->root(), {"-m", "one/glm-e2e", "-p", "MAIN-GOAL build it"});

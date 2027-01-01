@@ -1,5 +1,5 @@
 // The way to a folder in parts, each a folder of its own.
-import { above, isIn, nameOf } from '../paths';
+import { above, isIn, shownName } from '../paths';
 
 interface Crumb {
   readonly name: string;
@@ -14,7 +14,7 @@ export const crumbsOf = (dir: string, root: string | undefined): readonly Crumb[
   const crumbs: Crumb[] = [];
   const isInside = root !== undefined && isIn(root, dir);
   for (let each = dir; ; each = above(each)) {
-    crumbs.unshift({ name: nameOf(each) || '/', dir: each });
+    crumbs.unshift({ name: shownName(each) || '/', dir: each });
     const isFirst = isInside ? each === root : crumbs.length === FEW;
     if (isFirst || each === '/') return crumbs;
   }

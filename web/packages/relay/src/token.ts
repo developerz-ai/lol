@@ -24,7 +24,8 @@ export interface VerifierOptions {
 }
 
 const SKEW = 60_000;
-const KEYS_LIVE = 60 * 60_000;
+/** So long a key still counts that the hub has taken back, as it leaked. */
+const KEYS_LIVE = 10 * 60_000;
 /** An unknown `kid` asks the hub again, but not more often than this. */
 const KEYS_PAUSE = 60_000;
 /** After it gave no answer: it may be back in a moment, and until then nobody new gets in. */

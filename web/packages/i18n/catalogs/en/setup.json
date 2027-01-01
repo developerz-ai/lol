@@ -3,7 +3,9 @@
     "delete": "Delete account",
     "deleteTitle": "Delete your account here?",
     "deleteWords": "This site forgets you, your list of relays and your notifications. Each relay keeps what you gave it until you leave it. Your servers and what runs on them stay.",
+    "othersOut": "Your other devices are signed out. A page that is still open on one keeps your servers for about an hour.",
     "signOut": "Sign out",
+    "signOutOthers": "Sign out other devices",
     "signedInAs": "Signed in with GitHub as {login}"
   },
   "app": {

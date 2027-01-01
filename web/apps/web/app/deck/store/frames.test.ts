@@ -41,13 +41,15 @@ describe('one bad field', () => {
   });
 
   test('that may be missing is missing, and a list goes on without the row', () => {
-    const box = aBox('b', { why: { code: 'offline', message: 'gone' }, vitals: VITALS });
+    const why = { code: 'offline', message: 'gone' };
+    const box = aBox('b', { why, vitals: VITALS, country: 'DE' });
     const said = push({
       t: 'box',
       box: {
         ...box,
         why: 'gone',
         facts: { cores: 'many' },
+        country: 'de<b>',
         vitals: { ...VITALS, load: [1, 2] },
         setup: [{ id: 'lol', state: 'done', detail: 7 }, { id: 'coffee', state: 'done' }, null],
         care: { alerts: [{ kind: 'disk', level: 'bad', value: {}, at: 1 }], lastClean: 1 },

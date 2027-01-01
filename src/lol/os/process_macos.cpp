@@ -54,8 +54,8 @@ std::atomic<int> g_keeper_pipe{-1};
 // lol's end however it came, it kills only children that still run. Forked from a process with many
 // threads: async-signal-safe calls only, no allocation, no locks.
 [[noreturn]] void keep_children(int in, const sigset_t& mask) {
-    // Its own group and deaf to what ends lol: only the EOF ends it, else a child outlives lol.
-    (void)::setpgid(0, 0);
+    // Its own session and deaf to what ends lol: only the EOF ends it, else a child outlives lol.
+    (void)::setsid();
     for (const int sig : {SIGINT,
                           SIGHUP,
                           SIGQUIT,
@@ -369,6 +369,29 @@ std::map<pid_t, Process> session_of(pid_t leader) {
     return out;
 }
 
+std::map<pid_t, Process> led_by(std::span<const pid_t> leaders) {
+    const auto among = [leaders](pid_t id) { return std::ranges::contains(leaders, id); };
+    auto out = processes();
+    std::erase_if(out, [&among](const auto& p) {
+        return p.second.zombie || (!among(p.second.session) && !among(p.second.pgrp));
+    });
+    return out;
+}
+
+bool signal_sessions(std::span<const pid_t> leaders, int signal) noexcept {
+    std::array<pid_t, 16384> pids; // NOLINT(*-member-init): the kernel fills it; more than may run
+    const int bytes = ::proc_listpids(PROC_ALL_PIDS, 0, pids.data(), sizeof pids);
+    bool any = false;
+    for (std::size_t i = 0; bytes > 0 && i < static_cast<std::size_t>(bytes) / sizeof(pid_t); ++i) {
+        const pid_t session = pids.at(i) > 0 ? ::getsid(pids.at(i)) : -1;
+        const pid_t group = session > 0 ? ::getpgid(pids.at(i)) : -1; // -1: nobody can say
+        if (group > 0 && group != session && std::ranges::contains(leaders, session)) {
+            any = ::kill(pids.at(i), signal) == 0 || any;
+        }
+    }
+    return any;
+}
+
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {
     rusage_info_v4 used{};
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): proc_pid_rusage's signature
@@ -479,6 +502,10 @@ std::vector<std::string> listening_on(std::span<const pid_t> pids) {
 
 // --- lol itself
 // ------------------------------------------------------------------------------------
+
+std::optional<int> stand_in_for_init(pid_t /*pid*/) noexcept {
+    return std::nullopt;
+}
 
 std::string release() {
     std::array<char, 64> version{};

@@ -5,6 +5,8 @@
 // passed over. A field that has to be there and is not, or is something else, costs the row it is
 // in; one that may be missing is left out; a list goes on without the row.
 
+import { asShown } from '../parts/from-relay';
+
 /** The value when it fits, `undefined` when it does not. */
 export type Fit<T> = (value: unknown) => T | undefined;
 
@@ -16,6 +18,10 @@ export const isRecord = (value: unknown): value is Readonly<Record<string, unkno
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export const text: Fit<string> = (value) => (typeof value === 'string' ? value : undefined);
+
+/** What something is called, for the eye alone: nothing is found or asked for by it. */
+export const called: Fit<string> = (value) =>
+  typeof value === 'string' ? asShown(value) : undefined;
 
 /** One that something is found by. */
 export const id: Fit<string> = (value) => (value === '' ? undefined : text(value));

@@ -1,5 +1,6 @@
 // What the deck asks, as signed-in people, over a real database. The refusals first.
 import { type Actor, ctxOf, runWithContext } from '@ultimat3/core';
+import { db, sql } from '@ultimat3/db';
 import { expect, unitTest } from '@ultimat3/testing';
 import { api } from '../../api';
 import { useDatabase } from '../../test/database';
@@ -69,6 +70,19 @@ unitTest('a list has an end', async () => {
   expect(await refusal(more)).toBeUltimateError('X_LOL_HUB_RELAYS_FULL');
   // One that is there already is still no error.
   await relayAdd.as(ada, { address: 'r0.example.com' });
+});
+
+unitTest('the end of a list holds when all are added at once, and each has its place', async () => {
+  const ada = await person('ada');
+  const all = await Promise.allSettled(
+    Array.from({ length: RELAYS_MAX + 10 }, (_, n) =>
+      relayAdd.as(ada, { address: `r${n}.example.com` }),
+    ),
+  );
+  expect(all.filter(({ status }) => status === 'fulfilled')).toHaveLength(RELAYS_MAX);
+  const places = await db().query<{ position: number }>(sql`
+    select position from relays where person_id = ${ada.orgId ?? ''}::uuid order by position`);
+  expect(places.map(({ position }) => position)).toEqual([...Array(RELAYS_MAX).keys()]);
 });
 
 unitTest('the same address twice is one relay, also when two tabs add it at once', async () => {

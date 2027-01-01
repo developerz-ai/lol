@@ -44,6 +44,8 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <ranges>
+#include <string_view>
 #include <utility>
 
 namespace lol::app {
@@ -161,27 +163,13 @@ Session::Session(Launch launch)
     : launch_(std::move(launch))
     , cwd_(launch_.cwd)
     , guard_(start_guard(launch_.terminal, guard_error_))
-    , work_(asio::make_work_guard(io_))
     , library_(prompt::Library::builtin()) {
-    const auto n = std::clamp(std::thread::hardware_concurrency(), 2U, 4U);
-    try {
-        for (unsigned i = 0; i < n; ++i) {
-            threads_.emplace_back([this] { io_.run(); });
-        }
-    } catch (...) {
-        // A thread that did start is inside io_.run(): release it before the join, or the
-        // unwinding constructor waits on it forever.
-        work_.reset();
-        io_.stop();
-        threads_.clear();
-        throw;
-    }
 }
 
 Session::~Session() {
     // Order: kill what runs (fastest first), stop starting work, then the threads, then members.
     const auto t0 = std::chrono::steady_clock::now();
-    stop_commands_.request_stop(); // a git or gh that hangs must not hold blocking_.join()
+    stop_commands_.request_stop(); // a git or gh that hangs must not hold blockers_.join()
     const auto ms = [&t0] {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - t0)
@@ -229,10 +217,8 @@ Session::~Session() {
     if (background_) {
         background_->join();
     }
-    work_.reset();
-    io_.stop();
-    threads_.clear(); // joins
-    blocking_.join();
+    threads_.stop();
+    blockers_.join();
     // What is still suspended (a kill in its grace, a `pr` wait) is destroyed here and not with
     // io_: its destructors report to members that are gone by then.
     io_.drop_pending();
@@ -300,7 +286,7 @@ RunCommand Session::run_within(std::chrono::milliseconds limit) {
 }
 
 void Session::say_opening(std::string_view line) const {
-    const auto said = scrubber_->scrub(line);
+    const auto said = scrubber_ ? scrubber_->scrub(line) : std::string{line}; // no key known yet
     if (launch_.says) {
         launch_.says(said);
     }
@@ -368,19 +354,8 @@ std::expected<void, Error> Session::open_config() {
         config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr),
                              config::kKeyCommandTimeout,
                              stop_commands_.get_token()));
-    // Every key up front, so the scrubber knows them all before a byte reaches a log. Side by side
-    // on the pool: three `!command` keys of a second each cost a second, not three.
-    std::vector<std::future<std::expected<std::string, config::Error>>> resolving;
-    resolving.reserve(providers_.size());
-    for (const auto& p : providers_) {
-        resolving.push_back(
-            asio::post(blocking_, asio::use_future([this, &p] { return keys_->resolve(p.key); })));
-    }
-    for (std::size_t i = 0; i < resolving.size(); ++i) {
-        if (auto key = resolving[i].get(); !key) {
-            log::warn("provider {}: {}", providers_[i].name, key.error().message);
-        }
-    }
+    // Before a byte reaches a log: the scrubber has to know them all.
+    fetch_keys(providers_, config_.search);
     if (config_.search && config_.search->url.empty() && !config_.search->brave.empty()) {
         auto key = keys_->resolve(config_.search->brave);
         if (!key) {
@@ -398,8 +373,7 @@ std::expected<void, Error> Session::open_config() {
             log::warn("search key {}: {}", name, key.error().message);
         }
     }
-    const auto secrets = keys_->resolved_values();
-    scrubber_.use(secrets);
+    scrubber_.use(keys_->resolved_values());
     if (!guard_error_.empty()) {
         log::warn("no process guard ({}): a kill -9 leaves groups for the next start",
                   guard_error_);
@@ -645,7 +619,7 @@ std::expected<void, Error> Session::open_net() {
                                             .catalog = *catalog_,
                                             .scrubber = scrubber_,
                                             .io = io_,
-                                            .blocking = blocking_,
+                                            .blocking = blocking_.get_executor(),
                                             .main_model = [this] { return model(); },
                                             .priced_only = launch_.run.max_cost_usd.has_value()});
     return {};
@@ -659,6 +633,48 @@ void Session::learn_keys() {
     fanout_.scrub_with(*scrubber_);
     if (auto opened = log::open(paths_.logs(), *scrubber_); !opened) {
         log::warn("log: {}", opened.error());
+    }
+}
+
+void Session::fetch_keys(const std::vector<config::Provider>& providers,
+                         const std::optional<config::Search>& search) {
+    struct Fetch {
+        std::string of;
+        std::future<std::expected<std::string, config::Error>> key;
+    };
+
+    // Side by side on the pool: three `!command` keys of a second each cost a second, not three.
+    std::vector<Fetch> fetching;
+    const auto fetch = [&](std::string of, std::string spec) {
+        fetching.push_back(
+            {.of = std::move(of), .key = asio::post(blocking_, asio::use_future([this, spec] {
+                                                        return keys_->resolve(spec);
+                                                    }))});
+    };
+    for (const auto& p : providers) {
+        fetch(p.name, p.key);
+    }
+    if (search) {
+        fetch("[search]", search->brave);
+    }
+    constexpr std::chrono::seconds kQuiet{2};
+    const auto until = std::chrono::steady_clock::now() + kQuiet;
+    std::string late;
+    for (const auto& [of, key] : fetching) {
+        if (key.wait_until(until) != std::future_status::ready) {
+            late += (late.empty() ? "" : ", ") + of;
+        }
+    }
+    if (!late.empty()) {
+        say_opening(std::format("waiting for the key of {}: its command in {} has {} s",
+                                late,
+                                config_path_.string(),
+                                config::kKeyCommandTimeout / std::chrono::seconds{1}));
+    }
+    for (auto& [of, key] : fetching) {
+        if (const auto got = key.get(); !got) {
+            log::warn("provider {}: {}", of, got.error().message);
+        }
     }
 }
 
@@ -703,10 +719,14 @@ std::expected<void, Error> Session::open_tools() {
         .bash = {.external_heavy = !tools::find_program("heavy").empty()},
         .secret_env = secret_env_.names(),
         .heavy = heavy_.get(),
-        .on_heavy_wait = [this](std::string_view agent,
-                                std::string_view command,
-                                const tools::HeavyWait& wait,
-                                bool waits) { fanout_.on_queue(agent, command, wait, waits); },
+        .on_heavy_wait =
+            [this](std::string_view agent,
+                   std::string_view command,
+                   const tools::HeavyWait& wait,
+                   bool waits) {
+                facts_->queued(agent, command, waits || wait.gave_up);
+                fanout_.on_queue(agent, command, wait, waits);
+            },
         .skills = nullptr, // these two need the project and the session: open_agent()
         .summarizer = nullptr,
         .http = web_http_.get(),

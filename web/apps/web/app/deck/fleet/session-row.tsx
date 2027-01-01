@@ -5,6 +5,7 @@ import type { Session } from '@web/protocol';
 import { createMemo, Show } from 'solid-js';
 import { placeOfShell } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
+import { asShown } from '../parts/from-relay';
 import { PathText } from '../parts/path-text';
 import { SessionStateView } from '../parts/session-state';
 import { commandOf } from '../parts/session-words';
@@ -44,7 +45,7 @@ export function SessionRow(props: { readonly id: DeckId }): JSX.Element {
             {/* What it was asked to do, or where a terminal is. */}
             <span
               class={[styles.goal, { [styles.folder ?? '']: isShell() }] as string[]}
-              title={isShell() ? one().dir : (goalOf(one()) ?? undefined)}
+              title={isShell() ? asShown(one().dir) : (goalOf(one()) ?? undefined)}
             >
               <Show when={isShell()} fallback={commandOf(t, one())}>
                 <PathText path={one().name} />

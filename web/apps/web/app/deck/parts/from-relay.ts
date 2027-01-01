@@ -10,6 +10,22 @@ const UNSEEN =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: these are the ones to take out
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
 
+/**
+ * The same in a name, which is one line, and the letters that are drawn as nothing. The joiners stay
+ * where a script has use for them, which is never beside a letter of ASCII.
+ */
+const UNSEEN_IN_NAME = new RegExp(
+  `${UNSEEN.source}|[\\t\\n\\r\\u115f\\u1160\\u180e\\u2800\\u3164\\uffa0]|(?<=[ -~])[\\u200c\\u200d]|[\\u200c\\u200d](?=[ -~])`,
+  'gu',
+);
+
+/**
+ * A name from a server as it is drawn: of a file, a folder, a branch, a task. One can be made so that
+ * it reads as another, `cod.exe` as `exe.doc`, or as one that is there already. What goes back to the
+ * server is the name itself.
+ */
+export const asShown = (name: string): string => name.replace(UNSEEN_IN_NAME, '\ufffd');
+
 /** A lone `\r` ends a line as well, or two words would be one; the last sign of a text ends none. */
 export const asSeen = (text: string): string =>
   text

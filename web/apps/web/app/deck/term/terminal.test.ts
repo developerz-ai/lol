@@ -214,8 +214,15 @@ describeStage(
     });
 
     test('the bar has the keys the keyboard has not', async () => {
-      for (const key of ['Escape', 'Tab', '|', '~']) await it.press(key);
+      for (const key of ['Esc', 'Tab', '|', '~']) await it.press(key);
       expect(typed()).toBe('\x1b\t|~');
+      // Who says what to press says what stands there: the name of each holds its words.
+      const keys = it.page().all('[role="toolbar"] button');
+      const written = keys.filter((key) => key.textContent.trim() !== '');
+      expect(written.length).toBeGreaterThan(6);
+      for (const key of written) {
+        expect(`${key.getAttribute('aria-label')} `).toContain(`${key.textContent.trim()} `);
+      }
     });
 
     test('Ctrl holds for one key, tapped twice it stays, a third tap lets go', async () => {

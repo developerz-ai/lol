@@ -6,16 +6,19 @@ import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
 import { useNav } from './nav';
 import styles from './side-sheet.module.scss';
-import { SideList } from './sidebar';
+import { KeysButton, SideList } from './sidebar';
 
 export function SideSheet(props: { readonly onClose: () => void }): JSX.Element {
   const t = useT();
   const nav = useNav();
   return (
     <Sheet title={t('deck.nav.label')} onClose={props.onClose}>
-      <button type="button" class={styles.find} onClick={() => nav.open({ name: 'switch' })}>
-        {t('deck.switch.placeholder')}
-      </button>
+      <div class={styles.top}>
+        <button type="button" class={styles.find} onClick={() => nav.open({ name: 'switch' })}>
+          {t('deck.switch.placeholder')}
+        </button>
+        <KeysButton />
+      </div>
       <SideList over />
     </Sheet>
   );

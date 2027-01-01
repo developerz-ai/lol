@@ -5,10 +5,14 @@ export interface Target {
   /** `start`: something new in one folder, or on one server. */
   readonly kind: 'session' | 'box' | 'action' | 'start';
   readonly name: string;
+  /** Of a server. */
+  readonly country?: string | undefined;
   /** What else it is found by: the goal, the host. */
   readonly more: string;
   /** The server it is on. */
   readonly on: string;
+  /** The key that leads there from anywhere. */
+  readonly keys?: string | undefined;
   readonly run: () => void;
 }
 

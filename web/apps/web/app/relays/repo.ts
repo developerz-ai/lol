@@ -16,6 +16,9 @@ export const relayById = (personId: string, id: string): Promise<Relay | null> =
 export const relayAt = (personId: string, address: string): Promise<Relay | null> =>
   db.relays.where({ personId, address }).one();
 
+/** One after the other for each person: what was counted is still so when it is written. */
+export const inTurn = <T>(work: () => Promise<T>): Promise<T> => db.relays.lockKey('list', work);
+
 /** Two tabs that add the same address at once end with one row. */
 export async function insertRelay(row: Omit<Relay, 'id' | 'addedAt'>): Promise<void> {
   await db.relays.upsertAll([row], { onConflict: ['personId', 'address'], onMatch: 'nothing' });

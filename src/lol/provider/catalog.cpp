@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <format>
 #include <set>
@@ -169,6 +170,45 @@ std::optional<Pricing> read_prices(const boost::json::object& o, const PriceName
                    .cache_write = price(names.cache_write)};
 }
 
+constexpr int kDayMinutes = 24 * 60;
+
+Pricing flat(const Pricing::Step& p) {
+    return {.in = p.in, .out = p.out, .cache_read = p.cache_read, .cache_write = p.cache_write};
+}
+
+Pricing::Step step_of(const Pricing& p, std::int64_t from = 0) {
+    return {.from = from,
+            .in = p.in,
+            .out = p.out,
+            .cache_read = p.cache_read,
+            .cache_write = p.cache_write};
+}
+
+// A price class one of the two leaves out stays unknown: cost_ceiling() then takes its bound.
+Pricing dearer(const Pricing& a, const Pricing& b) {
+    const auto both = [](std::optional<double> x, std::optional<double> y) {
+        return x && y ? std::optional{std::max(*x, *y)} : std::nullopt;
+    };
+    const auto prices = [&](const Pricing& x, const Pricing& y) {
+        return Pricing{.in = std::max(x.in, y.in),
+                       .out = std::max(x.out, y.out),
+                       .cache_read = both(x.cache_read, y.cache_read),
+                       .cache_write = both(x.cache_write, y.cache_write)};
+    };
+    auto out = prices(a, b);
+    std::set<std::int64_t> thresholds{};
+    for (const auto* p : {&a, &b}) {
+        for (const auto& step : p->steps) {
+            thresholds.insert(step.from);
+        }
+    }
+    for (const auto from : thresholds) {
+        const auto p = prices(a.at(from), b.at(from));
+        out.steps.push_back(step_of(p, from));
+    }
+    return out;
+}
+
 // One step of a price that grows with the prompt; a list that names no threshold, or a price in it
 // that is not one, adds none.
 void add_step(Pricing& pricing,
@@ -179,12 +219,47 @@ void add_step(Pricing& pricing,
     if (!p || !from || *from <= 0) {
         return;
     }
-    pricing.steps.push_back({.from = *from,
-                             .in = p->in,
-                             .out = p->out,
-                             .cache_read = p->cache_read,
-                             .cache_write = p->cache_write});
+    pricing.steps.push_back(step_of(*p, *from));
     std::ranges::sort(pricing.steps, {}, &Pricing::Step::from);
+}
+
+// OpenRouter's `100` is 01:00 and `2400` the midnight after it: as a minute of the day.
+std::optional<int> minute_of(const boost::json::object& o, std::string_view key) {
+    const auto clock = json::int_at(o, key).value_or(0);
+    const auto minute = clock % 100;
+    if (clock < 0 || clock > 2400 || minute > 59) {
+        return std::nullopt;
+    }
+    return static_cast<int>((clock / 100 * 60 + minute) % kDayMinutes);
+}
+
+// An OpenRouter override that holds at some hours: without days on all of them, without hours the
+// whole day. One that names a day or an hour lol cannot read adds none.
+void add_hours(Pricing& pricing, const boost::json::object& o) {
+    constexpr std::array kDays{std::string_view{"sunday"},
+                               std::string_view{"monday"},
+                               std::string_view{"tuesday"},
+                               std::string_view{"wednesday"},
+                               std::string_view{"thursday"},
+                               std::string_view{"friday"},
+                               std::string_view{"saturday"}};
+    const auto* days = json::array_at(o, "utc_days");
+    if (days == nullptr && !o.contains("utc_start") && !o.contains("utc_end")) {
+        return;
+    }
+    std::uint8_t on = 0;
+    for (std::size_t day = 0; day < kDays.size(); ++day) {
+        if (days == nullptr || contains(days, kDays[day])) {
+            on = static_cast<std::uint8_t>(on | (1U << day));
+        }
+    }
+    const auto from = minute_of(o, "utc_start");
+    const auto to = minute_of(o, "utc_end");
+    const auto p = read_prices(o, kOpenRouterPrices);
+    if (on == 0 || !from || !to || !p) {
+        return;
+    }
+    pricing.hours.push_back({.days = on, .from = *from, .to = *to, .price = step_of(*p)});
 }
 
 // The entries of the array `key`, those that are objects.
@@ -275,11 +350,12 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         info.price_varies = std::min(json::number_at(*p, kOpenRouterPrices.in).value_or(0),
                                      json::number_at(*p, kOpenRouterPrices.out).value_or(0)) < 0;
         if (info.pricing) {
-            each_object(*p, "overrides", [&](const auto& step) {
-                add_step(*info.pricing,
-                         json::int_at(step, "min_prompt_tokens"),
-                         step,
-                         kOpenRouterPrices);
+            each_object(*p, "overrides", [&](const auto& other) {
+                if (const auto from = json::int_at(other, "min_prompt_tokens")) {
+                    add_step(*info.pricing, from, other, kOpenRouterPrices);
+                } else {
+                    add_hours(*info.pricing, other);
+                }
             });
         }
     }
@@ -419,10 +495,11 @@ bool says_too_long(std::string_view said) {
            window_in(text);
 }
 
-// v5: a v4 list lacks the levels a model thinks at and what only a gateway's catalog names (v3:
-// whose accounts serve a model), so it is simply not read and is fetched again.
+// v6: a v5 list lacks the prices that hold at some hours (v4: the levels a model thinks at and what
+// only a gateway's catalog names; v3: whose accounts serve a model), so it is simply not read and
+// is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:v5:{}:{}:{}",
+    return std::format("catalog:v6:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));
@@ -506,13 +583,33 @@ Pricing Pricing::at(std::int64_t prompt) const {
     Pricing now{.in = in, .out = out, .cache_read = cache_read, .cache_write = cache_write};
     for (const auto& step : steps) {
         if (prompt >= step.from) {
-            now = {.in = step.in,
-                   .out = step.out,
-                   .cache_read = step.cache_read,
-                   .cache_write = step.cache_write};
+            now = flat(step);
         }
     }
     return now;
+}
+
+Pricing Pricing::at_hour(SystemTime now) const {
+    const auto today = std::chrono::floor<std::chrono::days>(now);
+    const auto minute =
+        static_cast<int>(std::chrono::duration_cast<std::chrono::minutes>(now - today).count());
+    const auto day = std::chrono::weekday{today}.c_encoding();
+    const auto holds = [&](const Hours& h) {
+        const auto end = h.to > h.from ? h.to : h.to + kDayMinutes;
+        const auto on = [&](unsigned d) { return ((h.days >> (d % 7)) & 1U) != 0; };
+        // Begun today, or yesterday and not over at midnight.
+        return (on(day) && minute >= h.from && minute < end) ||
+               (on(day + 6) && minute + kDayMinutes < end);
+    };
+    std::optional<Pricing> dearest{};
+    for (const auto& h : hours) {
+        if (holds(h)) {
+            dearest = dearest ? dearer(*dearest, flat(h.price)) : flat(h.price);
+        }
+    }
+    auto holding = dearest.value_or(at(0));
+    holding.steps = steps;
+    return holding;
 }
 
 std::string normalize_id(std::string_view id) {
@@ -684,35 +781,6 @@ constexpr PublicDoc kModelsDev{.key = "models.dev:v5",
                                .url = Catalog::kModelsDevUrl,
                                .name = "models.dev",
                                .digest = models_dev_digest};
-
-// A price class one of the two leaves out stays unknown: cost_ceiling() then takes its bound.
-Pricing dearer(const Pricing& a, const Pricing& b) {
-    const auto both = [](std::optional<double> x, std::optional<double> y) {
-        return x && y ? std::optional{std::max(*x, *y)} : std::nullopt;
-    };
-    const auto prices = [&](const Pricing& x, const Pricing& y) {
-        return Pricing{.in = std::max(x.in, y.in),
-                       .out = std::max(x.out, y.out),
-                       .cache_read = both(x.cache_read, y.cache_read),
-                       .cache_write = both(x.cache_write, y.cache_write)};
-    };
-    auto out = prices(a, b);
-    std::set<std::int64_t> thresholds{};
-    for (const auto* p : {&a, &b}) {
-        for (const auto& step : p->steps) {
-            thresholds.insert(step.from);
-        }
-    }
-    for (const auto from : thresholds) {
-        const auto p = prices(a.at(from), b.at(from));
-        out.steps.push_back({.from = from,
-                             .in = p.in,
-                             .out = p.out,
-                             .cache_read = p.cache_read,
-                             .cache_write = p.cache_write});
-    }
-    return out;
-}
 
 boost::json::object stored_prices(double in,
                                   double out,
@@ -911,6 +979,17 @@ boost::json::value to_json(const ModelInfo& m) {
                 steps.push_back(std::move(step));
             }
         }
+        if (!p->hours.empty()) {
+            auto& hours = price["hours"].emplace_array();
+            for (const auto& h : p->hours) {
+                auto entry =
+                    stored_prices(h.price.in, h.price.out, h.price.cache_read, h.price.cache_write);
+                entry["days"] = h.days;
+                entry["from"] = h.from;
+                entry["to"] = h.to;
+                hours.push_back(std::move(entry));
+            }
+        }
         o["pricing"] = std::move(price);
     }
     if (m.price_varies) {
@@ -977,6 +1056,15 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
         if (m.pricing) {
             each_object(*p, "steps", [&](const auto& step) {
                 add_step(*m.pricing, json::int_at(step, "from"), step, kStoredPrices);
+            });
+            each_object(*p, "hours", [&](const auto& h) {
+                if (const auto price = read_prices(h, kStoredPrices)) {
+                    m.pricing->hours.push_back(
+                        {.days = static_cast<std::uint8_t>(json::int_at(h, "days").value_or(0)),
+                         .from = static_cast<int>(json::int_at(h, "from").value_or(0)),
+                         .to = static_cast<int>(json::int_at(h, "to").value_or(0)),
+                         .price = step_of(*price)});
+                }
             });
         }
     }
@@ -1134,7 +1222,9 @@ std::optional<RunPrice> Catalog::run_price(std::string_view provider,
         }
         at = started_.emplace(key, *latest).first;
     }
-    return RunPrice{.shown = at->second, .cap = dearer(at->second, latest.value_or(at->second))};
+    const auto now = clock_.now();
+    const auto shown = at->second.at_hour(now);
+    return RunPrice{.shown = shown, .cap = latest ? dearer(shown, latest->at_hour(now)) : shown};
 }
 
 boost::asio::awaitable<std::expected<Catalog::Stamped<ModelsDev>, Error>>

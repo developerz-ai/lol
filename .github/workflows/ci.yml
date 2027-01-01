@@ -181,6 +181,10 @@ jobs:
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
       CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
+      # vcpkg with the runner's CMake and Ninja, as in ci/build-musl.sh: it wants a newer CMake than the
+      # image has, and every leg fetched one from github.com, where three tries once ended a leg red
+      # (53086723606). Which CMake built a package is a part of its identity, and so of the cache's key.
+      VCPKG_FORCE_SYSTEM_BINARIES: 1
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
       TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
@@ -207,8 +211,11 @@ jobs:
           DEPS: ${{ hashFiles('vcpkg.json') }}
           OWNER: ${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || github.ref_name }}
         run: |
-          echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
-          echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "deps=$DEPS"
+            echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)"
+            echo "cmake=$(cmake --version | awk 'NR == 1 { print $3 }')"
+          } >> "$GITHUB_OUTPUT"
           echo "CCACHE_KEY=ccache-$CCACHE_LEG-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
           echo "TIDY_OWNER=${OWNER//\//-}" >> "$GITHUB_ENV"
       # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
@@ -272,7 +279,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
+          key: vcpkg-${{ matrix.cc }}-cmake${{ steps.keys.outputs.cmake }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
           restore-keys: vcpkg-${{ matrix.cc }}-
       # This PR's (or branch's) newest entry first, then main's: a PR may restore its base's caches. A
       # leg that has none yet starts from another one's of its compiler.
@@ -845,6 +852,7 @@ jobs:
       CC: clang-19
       CXX: clang++-19
       CCACHE_MAXSIZE: 800M
+      VCPKG_FORCE_SYSTEM_BINARIES: 1 # as in the build legs, whose packages it takes
       PACKAGES: ninja-build ccache mold clang-19 libclang-rt-19-dev llvm-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -856,6 +864,7 @@ jobs:
         run: |
           {
             echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)"
+            echo "cmake=$(cmake --version | awk 'NR == 1 { print $3 }')"
             echo "ccache=ccache-fuzz-$DEPS-${GITHUB_REF_NAME//\//-}"
             # shellcheck disable=SC2086 # a word list
             echo "apt=$(ci/apt-tools.sh --key $PACKAGES)"
@@ -883,7 +892,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-clang-19-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
+          key: vcpkg-clang-19-cmake${{ steps.keys.outputs.cmake }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
           restore-keys: vcpkg-clang-19-
       # Its own objects: fuzzing instruments all of lol for coverage. One part saves them for all.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

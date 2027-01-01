@@ -11,6 +11,7 @@
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
 #include "lol/app/signals.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -309,7 +310,7 @@ private:
         , catalog_(transport_, cache_, clock_)
         , kv_db_(std::move(kv_db))
         , work_(asio::make_work_guard(io_))
-        , thread_([this] { io_.run(); }) {
+        , thread_(start_thread([this] { io_.run(); })) {
         if (!guard_) {
             log::warn("process guard: {}; a key command may outlive a Ctrl-C", guard_.error());
         }

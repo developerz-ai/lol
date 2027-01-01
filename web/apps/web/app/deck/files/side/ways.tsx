@@ -7,14 +7,15 @@ import { iconGitCompare } from '@ultimat3/ui/icons/git-compare';
 import { iconSearch } from '@ultimat3/ui/icons/search';
 import { For, Show } from 'solid-js';
 import type { FilesSide } from '../../nav/place';
+import { type KeyOf, withKey } from '../../parts/keys-of';
 import { tabStep } from '../../parts/tab-step';
 import { useT } from '../../parts/text';
 import styles from './side.module.scss';
 
-const WAYS: readonly (readonly [FilesSide, IconGlyph])[] = [
-  ['tree', iconFolderTree],
-  ['changes', iconGitCompare],
-  ['search', iconSearch],
+const WAYS: readonly (readonly [FilesSide, IconGlyph, KeyOf])[] = [
+  ['tree', iconFolderTree, 'tree'],
+  ['changes', iconGitCompare, 'changes'],
+  ['search', iconSearch, 'findInFiles'],
 ];
 
 export function SideWays(props: {
@@ -46,12 +47,13 @@ export function SideWays(props: {
       aria-label={t('tree.ways')}
     >
       <For each={WAYS}>
-        {([side, icon]) => (
+        {([side, icon, keys]) => (
           <button
             type="button"
             role="tab"
             id={`${props.id}-${side}`}
             class={styles.way}
+            title={withKey(t(`tree.way.${side}`), keys)}
             aria-selected={props.side === side ? 'true' : 'false'}
             aria-controls={props.side === side ? `${props.id}-side` : undefined}
             tabindex={props.side === side ? 0 : -1}

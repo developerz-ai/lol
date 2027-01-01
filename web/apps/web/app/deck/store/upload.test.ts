@@ -11,7 +11,7 @@ const setup = (size: number) => {
   const run = () =>
     upload({
       address: 'https://relay.example.com',
-      session: 's1',
+      to: { session: 's1', name: 'a b.png' },
       file: new File([new Uint8Array(size)], 'a b.png'),
       token: async () => 'secret',
       host: {

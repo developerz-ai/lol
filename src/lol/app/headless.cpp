@@ -13,6 +13,7 @@
 #include "lol/app/run_board.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/signals.hpp"
+#include "lol/app/thread.hpp"
 #include "lol/app/title.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/os/process.hpp"
@@ -112,7 +113,7 @@ public:
                   session.model_calls(),
                   session.session_secret(),
                   [this](auto written) { pulse_written(written); })
-        , ticker_([this](const std::stop_token& stop) { work(stop); }) {}
+        , ticker_(start_thread([this](const std::stop_token& stop) { work(stop); })) {}
 
     // The run is over: no pulse of it, and the --json stream gets its last numbers.
     void end() {
@@ -548,6 +549,16 @@ HeadlessLink::End link_end(const Session& session,
 
 } // namespace
 
+int refuse(const Error& why, bool json) {
+    JsonEvents events([](std::string_view line) { return write_all(STDOUT_FILENO, line); },
+                      [](std::string_view s) { return std::string{s}; });
+    if (json) {
+        events.done(code(why.exit), why.message);
+    }
+    print_error(why);
+    return finish(why.exit, !events.failed(), "--json: an event");
+}
+
 int run_headless(const cli::Run& run,
                  const std::filesystem::path& cwd,
                  const std::filesystem::path& link_dir) {
@@ -801,6 +812,10 @@ int run_headless(const cli::Run& run,
                                 (*session)->scrubber()) +
                         "\n");
         }
+    }
+    if (exit == Exit::done) {
+        (*session)->keep_report(
+            outcome.report, board.report("done", (*session)->ledger().totals()), kReportWidth);
     }
     log::info("run ended, exit {}", code(exit));
     if (const auto sig = StopSignals::heard();

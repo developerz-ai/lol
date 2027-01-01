@@ -182,3 +182,81 @@ TEST_CASE("reaper: a group whose leader is a zombie is ended while a member of i
     CHECK(::poll(&ended, 1, 5000) == 1);
     CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
 }
+
+TEST_CASE("reaper: what a command ran in a group of its own is ended, its leader long gone",
+          "[app][concurrency]") {
+    // lol and its guard were killed at once (`killall -9 lol`): a `timeout 600 npm test` ran on,
+    // and the next start forgot its row, as nobody was in the group it names.
+    const TempDir dir;
+    auto db = store::Db::open(dir.path() / "lol.db").value();
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const os::Fd member_ended{ends[0]};
+    os::Fd held{ends[1]}; // by the member alone, as long as it runs
+    const Child leader([&held] {
+        ::setsid();
+        (void)::signal(SIGTERM, SIG_DFL); // Catch2's would tell of a red test
+        const pid_t member = ::fork();
+        ::setpgid(member, member); // in both, whichever runs first
+        if (member == 0) {
+            ::alarm(60); // should nobody end it
+            for (;;) {
+                ::pause();
+            }
+        }
+        held.reset();
+        return ::pause();
+    });
+    held.reset();
+    left_by_a_dead_lol(db, leader, "bash");
+    while (os::session_of(leader.pid()).size() < 2) {
+        std::this_thread::sleep_for(1ms);
+    }
+    leader.kill(SIGKILL);
+    until_a_zombie(leader);
+    CHECK(app::reap_orphans(db, 10s).has_value());
+    pollfd ended{.fd = member_ended.get(), .events = POLLIN, .revents = 0};
+    CHECK(::poll(&ended, 1, 5000) == 1);
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
+}
+
+TEST_CASE("reaper: what a command starts as it is asked to end is ended, too",
+          "[app][concurrency]") {
+    // Failure first: the groups were looked up once, before the SIGTERM, so a helper that its
+    // handler made ran on, and the row that would have led a next start to it was forgotten.
+    const TempDir dir;
+    auto db = store::Db::open(dir.path() / "lol.db").value();
+    std::array<int, 2> ends{-1, -1};
+    REQUIRE(os::pipe2(ends.data(), O_CLOEXEC) == 0);
+    const os::Fd helper_ended{ends[0]};
+    os::Fd held{ends[1]};
+    const Child leader([&held] {
+        ::setsid();
+        sigset_t term{};
+        sigemptyset(&term);
+        sigaddset(&term, SIGTERM);
+        ::pthread_sigmask(SIG_BLOCK, &term, nullptr);
+        (void)!::write(held.get(), "r", 1); // ready: from here on a SIGTERM waits for sigwait
+        int signal = 0;
+        ::sigwait(&term, &signal);
+        const pid_t helper = ::fork();
+        ::setpgid(helper, helper); // in both, whichever runs first
+        if (helper == 0) {
+            ::alarm(60); // should nobody end it
+            (void)!::write(held.get(), "x", 1);
+            for (;;) { // TERM stays blocked: it takes a SIGKILL
+                ::pause();
+            }
+        }
+        return 0;
+    });
+    held.reset();
+    char word = 0;
+    REQUIRE(::read(helper_ended.get(), &word, 1) == 1);
+    left_by_a_dead_lol(db, leader, "make watch");
+    CHECK(app::reap_orphans(db, 2s).has_value());
+    CHECK(::read(helper_ended.get(), &word, 1) == 1); // it was made
+    pollfd ended{.fd = helper_ended.get(), .events = POLLIN, .revents = 0};
+    CHECK(::poll(&ended, 1, 5000) == 1);
+    CHECK(db.raw().execAndGet("SELECT COUNT(*) FROM procs").getInt() == 0);
+}

@@ -37,23 +37,39 @@ constexpr std::chrono::milliseconds kLastOutput{200};
 // when it is asked; killed, it leaves them, and the user's next commit fails on one.
 constexpr std::chrono::milliseconds kPutAway{500};
 
+// Everyone the command `leader` started: its group, and who made one of its own in its session, as
+// `timeout` does.
+void signal_all(pid_t leader, int signal) {
+    (void)::kill(-leader, signal); // ESRCH: it just ended, which is the goal
+    (void)os::signal_sessions({&leader, 1}, signal);
+}
+
+// Waits for all of them to end. The leader may be a shell, gone before the git it started.
+void wait_for_all(pid_t leader, std::chrono::steady_clock::time_point until) {
+    while (!os::session_of(leader).empty() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(kStopPoll);
+    }
+}
+
 // When a run has to be over: at its timeout, or once a stop request and the owner's grace passed.
 class Deadline {
 public:
     Deadline(std::chrono::milliseconds timeout, const CommandOwner& owner)
         : at_(std::chrono::steady_clock::now() + timeout), stop_(owner.stop), grace_(owner.grace) {}
 
-    // After a stop request, asks `group` to end and shortens the deadline; once.
-    void enforce(pid_t group) {
+    // After a stop request, asks all of `leader`'s to end and shortens the deadline; once.
+    void enforce(pid_t leader) {
         if (stopped_ || !stop_.stop_requested()) {
             return;
         }
         stopped_ = true;
         at_ = std::min(at_, std::chrono::steady_clock::now() + grace_);
         if (grace_.count() > 0) {
-            (void)::kill(-group, SIGTERM); // ESRCH: it just ended, which is the goal
+            signal_all(leader, SIGTERM);
         }
     }
+
+    [[nodiscard]] std::chrono::steady_clock::time_point at() const { return at_; }
 
     [[nodiscard]] bool stopped() const { return stopped_; }
 
@@ -232,16 +248,6 @@ std::expected<bool, std::string> exits_by(pid_t pid, Deadline& deadline) {
     }
 }
 
-// Asks all of `group` to end, and waits a moment for it: its leader may be a shell, gone before the
-// git it started.
-void ask_to_end(pid_t group) {
-    (void)::kill(-group, SIGTERM); // ESRCH: it just ended, which is the goal
-    const auto until = std::chrono::steady_clock::now() + kPutAway;
-    while (os::group_runs(group) && std::chrono::steady_clock::now() < until) {
-        std::this_thread::sleep_for(kStopPoll);
-    }
-}
-
 } // namespace
 
 std::expected<CommandResult, std::string> run_command(std::span<const std::string> argv,
@@ -294,13 +300,16 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     if (drained) {
         exited = exits_by(pid, deadline);
     }
-    // The child is its own group leader and not reaped yet, so the group is still ours: what it
-    // left running in the background ends with it, on success too.
+    // The child leads its group and its session and is not reaped yet, so both are still ours: what
+    // it left running in the background ends with it, on success too.
     const bool asked = deadline.stopped() && owner.grace.count() > 0;
-    if (!asked && !exited.value_or(false)) {
-        ask_to_end(pid);
+    if (asked) {
+        wait_for_all(pid, deadline.at());
+    } else if (!exited.value_or(false)) {
+        signal_all(pid, SIGTERM);
+        wait_for_all(pid, std::chrono::steady_clock::now() + kPutAway);
     }
-    ::kill(-pid, SIGKILL);
+    signal_all(pid, SIGKILL);
     watch.ended(pid);
     int raw = 0;
     while (::waitpid(pid, &raw, 0) < 0) {

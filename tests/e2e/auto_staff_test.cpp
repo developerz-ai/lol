@@ -120,9 +120,9 @@ struct Rig {
         const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
-        REQUIRE(lol::store::kv::set(*db, "epoch.eci:v1", csv).has_value());
+        REQUIRE(lol::store::kv::set(*db, "epoch.eci:v2", csv).has_value());
         REQUIRE(lol::store::kv::set(
-                    *db, "epoch.eci:v1:fetched", std::format(R"({{"at":{},"etag":""}})", now))
+                    *db, "epoch.eci:v2:fetched", std::format(R"({{"at":{},"etag":""}})", now))
                     .has_value());
     }
 
@@ -316,7 +316,9 @@ TEST_CASE("e2e: a dear model waits for the user's word, and lol's own pages are 
 TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is never picked",
           "[e2e][staff]") {
     Rig rig;
-    rig.served = {{"glm-e2e", 1}, {"claude-e2e", 400'000}, {"muse-e2e", 0}, {"gpt-e2e", 2}};
+    // The planner at 40 times main's price: more than 50 and lol picks another.
+    rig.served = {
+        {"glm-e2e", 10'000}, {"claude-e2e", 400'000}, {"muse-e2e", 0}, {"gpt-e2e", 20'000}};
     rig.model.main({{Call{"t0", "task", R"({"role":"plan","prompt":"PLAN-LONG","why":"w"})"}},
                     {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
                     {report("built")}});

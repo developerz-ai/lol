@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearCaches, type IntegrateOptions, integrate, openPrs } from './integrate';
+import { buildCommand, clearCaches, type IntegrateOptions, integrate, openPrs } from './integrate';
 import { run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
 
@@ -128,6 +128,34 @@ describe('integrate: failures first', () => {
     }));
     expect(await openPrs(list.run, repo)).toEqual(['13', '21']);
   });
+});
+
+// Failure first: with no VCPKG_ROOT exported, as bin/setup says is fine, CMake looked for vcpkg in
+// /scripts, and the run said that origin/main itself does not build.
+test('the build gets vcpkg and a compiler, and without one is refused: main is not blamed', async () => {
+  const tools = join(scratch, 'tools');
+  mkdirSync(tools);
+  for (const tool of ['cmake', 'ninja']) writeFileSync(join(tools, tool), '', { mode: 0o755 });
+  const path = process.env['PATH'];
+  process.env['PATH'] = tools;
+  try {
+    const { run: compiles } = fakeRunner(() => ({}));
+    const home = join(scratch, 'somebody');
+    const env: Record<string, string | undefined> = { HOME: home, CXX: 'g++-14' };
+    const refused: unknown = await buildCommand(compiles, env).catch((e: unknown) => e);
+    expect(refused).toMatchObject({ code: 75 });
+    expect(String(refused)).toContain('no vcpkg at');
+    const vcpkg = join(home, '.cache', 'lol-vcpkg');
+    mkdirSync(vcpkg, { recursive: true });
+    writeFileSync(join(vcpkg, 'vcpkg'), '');
+    expect(await buildCommand(compiles, env)).toContain('cmake --preset debug');
+    expect(env).toMatchObject({ VCPKG_ROOT: vcpkg, CC: 'gcc-14' });
+    rmSync(join(tools, 'ninja'));
+    expect(await buildCommand(compiles, env).catch((e: unknown) => e)).toMatchObject({ code: 75 });
+    expect(await buildCommand(compiles, { LOL_INTEGRATE_BUILD: 'make' })).toBe('make');
+  } finally {
+    process.env['PATH'] = path;
+  }
 });
 
 describe('integrate: green', () => {

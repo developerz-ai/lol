@@ -18,6 +18,7 @@
 #include <format>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -141,6 +142,43 @@ TEST_CASE("e2e: lol says so when the goal of an early Esc could not be saved", "
     CHECK(repl.shows("could not be saved"));
     CHECK(repl.shows("⏸ paused"));
     CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: lol says once that a session is not saved, and once that it is again", "[e2e]") {
+    // Hours of work went on with nothing stored and not a word, until the run was over.
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", R"({"command":"echo one"})"}},
+                {Call{"t1", "bash", R"({"command":"echo two"})"}},
+                {Call{"t2", "bash", gate.bash()}},
+                {Call{"t3", "bash", R"({"command":"echo four"})"}},
+                {Say{report("THE-END")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const Gate here{repl.root(), "step"};
+    repl.start();
+    auto db = open_db(repl);
+    REQUIRE(db.exec("CREATE TRIGGER full BEFORE INSERT ON messages "
+                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+    repl.type("/goal THE-GOAL");
+    REQUIRE(repl.reaches(here));
+    CHECK(repl.shows("this session cannot be saved: "));
+    REQUIRE(db.exec("DROP TRIGGER full"));
+    here.open();
+    REQUIRE(repl.done());
+    CHECK(repl.shows("this session is saved again"));
+    CHECK(repl.quit());
+    const auto said = repl.rows();
+    INFO(said);
+    for (const std::string_view once : {"cannot be saved: ", "is saved again"}) {
+        const auto at = said.find(once);
+        REQUIRE(at != std::string::npos);
+        CHECK(said.find(once, at + 1) == std::string::npos);
+    }
+    const auto stored = lol::store::messages::list(db, 1);
+    REQUIRE(stored.has_value());
+    CHECK(std::ranges::any_of(*stored,
+                              [](const auto& m) { return m.content_json.contains("echo one"); }));
 }
 
 TEST_CASE("e2e: a summary that cannot be saved changes nothing", "[e2e]") {

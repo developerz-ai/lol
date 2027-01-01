@@ -46,6 +46,15 @@ unitTest('an answer without a login is no person', async () => {
   expect(await refusal(personOf(identity))).toBeUltimateError('X_LOL_GITHUB_PROFILE');
 });
 
+// The id is the account: what reads as a number in two ways would be two people, or nobody.
+unitTest('an id that is no number of GitHub is no person', async () => {
+  const { identity } = await signIn({ id: 7, login: 'octocat' });
+  for (const providerAccountId of ['0', '07', '-7', '7.5', '1e21', 'octocat', ' 7', '']) {
+    const odd = { ...identity, profile: { ...identity.profile, providerAccountId } };
+    expect(await refusal(personOf(odd))).toBeUltimateError('X_LOL_GITHUB_PROFILE');
+  }
+});
+
 unitTest('GitHub is never asked for mail addresses, and none is kept', async () => {
   const { identity, asked } = await signIn({
     id: 583231,

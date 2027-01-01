@@ -26,9 +26,9 @@ lol bug [text]              write a bug report and print the link to a new issue
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
 lol -h | --help             this table; lol <subcommand> -h: that subcommand's help
 ```
-Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`), with the flag or command it is a typo or two from: `unknown flag --modle: did you mean --model? (lol -h)`.
+Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`), with the flag or command it is a typo or two from: `unknown flag --modle: did you mean --model? (lol -h)`. With `--json` the same text is in the `done` event too, as for any start that fails.
 
-One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever. `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came. So is `lol connect` with more than one word after it whose first is no address: "connect the form to the API".
+One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". A flag beside it changes nothing, and there a subcommand's own name is such a word too, as it has to come first: `lol -m opus models` names `lol models`. It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever, and so is one word to a session taken up again (`lol -c continue`). `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came. So is `lol connect` with more than one word after it whose first is no address: "connect the form to the API".
 
 `lol -h` starts with what a first run needs, then the flags by what they are for: sessions, scripts, set-up.
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
@@ -39,7 +39,7 @@ A line without a command is a message: lol answers it, or does what it says, and
 |---|---|
 | `/goal <text>` | sizes it, asks only at the start, and works until the judge confirms ([04](04-commands.md)) |
 | `/planx <goal>` | plan only → `docs/plans/YYYY/MM/DD/1NN-slug/` ([04](04-commands.md)) |
-| `/feature <goal>` | the same, straight to the build and the merged PR ([04](04-commands.md)) |
+| `/feature <goal>` | the same, straight to the build and the merged PR ([04](04-commands.md)). Alone it builds the plan this session wrote and has not built; with none, and for `/goal` and `/planx` alone, lol asks for a goal and starts nothing |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
 | `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/goal` or `/feature` goes on by itself ([04](04-commands.md)) |
 | `/model [ref]` | pick whose accounts (of every profile), then the model; typing searches every model (or name one: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
@@ -60,7 +60,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
 | Ctrl-D | on an empty prompt: quit |
 | Ctrl-O, Ctrl-T, Ctrl-S | the last tool calls, all agents, a progress pulse ([10](10-ui.md)) |
-| `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word |
+| `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word. A binary file (a NUL in its first 8 KiB) is named with its size and not included: `read` shows a picture as one |
 | `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
 | `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it. It has no terminal: one that asks for a password (`sudo`) fails at once |
 
@@ -124,9 +124,11 @@ lol connect router.example.com work
 - Where there is no sign-in, the key is asked for, as by `lol init`.
 - lol asks again at the pace the router sets; a dropped connection or a router that is down does not end the wait, the code's time does. Denied, expired or Ctrl-C: one line says which, nothing is saved, exit 1. Exit 2 when the router's answers cannot be used (`app/connect.cpp`).
 - Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1. `nohup` works: a signal lol was started to ignore stays ignored.
-- What another lol saved while this one asked or waited is kept, by the menu too: only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
+- What another lol saved while this one asked or waited is kept, by the menu too, and two that save at once take turns (a lock on `~/.lol` itself): only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
 
 No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol init` and goes on into the REPL; called off, it exits as `lol init` does. `lol -p`, `lol models`, `lol use` and a `config.toml` without a provider print `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exit 2. With one: straight into the REPL.
+
+**A key that is slow to come** (a `!command` that waits for a fingerprint, or hangs) holds up the start, also that of a provider nobody uses now: a file the agent reads can hold any of the keys, and lol takes only those it knows out of what it shows and keeps. The commands run side by side. After 2 s lol says whom it waits for, on stderr before the screen opens: `waiting for the key of work.zai: its command in ~/.lol/config.toml has 30 s`. One that took longer is an error to whoever asks for that key, and is not run again within a minute, so a start waits for it once.
 
 **A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
 

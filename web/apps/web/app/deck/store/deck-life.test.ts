@@ -133,6 +133,44 @@ describe('looking and not looking', () => {
     ).toBe('it worked');
   });
 
+  test('a hub that does not answer says so, and is asked again by hand', async () => {
+    const world = aHub([]);
+    let isAway = true;
+    const start: Hub['start'] = () =>
+      isAway ? Promise.reject(new RangeError('no answer')) : world.hub.start();
+    const { deck } = open({ ...world, hub: { ...world.hub, start } });
+    await settle();
+    flush();
+    expect([deck.ready(), deck.hubWhy()?.code]).toEqual([true, 'no_hub']);
+    await deck.askHub();
+    expect(deck.hubWhy()?.code).toBe('no_hub');
+    isAway = false;
+    await deck.askHub();
+    flush();
+    expect([deck.ready(), deck.hubWhy()]).toEqual([true, undefined]);
+  });
+
+  test('asked by hand while it is asked by itself, the hub answers both at once', async () => {
+    const world = aHub([]);
+    const starts: { resolve(): void; reject(why: Error): void }[] = [];
+    const start: Hub['start'] = () => {
+      const held = Promise.withResolvers<void>();
+      starts.push(held);
+      return held.promise.then(() => world.hub.start());
+    };
+    const { deck } = open({ ...world, hub: { ...world.hub, start } });
+    const byHand = deck.askHub();
+    expect(starts).toHaveLength(1);
+    starts[0]?.reject(new RangeError('no answer'));
+    await byHand;
+    expect(deck.hubWhy()?.code).toBe('no_hub');
+    const again = [deck.askHub(), deck.askHub()];
+    starts[1]?.resolve();
+    await Promise.all(again);
+    flush();
+    expect([starts.length, deck.hubWhy()]).toEqual([2, undefined]);
+  });
+
   test('a session on a relay that is not there fails in words', () => {
     const { deck } = open(aHub([]));
     const said: string[] = [];
@@ -437,6 +475,20 @@ describe('relays come and go', () => {
     expect(await deck.upload('home/s1', new File(['abc'], 'a.png'))).toBe('tmp/a.png');
     expect(host.posted[0]?.url.href).toStartWith('https://home.example.com/upload?session=s1');
     expect(host.posted[0]?.token).toBe('t');
+  });
+
+  test('a file goes to a path of a server, and over another one only with the stamp of that', async () => {
+    const { deck, host } = open();
+    await settle();
+    const file = new File(['abc'], 'a.png');
+    host.onPost = () => ({ id: 'u', at: 3, path: '/w/a b.png' });
+    const sent = { box: 'b1', path: '/w/a b.png', size: '3', at: '0' };
+    expect(await deck.put('home/b1', '/w/a b.png', file)).toBe('/w/a b.png');
+    await deck.put('home/b1', '/w/a b.png', file, { seen: '1-2-3' });
+    expect(host.posted.map(({ url }) => Object.fromEntries(url.searchParams))).toEqual([
+      sent,
+      { ...sent, over: '1', seen: '1-2-3' },
+    ]);
   });
 });
 

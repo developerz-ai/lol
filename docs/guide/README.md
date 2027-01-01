@@ -15,6 +15,7 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 | How do I go on later? | `lol -c` in the same project, [also after a crash or a reboot](sessions.md). |
 | I work on several servers. Can I see them all? | Yes, [on one page](web.md), from the phone too, with a relay you run. |
 | Can it break something? | It has your rights and never asks for permission, and there is [no undo](trouble.md#there-is-no-undo). Commit first. |
+| Privacy: what leaves my machine? | What the model reads goes to its provider, the output of commands too. lol sends no telemetry. [The whole list](../../SECURITY.md#what-leaves-your-machine). |
 
 ## Pages
 | Page | Read it to |

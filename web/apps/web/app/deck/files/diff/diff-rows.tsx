@@ -3,7 +3,6 @@
 
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
-import { iconUndo2 } from '@ultimat3/ui/icons/undo-2';
 import { iconUnfoldVertical } from '@ultimat3/ui/icons/unfold-vertical';
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { Button } from '../../parts/button';
@@ -133,6 +132,9 @@ function RowView(props: { readonly texts: Texts; readonly row: Row }): JSX.Eleme
   );
 }
 
+/** From here on it is worth it that a browser leaves it out while it is not seen, in its group too. */
+const LARGE = 40;
+
 /** Rows that are drawn together, once they are near. */
 function ChunkView(props: {
   readonly texts: Texts;
@@ -152,7 +154,7 @@ function ChunkView(props: {
       .join('\n');
   return (
     <div
-      class={styles.chunk}
+      class={props.chunk.rows.length < LARGE ? undefined : styles.group}
       style={{ '--lines': `${props.chunk.rows.length}` }}
       data-chunk
       ref={(element) => {
@@ -183,7 +185,6 @@ function ChunkView(props: {
 
 /** What can be done with a change, and with a fold. */
 export interface Deeds {
-  readonly onRevert: ((hunk: Hunk) => void) | undefined;
   readonly onLine: ((line: number) => void) | undefined;
   readonly onOpen: (lines: Lines) => void;
   /** Where a change is on the page, until it goes. */
@@ -199,7 +200,7 @@ function HunkView(props: {
   readonly isCurrent: boolean;
 }): JSX.Element {
   const t = useT();
-  // Its name and its buttons come with its first lines: there can be thousands of changes, and all
+  // Its name and its button come with its first lines: there can be thousands of changes, and all
   // of their names are other ones when there is one more.
   const [isNear, setNear] = createSignal(false, { ownedWrite: true });
   /** Where it begins in the text now; past its end, what was there is gone from the end. */
@@ -213,25 +214,16 @@ function HunkView(props: {
       aria-current={isNear() && props.isCurrent ? 'true' : undefined}
       ref={(element) => props.deeds.at(props.hunk, element)}
     >
-      <Show when={isNear() && (props.deeds.onLine ?? props.deeds.onRevert) !== undefined}>
-        <div class={styles.head}>
-          <div class={styles.tools}>
-            <Show when={props.deeds.onLine}>
-              {(go) => (
-                <Button small kind="quiet" onClick={() => go()(line())}>
-                  {t('diff.line', { line: line() })}
-                </Button>
-              )}
-            </Show>
-            <Show when={props.deeds.onRevert}>
-              {(revert) => (
-                <Button small kind="quiet" icon={iconUndo2} onClick={() => revert()(props.hunk)}>
-                  {t('diff.rollBack')}
-                </Button>
-              )}
-            </Show>
+      <Show when={isNear() && props.deeds.onLine}>
+        {(go) => (
+          <div class={styles.head}>
+            <div class={styles.tools}>
+              <Button small kind="quiet" onClick={() => go()(line())}>
+                {t('diff.line', { line: line() })}
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
       </Show>
       <For each={props.chunks} keyed={(chunk) => chunk.key}>
         {(chunk) => <ChunkView texts={props.texts} chunk={chunk()} onNear={() => setNear(true)} />}

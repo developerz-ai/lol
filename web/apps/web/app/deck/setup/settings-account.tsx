@@ -1,12 +1,16 @@
-// Who one is here, and the two ways out.
+// Who one is here, and the ways out.
 
 import type { JSX } from '@solidjs/web';
+import type { Problem } from '@web/protocol';
 import { createSignal, Show } from 'solid-js';
 import { browserClient } from '../../../shared/browser-client';
 import { Button } from '../parts/button';
 import { Confirm } from '../parts/sheet';
 import { useT } from '../parts/text';
+import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
+import { problemOf } from '../store/error';
+import form from './form.module.scss';
 import styles from './settings.module.scss';
 
 export function AccountSettings(): JSX.Element {
@@ -38,9 +42,7 @@ export function AccountSettings(): JSX.Element {
             </div>
           )}
         </Show>
-        <form method="post" action="/auth/sign-out" onSubmit={() => deck.forget()}>
-          <Button type="submit">{t('setup.account.signOut')}</Button>
-        </form>
+        <Out />
       </section>
       <section class={styles.group}>
         <div>
@@ -59,6 +61,43 @@ export function AccountSettings(): JSX.Element {
           {t('setup.account.deleteWords')}
         </Confirm>
       </Show>
+    </>
+  );
+}
+
+/** Out of this browser, or of every other one: somebody lost a phone, and sits at the laptop. */
+function Out(): JSX.Element {
+  const t = useT();
+  const deck = useDeck();
+  const [busy, setBusy] = createSignal(false);
+  const [done, setDone] = createSignal(false);
+  const [problem, setProblem] = createSignal<Problem | undefined>();
+  const others = async (): Promise<void> => {
+    setProblem(undefined);
+    setBusy(true);
+    try {
+      await browserClient.sessionsEnd({});
+      setDone(true);
+    } catch (error) {
+      setProblem(problemOf(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div class={form.actions}>
+        <form method="post" action="/auth/sign-out" onSubmit={() => deck.forget()}>
+          <Button type="submit">{t('setup.account.signOut')}</Button>
+        </form>
+        <Button kind="quiet" busy={busy()} onClick={() => void others()}>
+          {t('setup.account.signOutOthers')}
+        </Button>
+      </div>
+      <p class={form.words} role="status">
+        {done() ? t('setup.account.othersOut') : ''}
+      </p>
+      <Show when={problem()}>{(what) => <Trouble problem={what()} />}</Show>
     </>
   );
 }

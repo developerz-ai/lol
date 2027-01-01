@@ -75,7 +75,8 @@
   // By the text, not in percent of what it lies in: the browser would lay out all of its lines once
   // more with each word that is painted over it. A container query costs as much.
   inline-size: calc(var(--wide) - var(--begin));
-  block-size: max(var(--down) - #{t.space(4)}, var(--total) * var(--line));
+  // How high it is, by its lines, is at the element itself (`field.tsx`).
+  min-block-size: calc(var(--down) - #{t.space(4)});
   margin: 0;
   padding: 0;
   border: 0;
@@ -96,7 +97,7 @@
   }
 }
 
-// A line over it, as the tab in front has one under it: the numbers of the lines would cut a ring.
+// The numbers of the lines would cut a ring.
 .code:focus-visible,
 .code > .sheet > .field:focus-visible {
   outline: none;
@@ -104,13 +105,7 @@
 
 .code:focus-visible,
 .code:has(> .sheet > .field:focus-visible) {
-  box-shadow: 0 calc(-1 * #{t.stroke(thick)}) 0 t.role('focus');
-
-  // There are no shadows then.
-  @media (forced-colors: active) {
-    outline: t.stroke(thick) solid;
-    outline-offset: calc(-1 * #{t.stroke(thick)});
-  }
+  @include t.focus-line;
 }
 
 .hidden {

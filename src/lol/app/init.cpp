@@ -1,6 +1,8 @@
 #include "lol/app/init.hpp"
 
+#include "lol/app/lock_dir.hpp"
 #include "lol/config/host_order.hpp"
+#include "lol/config/private_dir.hpp"
 #include "lol/net/url.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/ui/format.hpp"
@@ -27,6 +29,14 @@
 namespace lol::app {
 
 namespace {
+
+struct Preset {
+    std::string_view name; // default provider name
+    std::string_view label;
+    std::string_view url;      // empty: asked ("other")
+    std::string_view key_hint; // the env var people usually have, offered as `$VAR`
+    std::string_view keys_at;  // the page where one gets a key
+};
 
 constexpr std::array<Preset, 7> kPresets{{
     {.name = "openrouter",
@@ -687,14 +697,6 @@ void forget(std::vector<Checked>& checked, std::string_view name) {
     std::erase_if(checked, [&](const Checked& c) { return c.provider.name == name; });
 }
 
-} // namespace
-
-std::span<const Preset> presets() {
-    return kPresets;
-}
-
-namespace {
-
 // What a model is for, as its id says it: general work, or a small one (or a rate variant of
 // one, `:free`), or another trade.
 enum class Trade : std::uint8_t { work, small, other };
@@ -735,20 +737,23 @@ std::string suggest_default(std::span<const std::string> models) {
     // one only where no model for work is listed, and one of another trade last.
     constexpr std::array<std::string_view, 7> kFamilies{
         "opus", "gpt-", "sonnet", "glm", "kimi", "deepseek", "qwen"};
+    const auto best_of = [&](Trade trade, std::string_view family) {
+        const std::string* best = nullptr;
+        for (const auto& m : models) {
+            if (m.contains(family) && trade_of(m) == trade &&
+                (best == nullptr || better(m, *best))) {
+                best = &m;
+            }
+        }
+        return best;
+    };
     for (const auto trade : {Trade::work, Trade::small, Trade::other}) {
         for (const auto family : kFamilies) {
-            const std::string* best = nullptr;
-            for (const auto& m : models) {
-                if (m.contains(family) && trade_of(m) == trade &&
-                    (best == nullptr || better(m, *best))) {
-                    best = &m;
-                }
-            }
-            if (best != nullptr) {
+            if (const auto* best = best_of(trade, family)) {
                 return *best;
             }
         }
-        if (const auto any = std::ranges::find(models, trade, trade_of); any != models.end()) {
+        if (const auto* any = best_of(trade, "")) {
             return *any;
         }
     }
@@ -763,7 +768,7 @@ std::expected<config::Config, Error> load(const std::filesystem::path& config_fi
         return std::unexpected(
             Error{.exit = Exit::config,
                   .message = loaded.error().message,
-                  .fix = std::format("fix or move {}, then: lol init", config_file.string())});
+                  .fix = std::format("fix or move {}, then run this again", config_file.string())});
     }
     return std::move(*loaded);
 }
@@ -775,11 +780,15 @@ struct Saved {
 };
 
 // Saves what this run changed, `before` to `mine`, in the file as it is now: the questions, and a
-// sign-in, take minutes, and another lol may have saved meanwhile.
+// sign-in, take minutes, and another lol may have saved meanwhile. Two that save at once take
+// turns.
 std::expected<Saved, Error> save_changes(const std::filesystem::path& config_file,
                                          const InitIo& io,
                                          const config::Config& before,
                                          const config::Config& mine) {
+    // save() says why it cannot be made.
+    [[maybe_unused]] const auto failed = config::create_private_dir(config_file.parent_path());
+    const auto turn = lock_dir(config_file.parent_path());
     auto now = load(config_file);
     if (!now) {
         return std::unexpected(now.error());

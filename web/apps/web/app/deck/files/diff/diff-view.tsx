@@ -12,9 +12,9 @@ import type { LanguageName } from '../languages';
 import { paint, repaint } from '../paint';
 import styles from './diff.module.scss';
 import { type Deeds, PartView, type Texts } from './diff-rows';
-import { applied, type Hunk, hunksOf, type Lines, linesOf } from './hunks';
+import { hunksOf, type Lines, linesOf } from './hunks';
 import { createNear } from './near';
-import { partsOf } from './rows';
+import { groupsOf, partsOf } from './rows';
 import { isSideBySide, keepSideBySide } from './sides';
 import { createSpot } from './spot';
 import { STEP, type Way, wayOf } from './step-key';
@@ -27,10 +27,6 @@ export interface DiffViewProps {
   readonly label: string;
   /** What scrolls, and takes the keys. */
   readonly ref: (element: HTMLElement) => void;
-  /** The last commit has no such file: there is nothing to go back to. One that was empty is another. */
-  readonly isNew?: boolean | undefined;
-  /** With the whole text as it is once a change is rolled back. */
-  readonly onRevert?: ((text: string) => void) | undefined;
   /** To this line of the text now, counted from 1. */
   readonly onLine?: ((line: number) => void) | undefined;
   /** The next change was asked for after the last one, or the one before the first. */
@@ -74,6 +70,7 @@ export function DiffView(props: DiffViewProps): JSX.Element {
           isWide: isWide(),
         }),
   );
+  const groups = createMemo(() => groupsOf(parts()));
   const near = createNear();
   const spot = createSpot(hunks);
   const texts: Texts = {
@@ -92,14 +89,6 @@ export function DiffView(props: DiffViewProps): JSX.Element {
     if (!spot.step(way)) props.onEnd?.(way);
   };
   const deeds: Deeds = {
-    get onRevert() {
-      const { onRevert } = props;
-      if (onRevert === undefined || props.isNew === true) return undefined;
-      return (hunk: Hunk) => {
-        onRevert(applied(wasText(), nowText(), hunk));
-        takeKeys();
-      };
-    },
     get onLine() {
       return props.onLine;
     },
@@ -157,14 +146,14 @@ export function DiffView(props: DiffViewProps): JSX.Element {
           small
           icon={iconArrowUp}
           label={t('diff.previous')}
-          keys="shift+f7"
+          keys="previousChange"
           onClick={() => step(-1)}
         />
         <IconButton
           small
           icon={iconArrowDown}
           label={t('diff.next')}
-          keys="f7"
+          keys="nextChange"
           onClick={() => step(1)}
         />
         <span class={styles.count} role="status">
@@ -208,18 +197,26 @@ export function DiffView(props: DiffViewProps): JSX.Element {
         }}
       >
         <Show when={wasText() !== nowText()} fallback={<p class={styles.none}>{t('diff.none')}</p>}>
-          <For each={parts()} keyed={(part) => part.key}>
-            {(part) => (
-              <PartView
-                texts={texts}
-                deeds={deeds}
-                part={part()}
-                name={(hunk) =>
-                  t('diff.name', { n: (spot.place(hunk) ?? 0) + 1, count: hunks().length })
-                }
-                // Where there is only one, a line beside all of it says nothing.
-                isCurrent={(hunk) => hunks().length > 1 && spot.current() === spot.place(hunk)}
-              />
+          <For each={groups()} keyed={(group) => group.key}>
+            {(group) => (
+              <div class={styles.group} style={{ '--lines': `${group().lines}` }} data-group>
+                <For each={group().parts} keyed={(part) => part.key}>
+                  {(part) => (
+                    <PartView
+                      texts={texts}
+                      deeds={deeds}
+                      part={part()}
+                      name={(hunk) =>
+                        t('diff.name', { n: (spot.place(hunk) ?? 0) + 1, count: hunks().length })
+                      }
+                      // Where there is only one, a line beside all of it says nothing.
+                      isCurrent={(hunk) =>
+                        hunks().length > 1 && spot.current() === spot.place(hunk)
+                      }
+                    />
+                  )}
+                </For>
+              </div>
             )}
           </For>
         </Show>

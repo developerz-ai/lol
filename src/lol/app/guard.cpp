@@ -4,6 +4,7 @@
 #include "lol/config/scratchpad.hpp"
 #include "lol/os/fd.hpp"
 #include "lol/os/process.hpp"
+#include "lol/ui/terminal.hpp"
 
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <span>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -66,12 +68,23 @@ constexpr std::size_t kLine = PIPE_BUF;
     ::_exit(0);
 }
 
+// Sends `signal` (0: none) to each group and to the others of its session, as `timeout` makes one
+// of its own. Whether anybody was there.
+bool signal_all(std::span<const pid_t> groups, int signal) {
+    bool any = false;
+    for (const pid_t group : groups) {
+        any = ::kill(-group, signal) == 0 || any;
+    }
+    return !groups.empty() && (os::signal_sessions(groups, signal) || any);
+}
+
 [[noreturn]] void guard_main(int in,
                              std::chrono::milliseconds::rep grace_ms,
                              const termios* terminal,
                              const sigset_t& mask) {
-    // Own group: a Ctrl-C at the terminal reaches lol, not the guard.
-    (void)::setpgid(0, 0);
+    // A session of its own: a Ctrl-C at the terminal reaches lol, not the guard, and who ends the
+    // command that this lol is part of (another lol's guard) leaves this one to end its own.
+    (void)::setsid();
     // Its only end is the pipe's EOF: `pkill lol` or a TERM to the group must not take it first,
     // or a tool's process outlives lol.
     for (const int sig : {SIGINT,
@@ -205,27 +218,20 @@ constexpr std::size_t kLine = PIPE_BUF;
             len = 0;
         }
     }
-    // A kill -9 leaves the terminal as lol's line editor set it: no echo, raw keys.
-    if (tty) {
+    // A kill -9 leaves the terminal as lol's line editor set it: no echo, raw keys. Not once the
+    // shell has it: that sets its own mode as soon as lol is gone, and may be there first.
+    if (termios now{}; tty && ::tcgetattr(kTty, &now) == 0 && ui::set_by_lol(now)) {
         (void)::tcsetattr(kTty, TCSANOW, terminal);
     }
-    for (std::size_t k = 0; k < count; ++k) {
-        (void)::kill(-groups[k], SIGTERM);
-    }
-    for (std::chrono::milliseconds::rep waited = 0; waited < grace_ms; waited += 50) {
-        bool alive = false;
-        for (std::size_t k = 0; k < count; ++k) {
-            alive = alive || ::kill(-groups[k], 0) == 0;
-        }
-        if (!alive) {
+    const auto leaders = std::span{groups}.first(count);
+    for (std::chrono::milliseconds::rep waited = 0; count > 0 && waited < grace_ms; waited += 50) {
+        if (!signal_all(leaders, waited == 0 ? SIGTERM : 0)) {
             finish(
                 parent_fd, pad_name, pad_fd); // no SIGKILL to a group id that may be another's now
         }
         sleep_ms(50);
     }
-    for (std::size_t k = 0; k < count; ++k) {
-        (void)::kill(-groups[k], SIGKILL);
-    }
+    (void)signal_all(leaders, SIGKILL);
     finish(parent_fd, pad_name, pad_fd);
 }
 

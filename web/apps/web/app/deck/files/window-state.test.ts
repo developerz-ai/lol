@@ -81,10 +81,6 @@ test('another view of the same file is drawn from the start, a look at it again 
   state.show('/w/a', { isChange: true });
   flush();
   expect(state.front()).not.toBe(changes);
-  state.anew('/w/other');
-  const now = state.front();
-  flush();
-  expect(state.front()).toBe(now);
   state.show('/w/b', { line: 4, keys: 'quiet' });
   flush();
   expect(state.toOf('/w/b')).toEqual({ path: '/w/b', line: 4, isQuiet: true });

@@ -42,6 +42,22 @@ unitTest('a changed, unsigned or foreign token is nobody', async () => {
   }
 });
 
+unitTest(
+  'a token that names another algorithm is nobody, although its signature is good',
+  async () => {
+    const { sign, jwk } = keys.signs;
+    for (const alg of ['none', 'HS256', 'ES256', undefined]) {
+      const signed = `${part({ alg, kid: jwk.kid })}.${part(claims)}`;
+      const bytes = await crypto.subtle.sign('Ed25519', sign, new TextEncoder().encode(signed));
+      const token = `${signed}.${Buffer.from(bytes).toString('base64url')}`;
+      expect({ alg, claims: await verifyJwt(keys, token, expected) }).toEqual({
+        alg,
+        claims: null,
+      });
+    }
+  },
+);
+
 unitTest('claims of the wrong kind are nobody, although signed', async () => {
   const odd = { ...claims, exp: 'later' } as unknown as typeof claims;
   expect(await verifyJwt(keys, await signJwt(keys, odd), expected)).toBeNull();

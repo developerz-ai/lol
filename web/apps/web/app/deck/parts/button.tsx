@@ -11,7 +11,7 @@ import {
 } from '@ultimat3/ui';
 import { Show } from 'solid-js';
 import styles from './button.module.scss';
-import { isApple, keyNames } from './key-names';
+import { type KeyOf, withKey } from './keys-of';
 import { webPage } from './web-page';
 
 export type ButtonKind = 'primary' | 'plain' | 'quiet' | 'danger';
@@ -28,6 +28,8 @@ interface Shared {
 }
 
 export interface ButtonProps extends Shared {
+  /** The key that does the same: it ends the tooltip. */
+  readonly keys?: KeyOf | undefined;
   readonly onClick?: ((event: MouseEvent) => void) | undefined;
   readonly type?: 'button' | 'submit' | undefined;
   readonly disabled?: boolean | undefined;
@@ -80,7 +82,7 @@ const Titled = (props: {
 
 export function Button(props: ButtonProps): JSX.Element {
   return (
-    <Titled title={props.title}>
+    <Titled title={props.title === undefined ? undefined : withKey(props.title, props.keys)}>
       <KitButton
         variant={LOOKS[props.kind ?? 'plain'].variant}
         tone={LOOKS[props.kind ?? 'plain'].tone}
@@ -124,8 +126,8 @@ export interface IconButtonProps {
   readonly icon: IconGlyph;
   /** Its name, for the ear and as the tooltip. */
   readonly label: string;
-  /** The shortcut that does the same: `alt+shift+t`. */
-  readonly keys?: string | undefined;
+  /** The key that does the same: it ends the tooltip. */
+  readonly keys?: KeyOf | undefined;
   readonly onClick?: ((event: MouseEvent) => void) | undefined;
   readonly disabled?: boolean | undefined;
   readonly small?: boolean | undefined;
@@ -142,13 +144,9 @@ export interface IconButtonProps {
 }
 
 export function IconButton(props: IconButtonProps): JSX.Element {
-  const label = (): string =>
-    props.keys === undefined
-      ? props.label
-      : `${props.label} (${keyNames(props.keys, isApple(navigator.platform))})`;
   return (
     <KitIcon
-      label={label()}
+      label={withKey(props.label, props.keys)}
       size={props.small === true ? 'sm' : 'md'}
       class={[styles.iconButton, props.small === true && styles.small].filter(Boolean).join(' ')}
       disabled={props.disabled}

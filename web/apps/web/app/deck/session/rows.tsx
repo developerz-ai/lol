@@ -4,6 +4,7 @@ import type { JSX } from '@solidjs/web';
 import { createMemo, createSignal, For, Match, Show, Switch } from 'solid-js';
 import { Button } from '../parts/button';
 import { type DeckTranslator, useT } from '../parts/text';
+import { Wide } from '../parts/wide';
 import { useDeck } from '../store/context';
 import type { AnswersBlock, Block, Mark, MarkBlock, SayBlock } from './blocks';
 import { Burst } from './burst';
@@ -137,11 +138,11 @@ const Table = (props: { readonly text: string }): JSX.Element => {
   const rest = (): number => (all() ? 0 : Math.max(0, lines().length - SHORT));
   return (
     <>
-      <pre class={styles.table} tabindex="0">
+      <Wide class={styles.table} name={t('session.wide.table')}>
         {lines()
           .slice(0, all() ? undefined : SHORT)
           .join('\n')}
-      </pre>
+      </Wide>
       <Show when={rest() > 0}>
         <Button small kind="quiet" onClick={() => setAll(true)}>
           {t('session.mark.more', { count: rest() })}

@@ -20,10 +20,12 @@ import {
 } from 'solid-js';
 import { useRepos } from '../git/repos';
 import { useNav } from '../nav/nav';
+import type { FilesSide } from '../nav/place';
 import { shortcutOf } from '../nav/shortcut-of';
 import { hearKeys } from '../nav/shortcuts';
 import { IconButton } from '../parts/button';
 import { copyAsSeen } from '../parts/from-relay';
+import { part } from '../parts/later';
 import { createMedia, ROOMY } from '../parts/media';
 import { Sheet } from '../parts/sheet';
 import { Splitter } from '../parts/splitter';
@@ -31,13 +33,15 @@ import { Text, useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import { later } from '../term/browser-host';
 import { onCovered } from '../term/keyboard';
+import { wayOf } from './diff/step-key';
 import { unsavedOn } from './drafts';
-import { FileTabs } from './file-tabs';
+import { FileTabs, tabId } from './file-tabs';
 import styles from './files.module.scss';
 import { GoTo } from './go-to';
 import { FilePane } from './look/file-pane';
 import { createNames } from './names';
-import { isUnder, from as nameFrom, nameOf } from './paths';
+import { NothingOpen } from './nothing-open';
+import { isUnder, from as nameFrom, shownName } from './paths';
 import { dropPlaces } from './places';
 import { createReposHere } from './repos-here';
 import { createSearch } from './search/search';
@@ -48,9 +52,12 @@ import { createFilesSide, LEAST, MOST, USUAL } from './side/kept';
 import { SideWays } from './side/ways';
 import { createLeads } from './tree/leads';
 import { createTreeModel } from './tree/model';
+import { holdsFiles } from './tree/tree';
 import { TreeSide } from './tree/tree-side';
 import { isField, markedText, windowKey } from './window-keys';
 import { createFilesState, type FilesSheet } from './window-state';
+
+const KeySheet = part(() => import('../nav/key-sheet'), 'KeySheet');
 
 export interface FilesWindowProps {
   readonly sheet: FilesSheet;
@@ -81,7 +88,7 @@ function Files(props: FilesWindowProps): JSX.Element {
   onSettled(() => nav.settle({ name: 'files', box, of, dir: from }));
   const here = createReposHere(repos, box, state.dir);
   const names = createNames(deck, box, state.dir);
-  const unsavedAt = (path: string): string => t('tree.name.unsaved', { name: nameOf(path) });
+  const unsavedAt = (path: string): string => t('tree.name.unsaved', { name: shownName(path) });
   const model = untrack(() => createTreeModel({ deck, box, repos, here, state, names, unsavedAt }));
   const leads = createLeads({ deck, nav, box, of });
   const search = createSearch({ deck, box, dir: state.dir, later });
@@ -102,15 +109,26 @@ function Files(props: FilesWindowProps): JSX.Element {
   let sought: HTMLInputElement | undefined;
   /** A menu or a question lies over the window. */
   let isUnderneath = false;
+  const [asksKeys, setAsksKeys] = createSignal(false);
+  const askKeys = (is: boolean): void => {
+    isUnderneath = is;
+    setAsksKeys(is);
+  };
 
+  /** To one of the three ways, wherever it is hidden, with the keys on it. */
+  const goTo = (way: FilesSide): void => {
+    side.hide(false);
+    state.beside(way);
+    flush();
+    const list = root?.querySelector<HTMLElement>('[data-keys]');
+    // On a phone the file lies where the side is.
+    if (list?.checkVisibility?.() === false) state.back();
+    flush();
+    list?.focus();
+  };
   const lookFor = (text: string | undefined): void => {
     if (text !== undefined) search.set({ text });
-    side.hide(false);
-    state.beside('search');
-    flush();
-    // On a phone the file lies where the side is.
-    if (sought?.checkVisibility?.() === false) state.back();
-    flush();
+    goTo('search');
     sought?.focus();
     sought?.setSelectionRange(0, sought.value.length);
   };
@@ -126,8 +144,27 @@ function Files(props: FilesWindowProps): JSX.Element {
       flush();
       field?.focus();
     } else if (does === 'side') side.toggle();
+    else if (does === 'keys') askKeys(true);
+    else if (does === 'new') {
+      goTo('tree');
+      model.begin('file', model.nearest());
+    } else if (does === 'tree' || does === 'changes') goTo(does);
     else if (does === 'search') lookFor(markedText());
-    else if (open !== undefined) state.close(open);
+    else if (open !== undefined) close(open);
+    return true;
+  });
+  // Beside the file as well, in the list of what changed above all: the file is given the keys, and
+  // this one first.
+  hearKeys((event) => {
+    const way = isUnderneath ? undefined : wayOf(event);
+    const isInIt = (event.target as Partial<Element> | null)?.closest?.('[data-file]') != null;
+    if (way === undefined || isInIt) return false;
+    const file = root?.querySelector<HTMLElement>('[data-file]');
+    if (file == null) return nextFile('', way);
+    file.focus({ preventScroll: true });
+    file.dispatchEvent(
+      new KeyboardEvent('keydown', { key: event.key, shiftKey: way < 0, cancelable: true }),
+    );
     return true;
   });
   let uncover = (): void => {};
@@ -135,7 +172,7 @@ function Files(props: FilesWindowProps): JSX.Element {
   /** The keyboard of a phone lies over the end of the list. */
   const watchCover = (element: HTMLElement): void => {
     const cover = (pixels: number): void => element.style.setProperty('--covered', `${pixels}px`);
-    uncover = onCovered(element, globalThis.visualViewport ?? null, cover);
+    uncover = onCovered(element, globalThis.visualViewport ?? null, globalThis, cover);
   };
   // Of the whole page: all that is marked with Ctrl+A begins at the title, above what is drawn here.
   onSettled(() => {
@@ -143,18 +180,36 @@ function Files(props: FilesWindowProps): JSX.Element {
     return () => document.removeEventListener('copy', copyAsSeen);
   });
 
+  let root: HTMLElement | undefined;
+  let strip: HTMLElement | undefined;
+  /** Whoever was on the tab, or in the file, goes on with the one that comes to the front. */
+  const close = (path: string): void => {
+    const on = document.activeElement;
+    const isReading = path === untrack(state.open) && on?.closest('[data-file]') != null;
+    const isOnTab = strip?.contains(on) === true;
+    state.close(path, isReading ? 'file' : undefined);
+    flush();
+    if (isReading ? untrack(state.open) !== undefined : !isOnTab) return;
+    // A finger has no use for them, and in the field of the search they bring up its keyboard.
+    if (matchMedia('(pointer: coarse)').matches) return;
+    const tab = strip?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    (tab ?? root?.querySelector<HTMLElement>('[data-keys]'))?.focus();
+  };
+
   const isRoomy = createMedia(ROOMY);
   /** With the file beside the way to it there is no way back: the text was thrown away. */
-  const leave = (path: string): void => (isRoomy() ? state.close(path) : state.back());
+  const leave = (path: string): void => (isRoomy() ? close(path) : state.back());
   const goToLine = (path: string, line: number, how: Way): void => {
     // Where the file lies over the list, one who walks it would be gone from it with the first step.
     if (!isRoomy() && how === 'walk') return;
     const keys = how === 'done' || !isRoomy() ? 'file' : 'quiet';
     state.show(path, { line, isChange: false, keys });
   };
-  const nextFile = (path: string, way: 1 | -1): void => {
+  /** Answers whether there is one. */
+  const nextFile = (path: string, way: 1 | -1): boolean => {
     const next = beside(untrack(here.repos), path, way);
     if (next !== undefined) state.show(next.path, { isChange: true, keys: 'file' });
+    return next !== undefined;
   };
   return (
     <Sheet
@@ -164,7 +219,16 @@ function Files(props: FilesWindowProps): JSX.Element {
       onClose={props.onClose}
     >
       <div
-        ref={watchCover}
+        ref={(element) => {
+          root = element;
+          watchCover(element);
+          // Beside the tree a file that is dropped would take the place of the whole page.
+          for (const type of ['dragover', 'drop'] as const) {
+            element.addEventListener(type, (event) => {
+              if (!event.defaultPrevented && holdsFiles(event)) event.preventDefault();
+            });
+          }
+        }}
         class={styles.window}
         style={{ '--side': `${side.width()}rem` }}
         data-open={state.open() === undefined ? undefined : 'true'}
@@ -192,7 +256,7 @@ function Files(props: FilesWindowProps): JSX.Element {
                 small
                 icon={iconPanelLeftClose}
                 label={t('tree.hide')}
-                keys="mod+b"
+                keys="fileList"
                 onClick={() => side.hide(true)}
               />
             </span>
@@ -251,13 +315,18 @@ function Files(props: FilesWindowProps): JSX.Element {
           </span>
         </div>
         <div class={styles.main}>
-          <div class={styles.strip}>
+          <div
+            ref={(element) => {
+              strip = element;
+            }}
+            class={styles.strip}
+          >
             <Show when={side.isHidden()}>
               <IconButton
                 small
                 icon={iconPanelLeftOpen}
                 label={t('tree.unhide')}
-                keys="mod+b"
+                keys="fileList"
                 onClick={() => side.hide(false)}
               />
             </Show>
@@ -268,16 +337,19 @@ function Files(props: FilesWindowProps): JSX.Element {
               unsaved={unsavedOn(box)}
               onShow={(path) => state.show(path)}
               onKeep={state.keep}
-              onClose={state.close}
+              onClose={close}
             />
           </div>
-          <Show when={state.front()} keyed fallback={<p class={styles.pick}>{t('tree.pick')}</p>}>
+          <Show when={state.front()} keyed fallback={<NothingOpen />}>
             {({ path, isChange }) => (
               <div
                 id={`${id}-file`}
                 class={styles.front}
                 role="tabpanel"
-                aria-labelledby={`${id}-tab`}
+                aria-labelledby={tabId(
+                  id,
+                  state.place().tabs.findIndex((each) => each.path === path),
+                )}
               >
                 <FilePane
                   box={box}
@@ -293,13 +365,16 @@ function Files(props: FilesWindowProps): JSX.Element {
                   onGo={(to, line) => state.show(to, { line, isChange: false, keys: 'file' })}
                   onSaved={(written) => repos.touched(box, [path, written])}
                   onEdited={state.keep}
-                  onNextFile={(way) => nextFile(path, way)}
+                  onNextFile={(way) => void nextFile(path, way)}
                 />
               </div>
             )}
           </Show>
         </div>
       </div>
+      <Show when={asksKeys()}>
+        <KeySheet at="files" onClose={() => askKeys(false)} />
+      </Show>
     </Sheet>
   );
 }

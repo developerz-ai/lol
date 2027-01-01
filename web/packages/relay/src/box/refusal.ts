@@ -16,6 +16,8 @@ const WILL_NOT: Readonly<Record<string, readonly [message: string, fix?: string]
   mount: ['Another disk is mounted there, or in it.', TERMINAL],
   itself: ['A folder cannot be moved into itself.'],
   disk: ['That is on another disk of the server.', TERMINAL],
+  names: ['It has a second name on the server, which would be left with the old one.', TERMINAL],
+  owner: ['It belongs to somebody else there, and would not any more.', TERMINAL],
 };
 
 /** The word for what is not as the person has seen it, so that nothing was done. */
