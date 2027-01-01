@@ -269,11 +269,10 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     CHECK(known("cd ../other && gh pr view 7 --json state", R"({"state":"MERGED"})") == "open");
 
     // This repo's, wherever in it the line runs.
-    for (const auto& line :
-         {std::format("cd {} && gh pr create --fill", root.string()),
-          std::string{"cd app/ && gh pr create -t x -b https://o.example/notes"},
-          std::string{"cd app && cd ../third && gh pr create --fill"},
-          std::string{"cd .claude/worktrees/x && gh pr create --fill"}}) {
+    for (const auto& line : {std::format("cd {} && gh pr create --fill", root.string()),
+                             std::string{"cd app/ && gh pr create -t x -b https://o.example/notes"},
+                             std::string{"cd app && cd ../third && gh pr create --fill"},
+                             std::string{"cd .claude/worktrees/x && gh pr create --fill"}}) {
         CAPTURE(line);
         CHECK(known(line, "https://github.com/o/r/pull/9") == "2 PRs");
         CHECK(others.empty());
@@ -290,9 +289,7 @@ TEST_CASE("run facts: a PR opened by a command left in the background is told on
     ran(facts,
         "main",
         with_args(
-            "1",
-            "bash",
-            {{"command", "make test && gh pr create --fill"}, {"background", true}}),
+            "1", "bash", {{"command", "make test && gh pr create --fill"}, {"background", true}}),
         "task bg_1 started (pgid 7); a reminder arrives when it exits");
     CHECK(facts.ledger().entries().empty());
     facts.task_ended("bg_1", "exit=0 (9 min)\nhttps://github.com/o/r/pull/7", {});
