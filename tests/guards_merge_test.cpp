@@ -115,30 +115,46 @@ TEST_CASE("guards: the refusal of a merge guesses neither the PR nor its reposit
     CHECK(plain.contains("For a PR of another repository add `dir`, a checkout of it"));
     CHECK(plain.contains(std::format("clone it into {}", (root / "tmp" / "lol").string())));
     CHECK(plain.contains("only the user merges past"));
-    for (const std::string_view line : {
-             "cd ../other && gh pr merge 7",
-             "cd src; cd - && gh pr merge 7",
-             "W=../other; cd \"$W\" && gh pr merge 7",
-             "env -C ../other gh pr merge 7",
-             "bash -c 'cd ../other && gh pr merge 7'",
-             "export GH_REPO=o/r; gh pr merge 7",
-             "gh pr merge 7 -R $(cat r)",
-             "gh pr merge 7 -sdRo/r",
-             "gh pr merge -sR o/r -- 7",
-             "gh pr merge 7 --subject '-Ro/x'",
-             "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
-             "gh pr merge 7 --disable-auto=false --squash",
-             "gh pr merge 7 --body --help",
-             "gh pr merge https://github.com/acme/pull/pull/7",
-             "gh pr merge pulls/7/merge", // a branch of that name
-             "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
-             "gh api --method=put https://git.corp.test/api/v3/repos/o/r/pulls/7/merge",
-             "gh api -X PUT repos/acme/pulls/pulls/7/merge",
-             "EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP",
-             "M=PUT; gh api -X \"$M\" repos/o/r/pulls/7/merge",
-             "Q='mutation { mergePullRequest(input: {}) { id } }'; gh api graphql -f query=\"$Q\"",
-             "gh api /graphql -f query='mutation { mergePullRequest(input: {}) { id } }'",
-         }) {
+    for (
+        const std::string_view line : {
+            "cd ../other && gh pr merge 7",
+            "cd src; cd - && gh pr merge 7",
+            "W=../other; cd \"$W\" && gh pr merge 7",
+            "env -C ../other gh pr merge 7",
+            "bash -c 'cd ../other && gh pr merge 7'",
+            "export GH_REPO=o/r; gh pr merge 7",
+            "gh pr merge 7 -R $(cat r)",
+            "gh pr merge 7 -sdRo/r",
+            "gh pr merge -sR o/r -- 7",
+            "gh pr merge 7 --subject '-Ro/x'",
+            "gh pr merge 7 --squash --body 'See https://github.com/o/other/pull/3'",
+            "gh pr merge 7 --disable-auto=false --squash",
+            "gh pr merge 7 --disable-auto --squash --disable-auto=false",
+            "gh pr merge 7 --squash --help=false",
+            "gh pr merge 7 --body --help",
+            "gh pr merge https://github.com/acme/pull/pull/7",
+            "gh pr merge pulls/7/merge", // a branch of that name
+            "gh api -XPUT -f m=repos/o/x/pulls/3/merge repos/{owner}/{repo}/pulls/7/merge",
+            "gh api --method=put https://git.corp.test/api/v3/repos/o/r/pulls/7/merge",
+            "gh api -X PUT repos/acme/pulls/pulls/7/merge",
+            "gh api -X PUT repos/contents/contents/pulls/7/merge",
+            "gh api -X PUT \"repos/$(cat r)/pulls/7/merge\"",
+            R"j(gh api graphql -f query='mutation { a(t: "# \" \\") mergePullRequest(x: 1) }')j",
+            "gh api graphql -f query='mutation { # lands it\n mergePullRequest(input: {}) }'",
+            "gh api -X PUT repos/o/r/pulls/7/merge#x",
+            "EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP",
+            "API=repos/o/r/pulls; for n in 7 8; do gh api -X PUT $API/$n/merge; done",
+            "API=repos/o/r/pulls; while read -r n; do gh api -X PUT \"$API/$n/merge\"; done < prs",
+            "gh api -X PUT \"repos/$R/pulls/$N/merge\"",
+            "M=PUT; gh api -X \"$M\" repos/o/r/pulls/7/merge",
+            "Q='mutation { mergePullRequest(input: {}) { id } }'; gh api graphql -f query=\"$Q\"",
+            R"j(Q="mutation{mergePullRequest(input:{id:\"$ID\"}){id}}"; gh api graphql -f query="$Q")j",
+            "gh api /graphql -f query='mutation { mergePullRequest(input: {}) { id } }'",
+            "gh api graphql -f query='mutation mergePullRequest { mergePullRequest(x: 1) }'",
+            R"j(gh api graphql --input - <<< '{"query":"mutation { mergePullRequest(input: {}) }"}')j",
+            "gh api graphql -F query=@- <<< 'mutation { mergePullRequest(input: {}) }'",
+            R"j(gh api graphql -f query='mutation { a(t: """x \"""" """) mergePullRequest(x: 1) }')j",
+        }) {
         CAPTURE(line);
         CHECK(said(line) == plain);
     }
@@ -148,12 +164,19 @@ TEST_CASE("guards: what only speaks of a merge, or takes one back, runs", "[guar
     for (const auto* fine : {
              "gh pr merge --help",
              "gh pr merge -h",
+             "gh pr merge 7 -h=false", // gh knows no such option, and says how it is used
+             "gh api graphql -f query='query mergePullRequest($n: Int!) { x(number: $n) }'",
              "echo docs | xargs grep -rn 'gh pr merge'",
              "find . -name '*.md' -exec grep -l 'gh pr merge' {} +",
              "gh pr merge 7 --disable-auto",
              "gh api repos/o/r/pulls/7/merge", // asks whether it is merged
              "gh api repos/o/r/pulls/7/merge -H 'X-Note: -XPUT'",
              "gh api -X PUT repos/o/r/contents/a -f message=repos/o/r/pulls/7/merge",
+             "gh api -X PUT repos/o/r/contents/pulls/7/merge -f content=YQ==", // a file there
+             "gh pr merge 7 --disable-auto=false --disable-auto",
+             "gh api graphql -f query='{ x } # mergePullRequest(input: {})'",
+             R"j(gh api graphql -f query='mutation { addComment(body: "mergePullRequest(x)") }')j",
+             R"j(gh api graphql -f query='mutation { a(b: """say "mergePullRequest(x)" """) }')j",
              "gh api -X PUT repos/o/r/pulls/7/update-branch",
              "gh pr view 7 --json state,mergeCommit,mergeable",
              "gh pr list --search 'is:merged merge'",

@@ -43,6 +43,24 @@ only_text(const Variables& known, std::string_view word, const std::filesystem::
                                                     : std::nullopt;
 }
 
+// `word` with what this line sets filled in: `API=repos/o/r/pulls; gh api $API/$n/merge`. Of what
+// the shell alone knows the last part stays as it is written.
+std::string
+as_known(const Variables& known, const std::string& word, const std::filesystem::path& cwd) {
+    if (!word.contains('$')) {
+        return word;
+    }
+    const auto filled = known.filled(places_named(word, false), cwd);
+    if (filled.values.empty()) {
+        return word;
+    }
+    const auto& first = filled.values.front();
+    if (!filled.cut) {
+        return first;
+    }
+    return word.starts_with(first) ? word : first + word.substr(word.rfind('$'));
+}
+
 // `w`, a `git worktree add`; `expands`: which of its words the shell fills in (Parsed::expands).
 std::optional<Redirect> check_worktree(Words w,
                                        const std::vector<bool>& expands,
@@ -352,26 +370,22 @@ std::string_view lines_of(const Redir& here) {
 // itself, whatever it looks like.
 struct GhLine {
     struct Option {
-        std::string_view name{}; // `R` of `-R`, and `--repo`
+        std::string_view name{}; // `R` of `-R`, and `--repo`; of `-X` always `--method`
         std::string_view value{};
     };
 
     std::vector<std::string_view> words{};
     std::vector<Option> options{};
 
-    [[nodiscard]] bool is_on(std::string_view name) const {
-        return std::ranges::any_of(options, [name](const Option& option) {
-            return option.name == name && (option.value.empty() || option.value == "true");
-        });
+    // The last one counts. nullptr: it is not there.
+    [[nodiscard]] const Option* last(std::string_view name) const {
+        const auto at = std::ranges::find_last(options, name, &Option::name);
+        return at.empty() ? nullptr : &at.front();
     }
 
-    // The last one counts.
-    [[nodiscard]] std::string_view value(std::string_view letter, std::string_view name) const {
-        std::string_view out;
-        for (const auto& option : options) {
-            out = option.name == letter || option.name == name ? option.value : out;
-        }
-        return out;
+    [[nodiscard]] bool is_on(std::string_view name) const {
+        const auto* const option = last(name);
+        return option != nullptr && (option->value.empty() || option->value == "true");
     }
 };
 
@@ -400,20 +414,55 @@ GhLine read_gh(std::span<const std::string> args) {
                 out.options.push_back({.name = name, .value = has_value ? next() : ""});
             }
         } else {
-            for (std::size_t k = 1; k < arg.size(); ++k) { // `-sdR o/r`, `-Ro/r`, `-R=o/r`
+            for (std::size_t k = 1; k < arg.size(); ++k) { // `-sdR o/r`, `-Ro/r`, `-s=false`
                 const auto letter = arg.substr(k, 1);
-                if (!kLetters.contains(letter)) {
-                    out.options.push_back({.name = letter});
-                    continue;
+                const auto rest = arg.substr(k + 1);
+                const bool is_set = rest.starts_with('=');
+                if (is_set || kLetters.contains(letter)) {
+                    const auto value = is_set ? rest.substr(1) : rest;
+                    out.options.push_back({.name = letter == "X" ? "--method" : letter,
+                                           .value = rest.empty() ? next() : value});
+                    break;
                 }
-                auto value = arg.substr(k + 1);
-                value.remove_prefix(value.starts_with('=') ? 1 : 0);
-                out.options.push_back(
-                    {.name = letter, .value = k + 1 < arg.size() ? value : next()});
-                break;
+                out.options.push_back({.name = letter});
             }
         }
     }
+    return out;
+}
+
+// Where the string or the comment that `query` starts with is over.
+std::size_t end_of_text(std::string_view query) {
+    constexpr std::string_view kBlock = "\"\"\"";
+    if (query.starts_with(kBlock)) {
+        auto end = query.find(kBlock, kBlock.size());
+        while (end != query.npos && query[end - 1] == '\\') { // the one escape in there
+            end = query.find(kBlock, end + kBlock.size());
+        }
+        return end == query.npos ? query.size() : end + kBlock.size();
+    }
+    const bool is_comment = query[0] == '#';
+    for (std::size_t i = 1; i < query.size(); ++i) {
+        if (query[i] == '\n' || (!is_comment && query[i] == '"')) {
+            return i + 1;
+        }
+        if (!is_comment && query[i] == '\\') {
+            ++i;
+        }
+    }
+    return query.size();
+}
+
+// A GraphQL query without what its strings and comments say.
+std::string without_text(std::string_view query) {
+    std::string out;
+    for (auto at = query.find_first_of("\"#"); at != query.npos; at = query.find_first_of("\"#")) {
+        out += query.substr(0, at);
+        out += ' ';
+        query.remove_prefix(at);
+        query.remove_prefix(end_of_text(query));
+    }
+    out += query;
     return out;
 }
 
@@ -429,11 +478,11 @@ std::vector<std::string> graphql_sent(const GhLine& line, std::string_view input
             const auto body = boost::json::parse(input, failed);
             const auto* const query = failed ? nullptr : body.find_pointer("/query", failed);
             out.emplace_back(query != nullptr && query->is_string()
-                                 ? std::string_view(query->get_string())
-                                 : input); // no JSON that can be read: all of it
+                                 ? without_text(query->get_string())
+                                 : std::string(input)); // no JSON that can be read: all of it
         } else if (std::ranges::contains(kField, name) && value.starts_with(kQuery)) {
             const auto query = value.substr(kQuery.size());
-            out.emplace_back(query == "@-" ? input : query);
+            out.emplace_back(without_text(query == "@-" ? input : query));
         }
     }
     return out;
@@ -444,7 +493,7 @@ bool merges_pr(const GhLine& line, std::string_view input) {
     const auto& named = line.words;
     if (named.size() > 1 && named[0] == "pr" && named[1] == "merge") {
         // These take one back, or ask how.
-        return !line.is_on("--disable-auto") && !line.is_on("--help") && !line.is_on("h");
+        return !line.is_on("--disable-auto") && !line.is_on("--help") && line.last("h") == nullptr;
     }
     if (named.empty() || named[0] != "api") {
         return false;
@@ -457,7 +506,11 @@ bool merges_pr(const GhLine& line, std::string_view input) {
             for (auto at = text.find(name); at != std::string_view::npos;
                  at = text.find(name, at + 1)) {
                 const auto next = text.find_first_not_of(" \t\r\n,", at + name.size());
-                if (next != std::string_view::npos && text[next] == '(') {
+                const auto before = text.substr(0, text.find_last_not_of(" \t\r\n,", at - 1) + 1);
+                // `query mergePullRequest($n: Int!) {` only names itself so.
+                const bool is_title = at > 0 && before.size() < at &&
+                                      (before.ends_with("query") || before.ends_with("mutation"));
+                if (next != std::string_view::npos && text[next] == '(' && !is_title) {
                     return true;
                 }
             }
@@ -470,13 +523,24 @@ bool merges_pr(const GhLine& line, std::string_view input) {
     if (std::ranges::any_of(named, is_graphql)) {
         return std::ranges::any_of(graphql_sent(line, input), mutates);
     }
-    std::string method(line.value("X", "--method"));
+    const auto* const option = line.last("--method");
+    std::string method(option == nullptr ? std::string_view() : option->value);
     std::ranges::transform(method, method.begin(), [](unsigned char c) {
         return static_cast<char>(std::toupper(c)); // gh does, too
     });
     const auto lands = [](std::string_view word) { // `repos/o/r/pulls/7/merge?…`
-        const auto path = word.substr(0, word.find('?'));
-        return path.contains("pulls/") && path.ends_with("/merge");
+        const auto path = word.substr(0, word.find_first_of("?#"));
+        std::vector<std::string_view> parts;
+        for (const auto part : path | std::views::split('/')) {
+            parts.emplace_back(part);
+        }
+        const auto n = parts.size();
+        if (n < 3 || parts[n - 3] != "pulls" || parts[n - 1] != "merge") {
+            return false;
+        }
+        // `repos/o/r/contents/pulls/7/merge` is a file of that name.
+        const auto repo = std::ranges::find(parts, "repos");
+        return parts.end() - repo <= 3 || repo[3] != "contents";
     };
     return method == "PUT" && std::ranges::any_of(named, lands); // a GET asks whether it is merged
 }
@@ -541,18 +605,19 @@ std::optional<Redirect> check_merge(const Parsed& parsed,
         return std::nullopt;
     }
     if (basename(w[i]) == "gh") {
-        const auto* const input = here_document(parsed, at);
-        // `EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP`
+        const auto known_text = [&](const std::string& word) {
+            return as_known(known, word, start.cwd);
+        };
         Words args(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
-        for (auto& arg : args) {
-            if (arg.contains('$')) {
-                arg = only_text(known, arg, start.cwd).value_or(arg);
-            }
+        std::ranges::transform(args, args.begin(), known_text);
+        std::string input;
+        if (const auto* const here = here_document(parsed, at)) {
+            input = lines_of(*here);
+        } else if (const auto& given = parsed.redirects[at]; !given.empty()) {
+            const auto line = std::ranges::find(given, "<<<", &Redir::op);
+            input = line != given.end() ? known_text(line->target) : std::string();
         }
-        const auto line = read_gh(args);
-        return merges_pr(line, input == nullptr ? std::string_view() : lines_of(*input))
-                   ? std::optional(use_pr_write(start))
-                   : std::nullopt;
+        return merges_pr(read_gh(args), input) ? std::optional(use_pr_write(start)) : std::nullopt;
     }
     for (const auto k : started_by(w, i)) {
         if (auto r = check_merge(parsed, at, known, start, std::min(k, w.size()))) {
