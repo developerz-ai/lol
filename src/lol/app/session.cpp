@@ -132,8 +132,11 @@ bool forge_available(const fs::path& repo_root, const fs::path& cwd, const Comma
         const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
         const auto authed = run_command(gh_auth, dir, probe_limit(), gh_owner);
         if (!authed || authed->exit != 0) {
-            log::warn("forge tools off: gh auth token: {}",
-                      authed ? authed->err.shown() : authed.error());
+            auto said = authed ? authed->err.shown() : authed.error();
+            if (authed && said.empty()) {
+                said = std::format("exit {}", authed->exit);
+            }
+            log::warn("forge tools off: gh auth token: {}", said);
             return false;
         }
         return true;

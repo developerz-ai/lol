@@ -204,6 +204,7 @@ TEST_CASE("app: setup_command runs nothing that only stands where a command coul
     CHECK(line_of(block("Setup", "shell", "cd web && npm ci")) == "cd web && npm ci");
     CHECK(line_of(block("Setup", "zsh", "./setup.py")) == "./setup.py");
     CHECK(setup_command(block("Setup", "zsh", "npm ci")).value_or(SetupCommand{}).shell == "zsh");
+    CHECK(line_of(block("Setup", "sh", "npm ci  # it's quick")) == "npm ci  # it's quick");
     CHECK(line_of(block("Setup", "bash title=\"once\"", "npm ci  # [deps]")) == "npm ci  # [deps]");
     CHECK(line_of("## Setup\n~~~bash\nnpm ci\n~~~\n") == "npm ci");
     CHECK(line_of("## Setup\n```json\n{}\n```\n```bash\nnpm ci\n```\n") == "npm ci");

@@ -289,10 +289,10 @@ std::string_view shell_of(std::string_view tag) {
     return name.empty() || name == "sh" || name == "shell" ? "sh" : "";
 }
 
-// `command` with an `x` for all that a shell takes as it stands: what is in quotes, they
-// themselves, and what is behind a backslash. nullopt: it goes on in the next line.
-std::optional<std::string> without_quoted(std::string_view command) {
-    std::string out{command};
+// `line` up to its comment, with an `x` for all that a shell takes as it stands: what is in quotes,
+// they themselves, and what is behind a backslash. nullopt: it goes on in the next line.
+std::optional<std::string> without_quoted(std::string_view line) {
+    std::string out{line};
     char quote = '\0';
     for (std::size_t i = 0; i < out.size(); ++i) {
         const char c = out[i];
@@ -301,6 +301,9 @@ std::optional<std::string> without_quoted(std::string_view command) {
             return std::nullopt;
         }
         if (quote == '\0' && !escapes && c != '"' && c != '\'') {
+            if (line.substr(i).starts_with(" #")) {
+                out.resize(i);
+            }
             continue;
         }
         out[i] = 'x';
@@ -493,10 +496,10 @@ std::optional<SetupCommand> setup_command(std::string_view rules) {
              !heading.contains("install"))) {
             continue;
         }
-        const auto hash = line.find(" #");
-        const auto command = trim(line.substr(0, hash));
-        const auto comment =
-            hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
+        const auto bare = without_quoted(line);
+        const auto end = bare ? bare->size() : line.size();
+        const auto command = trim(line.substr(0, end));
+        const auto comment = line.substr(std::min(end + 2, line.size()));
         if (is_command(command) && is_setup_line(command, comment)) {
             // As written: the shell reads its quotes and its comment itself.
             return SetupCommand{.line = std::string{line}, .shell = std::move(shell)};
