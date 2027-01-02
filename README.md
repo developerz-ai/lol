@@ -79,15 +79,15 @@ Each opens your browser and shows a code. Sign in, compare the code, approve. Th
 No router yet? [Set one up](https://github.com/developerz-ai/multi-ai-router#-quick-start), it is open source. More on [two routers side by side](docs/guide/providers.md#two-orgs-two-routers), and on [other providers](docs/guide/providers.md).
 
 ## Measured
-By `bench/run.sh` on the v1.18.0 release binary, on a GitHub runner, 2027-01-01 ([the run](https://github.com/developerz-ai/lol/actions/runs/53146920274), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, this time an Intel Xeon 6975P-C, and the times move with it: on the slowest of those we noted (EPYC 7763) the first token took 9.2 ms in v1.17.0, and in v1.16.1 10.4, which is over its budget, as [the limits](docs/idea/00-thesis.md#limits) say.
+By `bench/run.sh` on the v1.19.0 release binary, on a GitHub runner, 2027-01-02 ([the run](https://github.com/developerz-ai/lol/actions/runs/53226331706), [every release](https://developerz-ai.github.io/lol/measured.html)). GitHub picks the processor, this time an AMD EPYC 9V74, and the times move with it: on the slowest of those we noted (EPYC 7763) the first token took 9.2 ms in v1.17.0, and in v1.16.1 10.4, which is over its budget, as [the limits](docs/idea/00-thesis.md#limits) say.
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.6 ms | 3 ms |
+| `lol -v`, from start to exit | 0.8 ms | 3 ms |
 | memory, waiting for you | 13.1 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 26.5 MiB | 40 MiB |
+| memory, six agents streaming, with the programs lol starts | 21.3 MiB | 40 MiB |
 | the one file to install | 15.2 MiB | 17 MiB |
-| first token, from a local test server | 6.0 ms | 10 ms |
+| first token, from a local test server | 8.5 ms | 10 ms |
 
 Beside Claude Code and Codex, by [`bench/beside.py`](bench/beside.py): the middle of 10 rounds on one machine (EPYC 7282, 16 cores, Linux), 2026-12-28. Each program has an empty home and gets its answers from a local test server; its first start there is left out, and Codex runs without its background server.
 
