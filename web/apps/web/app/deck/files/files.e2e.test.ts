@@ -426,3 +426,43 @@ e2eTest(
     await until(`${field}.checkVisibility()`);
   },
 );
+
+e2eTest('a button pressed beside a terminal leaves it the keys', async ({ page }) => {
+  const { run, until } = await start(page);
+  const TYPED = `document.activeElement?.classList.contains('xterm-helper-textarea')`;
+  /** As a mouse does it: what goes down on a button gives it the focus, unless the page says no. */
+  const click = (button: string) =>
+    run(`(() => {
+      const button = ${button};
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      if (button.dispatchEvent(down)) button.focus();
+      button.click();
+    })()`);
+  const beside = `document.querySelector('button[aria-label^="What changed here"]')`;
+  await setViewport(page, { width: 1280, height: 720 });
+  await until(beside);
+  await until(TYPED);
+  await click(beside);
+  expect(await run<boolean>(TYPED)).toBe(true);
+  await click(beside);
+  await click(FILES);
+  await until(`document.querySelector('dialog[open] [role="treeitem"]')`);
+  await pressKey(page, 'Escape');
+  await until(`!document.querySelector('dialog[open]')`);
+  await until(TYPED);
+  // By the keyboard it has the focus, and a letter still is the terminal's, not a shortcut.
+  const at = await run<string>('location.hash');
+  await run(`${beside}.focus()`);
+  expect(await run<boolean>(TYPED)).toBe(false);
+  await pressKey(page, 'h');
+  await until(TYPED);
+  expect(await run<string>('location.hash')).toBe(at);
+  // In the window itself a press goes where it always did.
+  await click(FILES);
+  const find = `document.querySelector('dialog[open] input')`;
+  await until(find);
+  await run(`${find}.focus()`);
+  const first = `document.querySelector('dialog[open] [role="tab"]')`;
+  await click(first);
+  expect(await run<boolean>(`document.activeElement !== ${find}`)).toBe(true);
+});

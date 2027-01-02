@@ -1,18 +1,13 @@
 // The keyboard. Heard before anything else on the page, a terminal included. What is about panes
 // is left to the page that has them (`term/desk-view.tsx`).
 import { onSettled } from 'solid-js';
+import { isField } from '../parts/keep-focus';
 import { useDeck } from '../store/context';
 import { useNav } from './nav';
 import { useOpener } from './new-terminal';
 import { type Shortcut, shortcutOf } from './shortcut-of';
 import { useSide } from './side';
 import { startHere } from './start-here';
-
-// Without a focus a press comes from the page as a whole, or from the window itself.
-const isField = (target: EventTarget | null): boolean =>
-  target instanceof Element &&
-  ((target as HTMLElement).isContentEditable ||
-    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.nodeName));
 
 /** A letter means something else here: in a menu the row that begins with it. */
 const isOver = (target: EventTarget | null): boolean =>
@@ -75,14 +70,16 @@ export function Shortcuts(): null {
   /** The word began in a pane, whose keys may go on to the one in front. */
   let inPane = false;
   /** Answers whether a letter is no shortcut: it is text here, or for what is about to take it. */
-  const isTaken = ({ target, timeStamp }: KeyboardEvent): boolean => {
+  const isTaken = ({ key, target, timeStamp }: KeyboardEvent): boolean => {
     const goesOn = timeStamp - typedAt < WORD_MS;
     const field = isField(target);
     if (field || goesOn) typedAt = timeStamp;
     if (field) inPane = (target as Element).closest('[data-pane]') !== null;
     if (field || isOver(target) || opener.opening() !== undefined) return true;
     const nowhere = !(target instanceof Element) || target === document.body;
-    return (nowhere && (inPane || !goesOn) && opener.take()) || goesOn;
+    // A button or link that has the focus takes no letter, only what presses it.
+    const isFree = nowhere || (key !== ' ' && key !== 'Enter');
+    return (isFree && (inPane || !goesOn) && opener.take()) || goesOn;
   };
   hearKeys((event) => {
     const isLetter =
