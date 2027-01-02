@@ -43,6 +43,7 @@ export function KeySheet(props: {
     [t('deck.keys.ways'), 'tree', 'changes'],
     [t('deck.keys.change'), 'nextChange', 'previousChange'],
     [t('deck.keys.edit'), 'edit', 'save'],
+    [t('deck.keys.ends'), 'fileStart', 'fileEnd'],
     [t('deck.keys.newFile'), 'newFile'],
     [t('deck.keys.removes'), 'rename', 'delete'],
     [t('deck.keys.copyPath'), 'copyPath'],

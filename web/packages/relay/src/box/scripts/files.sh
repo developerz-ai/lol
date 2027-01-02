@@ -1,9 +1,16 @@
-# The files of a folder, for the page: list <dir>, read <path> <most>, or write <path> <stamp> <bytes>
-# with the new text on stdin. Every answer begins with a line, or a NUL ends each part of it.
+# The files of a folder, for the page: list <dir>,
+# read <path> <most> [<line or end> <largest> [<line> <from> <to> <stamp> of a part the page has]], or
+# write <path> <stamp> <bytes> with the new text on stdin. Every answer begins with a line, or a NUL
+# ends each part of it.
 # 3: not there. 4: not allowed. 6: too large. 11: it is not what was read before.
+# 18: too large for a part of it, too.
 export LC_ALL=C # the relay reads what went wrong
 rights() { stat -c %u-%g-%a -- "$1"; }
 stamp() { local sum; sum=$(sha256sum <"$1") && printf %s "${sum%% *}"; }
+# The bytes of file 3 from one place up to another: `tail` goes there without reading what is before.
+span() { tail -c "+$(($1 + 1))" /dev/fd/3 | head -c "$(($2 - $1))"; }
+# Whoever reads the same input next begins so many bytes further on.
+ahead() { dd skip="$1" iflag=skip_bytes count=0 status=none; }
 
 case $1 in
   list)
@@ -21,8 +28,40 @@ case $1 in
     # In one go: what is told is what the stamp is of, also while somebody writes.
     part=$(mktemp) && trap 'rm -f -- "$part"' EXIT || exit 1
     head -c "$(($3 + 1))" -- "$2" >"$part" || exit 1
-    (($(stat -c %s "$part") <= $3)) || exit 6
-    stamp "$part" && echo && base64 -w0 "$part"
+    place=
+    if (($(stat -c %s "$part") > $3)); then
+      [[ ${4-} ]] || exit 6
+      # Opened once: it may become another file meanwhile. One that grows is as it was when it began.
+      { exec 3<"$2"; } && size=$(stat -Lc %s /dev/fd/3) || exit 1
+      ((size <= $5)) || exit 18
+      # There are `above` lines before the byte `at`. From a part that the page has they are counted
+      # on, while the file has the same there: else a log of gigabytes is read whole each time
+      # something was written at its end.
+      at=0 above=0
+      if [[ ${9-} ]] && (($7 < $8 && $8 - $7 <= $3)) && [[ $(span "$7" "$8" | sha256sum) == "$9 "* ]]; then
+        at=$7 above=$(($6 - 1))
+      fi
+      # It is read from a place in it, for a pipe takes longer than the counting: `/dev/fd/3` is at its
+      # start each time, and 3 itself where the last one stopped.
+      from=$size
+      if [[ $4 != end ]]; then
+        (($4 > above)) || at=0 above=0
+        from=$((at + $({ ahead "$at" && head -n "$(($4 - 1 - above))"; } </dev/fd/3 | wc -c)))
+      fi
+      if ((from < size)); then
+        at=$from above=$(($4 - 1))
+      else
+        # To its end, which may be further on by now.
+        ahead "$at" <&3 && above=$((above + $(wc -l <&3))) && read -r _ at </proc/self/fdinfo/3 || exit 1
+      fi
+      # As much before that line as after it, as far as there is some.
+      from=$((from - $3 / 2)) last=$((size - $3))
+      from=$((from > last ? last : from)) from=$((from < 0 ? 0 : from))
+      above=$((above - $(span "$from" "$at" | wc -l)))
+      place="$from $above $size"
+      span "$from" "$((from + $3))" >"$part" || exit 1
+    fi
+    { if [[ $place ]]; then printf %s "$place"; else stamp "$part"; fi; } && echo && base64 -w0 "$part"
     ;;
   write)
     IFS= read -rd '' to < <(realpath -ez -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3

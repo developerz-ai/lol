@@ -2,8 +2,17 @@
 // from the last commit. It follows whoever else writes it, which is an agent, all the time.
 
 import type { JSX } from '@solidjs/web';
-import { type ChangedFile, MAX_FILE_BYTES } from '@web/protocol';
-import { createEffect, createMemo, createSignal, flush, onCleanup, Show, untrack } from 'solid-js';
+import { type ChangedFile, MAX_FILE_BYTES, type Problem } from '@web/protocol';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  flush,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from 'solid-js';
 import { hearKeys } from '../nav/shortcuts';
 import { Button } from '../parts/button';
 import { asShown } from '../parts/from-relay';
@@ -14,18 +23,20 @@ import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { Code, type TextHand } from './code';
 import { DiffView } from './diff/diff-view';
-import { passKey } from './diff/step-key';
+import { passKey, wayOf } from './diff/step-key';
 import { draftOf } from './drafts';
 import { createBefore } from './edit/before';
 import { createChanged } from './edit/changed';
 import styles from './edit/file.module.scss';
 import { FileHead } from './edit/file-head';
-import { createHeld } from './edit/held';
+import { createHeld, type Held, type Near } from './edit/held';
 import { Notes } from './edit/notes';
-import { lineHeight } from './edit/sight';
+import { createPlace } from './edit/place';
+import { Rest } from './edit/rest';
 import { languageIn } from './kinds';
 import { type Way, Ways } from './look/ways';
 import { shownName } from './paths';
+import { holds } from './places';
 import { isField } from './window-keys';
 
 /** Somebody asked for this file by its name, and not by a row of the tree: its keys are wanted. */
@@ -68,7 +79,9 @@ interface TextProps extends FileViewProps {
   /** It can be drawn, too. */
   readonly isDrawn: boolean;
   /** It is no text, or too much of it: somebody else says what it is. */
-  readonly onNoText: () => void;
+  readonly onNoText: (why: Problem) => void;
+  /** What was typed in it is saved at once. */
+  readonly isToSave?: boolean | undefined;
 }
 
 export function FileView(props: TextProps): JSX.Element {
@@ -80,19 +93,22 @@ export function FileView(props: TextProps): JSX.Element {
   let changes: HTMLElement | undefined;
   let root: HTMLElement | undefined;
 
-  const held = createHeld(deck, {
-    ...{ box, path },
-    still: (run) => {
-      const change = (): void => {
-        run();
-        flush();
-      };
-      if (hand === undefined) change();
-      else hand.still(change);
+  const place = createPlace({
+    held: () => held,
+    hand: () => hand,
+    top: () => untrack(() => props.top) ?? 0,
+    onTop: (top) => props.onTop?.(top),
+  });
+  const held: Held = createHeld(deck, {
+    ...{ box, path, still: place.still },
+    // Where it is opened: lines are told by their number in the file, also in a part of it.
+    near: untrack(() => props.to?.line ?? (props.top ?? 0) + 1),
+    onSaved: (written) => {
+      setMade(props.change);
+      props.onSaved(written);
     },
-    onSaved: (written) => props.onSaved(written),
-    onNoText: () => {
-      props.onNoText();
+    onNoText: (why) => {
+      props.onNoText(why);
       return true;
     },
     tooLarge: () => ({
@@ -101,7 +117,9 @@ export function FileView(props: TextProps): JSX.Element {
       fix: t('edit.tooLargeFix'),
     }),
   });
-  const { draft, text, ends } = held;
+  const { draft, text, ends, part } = held;
+  /** What git said when it was saved last: that it is gone is over then. */
+  const [made, setMade] = createSignal<ChangedFile | undefined>();
   /** Almost always a file is only looked at. What was typed before is gone on with. */
   const [writes, setWrites] = createSignal(untrack(() => draftOf(box, path)) !== undefined);
   const before = createBefore(deck, {
@@ -114,7 +132,10 @@ export function FileView(props: TextProps): JSX.Element {
 
   const isGone = createMemo(
     () =>
-      props.change?.state === 'gone' && draft() === undefined && before.why()?.code !== 'invalid',
+      props.change?.state === 'gone' &&
+      props.change !== made() &&
+      draft() === undefined &&
+      before.why()?.code !== 'invalid',
   );
   /** Another one each time git says something else of it: it was written, or committed. */
   const told = createMemo(() => JSON.stringify([props.commit, props.change]));
@@ -130,6 +151,7 @@ export function FileView(props: TextProps): JSX.Element {
     flush();
     if (!isField(document.activeElement)) hand?.focus();
   };
+  if (untrack(() => props.isToSave) === true) onSettled(() => held.save());
   let hasRead = false;
   createEffect(
     () => ({ told: told(), isGone: isGone() }),
@@ -144,8 +166,8 @@ export function FileView(props: TextProps): JSX.Element {
     if (isGone()) return '';
     return held.isThere() ? text() : undefined;
   });
-  const { was, hunks, count, isAny } = createChanged({
-    ...{ before, text: now },
+  const { was, hunks, count, isAny, isComing } = createChanged({
+    ...{ before, text: now, isPart: () => part() !== undefined },
     change: () => props.change,
     root: () => props.root,
   });
@@ -177,9 +199,11 @@ export function FileView(props: TextProps): JSX.Element {
     const theirs = held.known()?.text;
     const then = view() === 'mine' ? theirs : (before.text() ?? undefined);
     const isNew = view() !== 'mine' && before.text() === null;
-    if (then === undefined && !isNew) return undefined;
+    const text = now();
+    // Nor before it is read: what is new would be shown to have nothing in it.
+    if ((then === undefined && !isNew) || text === undefined) return undefined;
     const label = view() === 'mine' ? t('edit.mine', { name }) : t('diff.label', { name });
-    return { was: then ?? '', now: now() ?? '', label };
+    return { was: then ?? '', now: text, label };
   });
 
   /** A press on a line among the changes goes there in the text; good until another is asked for. */
@@ -194,54 +218,41 @@ export function FileView(props: TextProps): JSX.Element {
     props.onWay('text');
   };
 
+  /** The one to be marked, where it is here. */
+  const lineHere = createMemo((): number | undefined => {
+    const [line, now] = [to()?.line, held.known()];
+    if (line === undefined || part() === undefined || now === undefined) return line;
+    return holds(now, line) ? line : undefined;
+  });
+
   const focus = (): void => {
     if (untrack(view) === 'text') hand?.focus();
-    else changes?.focus({ preventScroll: true });
+    // Until the changes are known they wait here.
+    else (changes?.isConnected === true ? changes : root)?.focus({ preventScroll: true });
   };
   /** The one that was answered last. */
   let went: Goto | undefined;
-  /** How far down it is to be, in pixels: the text may come only later, or once more. */
-  let aim: ((element: HTMLElement) => number) | undefined;
-  /** Where that has scrolled to; somewhere else, and somebody reads on from there. */
-  let scrolled = 0;
-  /** What was scrolled so, and how far it was the last time: the text goes and comes back. */
-  let scroller: HTMLElement | undefined;
-  let left: number | undefined;
   createEffect(
     () => ({
       ...{ isThere: held.isThere(), to: to(), now: held.known(), view: view() },
-      top: untrack(() => props.top) ?? 0,
+      areThere: sides() !== undefined,
     }),
-    ({ isThere, to: asked, view: shown, top }) => {
+    ({ isThere, to: asked, view: shown }) => {
       const isAsked = asked !== undefined && asked !== went;
       went = asked;
       const element = isThere && shown === 'text' ? hand?.view : undefined;
-      const isNew = element !== undefined && element !== scroller;
-      const line = isAsked ? asked.line : undefined;
-      // Not at the very top: the lines before it say where one is.
-      if (line !== undefined) {
-        aim = (own) => (line - 1) * lineHeight(own) - own.clientHeight / 3;
-      } else if (isNew && left !== undefined) {
-        const was = left;
-        aim = () => was;
-      } else aim ??= (own) => top * lineHeight(own);
-      if (element !== undefined) {
-        if (line !== undefined || isNew || element.scrollTop === scrolled) {
-          element.scrollTop = Math.max(0, aim(element));
-          scrolled = element.scrollTop;
-        }
-        scroller = element;
-      }
+      untrack(() => place.bring(element, isAsked ? asked.line : undefined));
       // The keys scroll it. While it is read they wait here, unless somebody takes them elsewhere.
       if (!(isAsked && asked.isQuiet !== true) && document.activeElement !== root) return;
       if (isThere || shown !== 'text') focus();
       else root?.focus({ preventScroll: true });
     },
   );
-  const scroll = (event: { readonly currentTarget: HTMLElement }): void => {
-    const { currentTarget: element } = event;
-    left = element.scrollTop;
-    props.onTop?.(Math.round(left / lineHeight(element)));
+  /** To its start or its end, and no more to the line that was asked for before. */
+  const jump = (near: Near): void => {
+    setOwn({ to: { path }, over: props.to });
+    flush();
+    void place.jump(near);
   };
 
   const type = (next: string): void => {
@@ -296,18 +307,26 @@ export function FileView(props: TextProps): JSX.Element {
       held.save();
       return true;
     }
+    if (mod && !(altKey || shiftKey) && (key === 'Home' || key === 'End') && part() !== undefined) {
+      jump(key === 'End' ? 'end' : 1);
+      return true;
+    }
     if (mod || altKey) return false;
     if (key === 'e' && !isField(event.target) && ends() !== null && !isGone()) {
       begin();
       return true;
     }
+    const way = wayOf(event);
+    // Its changes are still to come: whoever is faster than they are would miss them.
+    if (way !== undefined && (isComing() || !(isGone() || held.isThere() || held.why())))
+      return true;
     if (view() !== 'text') {
-      passKey(event, changes);
+      if (changes?.isConnected === true) passKey(event, changes);
       return false;
     }
-    if (key !== 'F3' && key !== 'F7') return false;
-    if (key === 'F3') hand?.findNext(shiftKey ? -1 : 1);
-    else hand?.toChange(shiftKey ? -1 : 1);
+    if (way !== undefined) return hand?.toChange(way) === true;
+    if (key !== 'F3') return false;
+    hand?.findNext(shiftKey ? -1 : 1);
     return true;
   };
   // Wherever in the window the keys are. In the field of the search it is the browser's own.
@@ -349,6 +368,9 @@ export function FileView(props: TextProps): JSX.Element {
         state={said()}
         onBack={() => props.onBack()}
       >
+        <Show when={part()}>
+          <Rest box={box} path={path} onFail={held.fail} />
+        </Show>
         <Show when={ends() !== null && view() === 'text'}>
           <Button
             small
@@ -390,6 +412,8 @@ export function FileView(props: TextProps): JSX.Element {
           held={held}
           isCompared={view() === 'mine'}
           onCompare={(isOn) => void compare(isOn)}
+          jumping={place.jumping()}
+          onJump={jump}
           onThrowAway={throwAway}
         />
       </Show>
@@ -436,8 +460,9 @@ export function FileView(props: TextProps): JSX.Element {
             name={name}
             language={language()}
             label={path}
-            line={to()?.line}
-            onScroll={scroll}
+            first={place.first()}
+            line={lineHere()}
+            onScroll={place.scroll}
             isEdited={writes() && ends() !== null}
             onType={type}
             onEdit={ends() === null ? undefined : begin}

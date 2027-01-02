@@ -29,6 +29,27 @@
   --edge-below: 0rem;
 }
 
+// On its side a phone with its keyboard up shows less than a head, tabs and a terminal take: who types
+// into a terminal there has it alone. The other one makes the page itself smaller.
+@mixin terminal-alone {
+  --terminal-head: none;
+  --terminal-least: 0rem;
+}
+
+.frame:has(:global(.xterm-helper-textarea):focus) {
+  &.typing {
+    @include t.low {
+      @include terminal-alone;
+    }
+  }
+
+  @media (pointer: coarse) {
+    @include t.low($even: true) {
+      @include terminal-alone;
+    }
+  }
+}
+
 // The phone's own bar stands between, and keeps clear of it.
 .barred {
   @include t.respond-down(md) {

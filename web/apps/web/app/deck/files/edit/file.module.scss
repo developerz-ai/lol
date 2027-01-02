@@ -107,3 +107,10 @@
 .words {
   flex: 1 1 t.rem(220px);
 }
+
+// The two ways out of a part stay side by side, also where they stand under the words.
+.ends {
+  display: flex;
+  flex-wrap: wrap;
+  gap: t.space(1) t.space(2);
+}

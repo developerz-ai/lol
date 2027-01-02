@@ -1,7 +1,7 @@
 // What a relay may say. The tables name every push and every answer of the protocol: one that is
 // new there does not compile here until somebody says how it is checked. A field that is added
 // later has to be optional in the protocol, or an older relay loses the row it is missing in.
-import type { Call, Output, Problem, Push, Snapshot, Uploaded } from '@web/protocol';
+import type { Call, Output, Problem, Push, Snapshot, TextPart, Uploaded } from '@web/protocol';
 import {
   amount,
   type Fit,
@@ -84,7 +84,10 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'files.changed': changedFiles,
   'files.find': foundPaths,
   'files.names': fileNames,
-  'files.read': row<Output<'files.read'>>({ text, stamp: text }, {}),
+  'files.read': row<Output<'files.read'>>(
+    { text, stamp: text },
+    { part: row<TextPart>({ line: amount, from: amount, to: amount, size: amount }, {}) },
+  ),
   'files.bytes': row<Output<'files.bytes'>>(
     { bytes: text, size: amount, stamp: text },
     { path: text },

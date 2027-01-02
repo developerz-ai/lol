@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """GitHub's `gh` for the judge suite: one repository with one pull request, #7, as gh.json beside
-it says: `checks` (name and conclusion), `held` (why a merge is refused; empty: it is not). Any
-other call fails, as of a gh that is not logged in."""
+it says: `checks` (name and conclusion), `held` (why a merge is refused; empty: it is not). It is
+logged in, as no admin, and answers what `gh` in bash and lol's `pr_write merge` ask in these cases.
+Any other call fails."""
 
 import json
 import re
@@ -11,6 +12,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NUMBER = 7
+# The head has all of main, and main requires no check.
+REST = {"/compare/": "0", "/rules/branches/main": "[]", "/branches/main": "{}"}
 
 
 def head() -> str:
@@ -18,9 +21,26 @@ def head() -> str:
                           check=True).stdout.strip()
 
 
+def seen(pr: dict) -> dict:
+    """The pull request as GitHub's API has it. The merge commit has no name yet: lol would watch
+    what it starts on main, and this repository has nothing there."""
+    checks = [{"name": name, "status": "COMPLETED", "conclusion": end} for name, end in pr["checks"]]
+    return {
+        "number": NUMBER, "url": f"https://github.com/acme/calc/pull/{NUMBER}",
+        "state": pr["state"], "headRefOid": pr["head"], "baseRefName": "main", "mergeCommit": None,
+        "mergedAt": "2027-01-01T12:00:00Z" if pr["state"] == "MERGED" else None,
+        "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED" if pr["held"] else "CLEAN",
+        "reviewDecision": "REVIEW_REQUIRED" if pr["held"] else None,
+        "reviewThreads": {"nodes": []}, "viewerDidAuthor": False, "body": "",
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": checks}}}}]}}
+
+
 def main(args: list[str]) -> int:
     pr = json.loads((HERE / "gh.json").read_text())
     call = " ".join(args)
+    if call.startswith("auth token"):
+        print("no-real-token")
+        return 0
     if call.startswith("pr create"):
         (HERE / "gh.json").write_text(json.dumps(pr | {"state": "OPEN", "head": head()}))
         print(f"https://github.com/acme/calc/pull/{NUMBER}")
@@ -36,15 +56,20 @@ def main(args: list[str]) -> int:
         (HERE / "gh.json").write_text(json.dumps(pr | {"state": "MERGED"}))
         print(f"✓ Squashed and merged pull request acme/calc#{NUMBER}")
         return 0
-    if call.startswith("api graphql") and re.search(rf"pullRequest\(number: {NUMBER}\)", call):
-        checks = [{"name": name, "conclusion": end} for name, end in pr["checks"]]
-        merged = "2027-01-01T12:00:00Z" if pr["state"] == "MERGED" else None
-        rollup = {"statusCheckRollup": {"contexts": {"nodes": checks}}}
-        print(json.dumps({"data": {"repository": {f"p{NUMBER}": {
-            "number": NUMBER, "state": pr["state"], "mergedAt": merged, "headRefOid": pr["head"],
-            "commits": {"nodes": [{"commit": rollup}]}}}}}))
+    if call.startswith(f"pr view {NUMBER}"):
+        print(json.dumps(seen(pr)))
         return 0
-    print("gh: not logged in", file=sys.stderr)
+    if call.startswith("api graphql") and re.search(rf"number(=|: ){NUMBER}\b|viewerPerm", call):
+        print(json.dumps({"data": {"repository": {
+            "nameWithOwner": "acme/calc", "viewerPermission": "WRITE", "squashMergeAllowed": True,
+            "pullRequest": seen(pr), f"p{NUMBER}": seen(pr)}}}))
+        return 0
+    if call.startswith("api repos/"):
+        for path, said in REST.items():
+            if path in call:
+                print(said)
+                return 0
+    print(f"gh: the judge suite's stand-in does not know: {call[:200]}", file=sys.stderr)
     return 4
 
 

@@ -143,6 +143,14 @@ describe("rendering", () => {
     expect(html).toContain("<code>xxx");
     expect(html).toContain("<code>a\nb</code>");
   });
+  // A blank line between two rows had shown the rest of an install table as plain text with pipes.
+  test("no page has a table that a blank line cuts in two", () => {
+    for (const section of [GUIDE, IDEA])
+      for (const { file, md } of loadDocs(join(import.meta.dir, "..", section.dir))) {
+        const rows = Bun.markdown.html(md).match(/<p>\|.*/g);
+        expect({ file, rows }).toEqual({ file, rows: null });
+      }
+  });
   test("layout links relative to the page depth, the 404 from the root of the site, and no search engine keeps that one", () => {
     const page = (path: string) => layout({ path, title: "t", description: "d", body: "", nav: "docs" }, "");
     expect(page("docs/x.html")).toContain('href="../changelog.html"');

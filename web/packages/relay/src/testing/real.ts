@@ -79,8 +79,13 @@ export const startReal = async (first?: KeyPair, gate: () => Gate = makeGate) =>
         await furnish(sshd);
         await sshd.write(FILE, `# mine\n${key.publicKey}\n`);
       }
-      const { id } = member.addBox({ host, port: sshd.port, user: 'dev' });
-      return { id, sshd };
+      return { id: this.add({ host }, sshd), sshd };
+    },
+    /** A server on the list whose host key somebody has said yes to, before it is asked for it. */
+    add(input: { readonly host: string; readonly password?: string }, sshd: Sshd): string {
+      const { id } = member.addBox({ user: 'dev', port: sshd.port, ...input });
+      store.of(me.uid).notes(id).set('hostkey', sshd.hostKey);
+      return id;
     },
     box: (id: string): Box => member.host(id).box(),
     until: (done: () => boolean): Promise<void> =>

@@ -98,6 +98,19 @@ TEST_CASE("find: matches side by side share no character nobody sees", "[tools][
     CHECK(slice(text, must(find(text, "'a")).spans[0]) == "\u2019a");
 }
 
+TEST_CASE("find: a byte that is no character matches none inside one", "[tools][edit_match]") {
+    // Failure first: in `\xED\x8B\x8B` the span began behind its own end. In a file of Latin-1, or
+    // a broken one, such a byte stands alone.
+    const std::string unseen = "\xE2\x80\x8B";
+    CHECK_FALSE(find("$\xED\x8B\x8B\n", unseen + "\x8B"));
+    CHECK_FALSE(find("$\xED\x8B\x8B\n", unseen + "$\xED"));
+    const std::string text = "$\xED\x8B\x8B\n\x8B;\n";
+    const auto m = must(find(text, unseen + "\x8B"));
+    REQUIRE(m.spans.size() == 1);
+    CHECK(slice(text, m.spans[0]) == "\x8B");
+    CHECK(m.spans[0].begin == 5);
+}
+
 TEST_CASE("find: lines that start like `old` over and over", "[tools][edit_match]") {
     // The match starts inside a run that looked like its start.
     const auto m = must(find("  a\n  a\n  a\n  b\n  a\n", "a \na\nb\n"));

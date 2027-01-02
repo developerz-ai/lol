@@ -5,6 +5,7 @@
 #include "lol/app/thread.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/os/process.hpp"
+#include "lol/ui/markdown.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -372,6 +373,10 @@ void Link::on_text(std::string_view agent, std::string_view delta) {
         nudge_locked();
     }
     it->second.text += delta;
+}
+
+void Link::on_lines_below(std::string_view text) {
+    on_text("main", ui::literal(text)); // a page renders it
 }
 
 void Link::on_tool(std::string_view agent, const provider::ToolCall& call) {

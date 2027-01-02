@@ -11,6 +11,23 @@ test('a time is said in the two units that matter', () => {
   ]);
 });
 
+test('a new server that waits for a yes is none that was lost', () => {
+  const lines: string[] = [];
+  const hear = wayOf(
+    () => 'ada',
+    (line) => void lines.push(line),
+    () => 0,
+  );
+  const why = { code: 'host_key_changed', message: 'Nobody has said yes.', seen: 'SHA256:a' };
+  hear({ name: 'box-1', state: 'refused', why: { ...why, isFirst: true } });
+  hear({ name: 'box-1', state: 'online' });
+  hear({ name: 'box-1', state: 'refused', why });
+  expect(lines).toEqual([
+    'ada: box-1 is online, after 0 s',
+    'ada: box-1 lets nobody in, was online for 0 s: Nobody has said yes.',
+  ]);
+});
+
 test('a server that is lost and comes back is two lines, whatever is tried in between', () => {
   const lines: string[] = [];
   let now = 1000;

@@ -23,9 +23,20 @@ export const config = defineRoute({
   // measured: 1208966 B (`bunx x build --target static`), 17 kB more than before: files that are
   // dropped on a folder, and replace another only as it was seen; the page without its site, one
   // list for every key that is shown, the empty pane, large trees and changes in groups; a phone's
-  // keyboard over the page; and the flag before a server's name, the owner’s wish. Room: 0.4 kB.
+  // keyboard over the page; and the flag before a server's name, the owner’s wish.
+  // measured: 1210570 B, 1.6 kB more: a new server's key is shown before it gets a password, and a
+  // line to lol outlives a reload.
+  // measured: 1215990 B, 4.8 kB more: a text too large for one answer is read in parts, by its end
+  // and by a line as well; what was typed in a file that is gone is saved as a new one; Ctrl+S and F7
+  // for the whole window. Its download is the one of the viewers, who are not weighed here. Room:
+  // 0.5 kB.
+  // measured: 1217462 B, 1.5 kB more: a command that had no answer stands over the field by itself,
+  // and is not sent as one text with the words typed since; what is sent again is the line as it went
+  // out, and lines that were refused keep their order.
+  // measured: 1217648 B, 0.2 kB more, and the number decided anew for it: what is typed right after a
+  // window was closed arrives in the terminal under it. Room: 0.9 kB.
   // What comes after that takes something away first, or this number is decided anew.
-  budget: { js: '1181kb' },
+  budget: { js: '1190kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),

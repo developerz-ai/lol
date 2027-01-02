@@ -188,6 +188,29 @@ test('a server that does not come is told with its reason, after a minute at mos
   expect(code).toBe(1);
 });
 
+test('a new server waits for its member to say yes, and the key it shows is printed', async () => {
+  const { world, setup } = await make();
+  await using _ = world;
+  await world.page(1);
+  const boxes = [{ host: '203.0.113.7', name: 'box-1' }];
+  await setup('gh:1', { boxes });
+  const [host] = world.ssh.hosts;
+  if (host === undefined) return expect.unreachable();
+  host.state = 'refused';
+  host.why = {
+    ...{ code: 'host_key_changed', isFirst: true, seen: 'SHA256:abc', keyType: 'ED25519' },
+    message: 'Nobody has said yet that this is your server.',
+    fix: 'Say yes.',
+  };
+  const { code, said } = await setup('gh:1', { boxes });
+  expect(said.at(-1)).toBe(
+    'box-1  Nobody has said yet that this is your server. ED25519 key fingerprint is SHA256:abc. Say yes.',
+  );
+  expect(code).toBe(1);
+  // Nobody says it in the place of its member.
+  expect(host.calls.filter((call) => call.startsWith('open'))).toEqual(['open null', 'open null']);
+});
+
 test('somebody who has not joined finds all there, once they gave the password', async () => {
   const { world, setup } = await make();
   await using _ = world;

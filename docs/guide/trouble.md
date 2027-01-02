@@ -11,7 +11,6 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `there is no …; the versions there are, and their builds: …` (install.sh) | `LOL_VERSION` names a version that does not exist, or one without a build for your system: the address behind it lists them |
 | `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes; from v1.5 on that is fine below `$HOME` when the group is yours alone, as on Ubuntu), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
-
 | `your shell still starts …, as it comes before … on PATH` (install.sh) | there are two: remove the older one, the first path it names, or put the directory of the new one in front in your `PATH` |
 | `… is a directory` (install.sh) | something else is called `lol` where the program goes: move it away, or install elsewhere with `LOL_INSTALL_DIR` |
 
@@ -73,7 +72,7 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 ## Limits you will notice
 - **The judge is a model, and can be wrong.** It holds the report against what lol read, but a claim about something no command showed can pass. If a number or a name matters, check it, or ask lol to show where it comes from.
 - **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
-- **The report can miss a check** that runs inside a script. One whose result the shell line hides (in a loop, behind an `if`) it names, but cannot say how it ended.
+- **The report can miss a check** that runs inside a script. One whose result the shell line hides (in a loop, behind an `if`) it names, but cannot say how it ended; a test runner that lol does not know it leaves out there.
 - **Linux and macOS on Apple silicon only**, and pull requests only on GitHub.
 
 The full list: [known limits](../idea/00-thesis.md#limits).

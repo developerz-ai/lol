@@ -23,6 +23,7 @@
   "back": "Back",
   "box": {
     "connecting": "connecting",
+    "first": "is it yours?",
     "full": "full, the next one waits",
     "gone": "This server is not on the list any more.",
     "letIn": "Give access",
@@ -120,6 +121,7 @@
     "closeWindow": "Close the files window",
     "copyPath": "Copy the path",
     "edit": "Edit, save",
+    "ends": "Start, end of the file",
     "everywhere": "Everywhere",
     "files": "In the files window",
     "findFile": "Go to file",

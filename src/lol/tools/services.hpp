@@ -123,6 +123,9 @@ struct Services {
     std::function<boost::asio::awaitable<std::vector<std::string>>(
         std::string branch, std::string head, std::filesystem::path cwd)>
         unpushed{};
+    // Whether `cwd` is in the repository lol works in, in whichever of its work trees: only there
+    // does a PR's number or a check of the run say something about a PR. Empty: it is.
+    std::function<bool(const std::filesystem::path& cwd)> in_project{};
     // Where the news goes that is main's, whichever agent's call brought it. Empty: the caller's.
     std::function<std::shared_ptr<Reminders>()> main_news{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index

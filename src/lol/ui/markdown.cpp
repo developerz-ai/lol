@@ -1119,6 +1119,62 @@ std::string without_definitions(std::string_view markdown) {
     return out;
 }
 
+// Whether markdown takes a part of `word`, which holds no blank, for a mark.
+bool is_marked(std::string_view word) {
+    const auto letter = [word](std::size_t at) { // or a digit, or a byte of one past ASCII
+        const auto c = static_cast<unsigned char>(at < word.size() ? word[at] : ' ');
+        return c >= 0x80 || std::isalnum(c) != 0;
+    };
+    for (std::size_t i = 0; i < word.size(); ++i) {
+        switch (word[i]) {
+        case '*':
+        case '<':
+        case '`':
+        case '\\':
+            return true;
+        case '~': // `~/app` is a home
+            if (i > 0) {
+                return true;
+            }
+            break;
+        case '&':
+            if (word.find(';', i) != std::string_view::npos) {
+                return true;
+            }
+            break;
+        case ']':
+            if (i + 1 < word.size() && (word[i + 1] == '(' || word[i + 1] == ':')) {
+                return true;
+            }
+            break;
+        case '_': {
+            const auto end = std::min(word.find_first_not_of('_', i), word.size());
+            if (i == 0 || !letter(i - 1) || !letter(end)) { // `snake_case` is a word
+                return true;
+            }
+            i = end - 1;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+// `text` in a code span that no backtick of its own ends.
+std::string code_span(std::string_view text) {
+    std::size_t longest = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto end = std::min(text.find_first_not_of('`', i), text.size());
+        longest = std::max(longest, end - i);
+        i = end + 1;
+    }
+    const std::string ticks(longest + 1, '`');
+    const std::string_view pad = text.starts_with('`') || text.ends_with('`') ? " " : "";
+    return std::format("{0}{1}{2}{1}{0}", ticks, pad, text, pad);
+}
+
 struct Blocks {
     std::vector<std::string> lines;
     ListEnd list_end;
@@ -1157,7 +1213,52 @@ Blocks render_blocks(std::string_view markdown,
     return {.lines = r.take(), .list_end = r.list_end()};
 }
 
+// Where the next run of exactly `length` backticks starts, in `text` from `at` on: only that closes
+// a code span, a longer one does not.
+std::size_t find_ticks(std::string_view text, std::size_t at, std::size_t length) {
+    while ((at = text.find('`', at)) != std::string_view::npos) {
+        const auto end = std::min(text.find_first_not_of('`', at), text.size());
+        if (end - at == length) {
+            break;
+        }
+        at = end;
+    }
+    return at;
+}
+
 } // namespace
+
+std::string literal(std::string_view text) {
+    std::string out;
+    const auto add = [&out](std::string_view word) {
+        constexpr std::string_view kBehind = ".,:;)"; // the sentence's, not the name's
+        const auto from = word.starts_with('(') ? 1UZ : 0UZ;
+        const auto end = std::max(word.find_last_not_of(kBehind) + 1, from);
+        const auto name = word.substr(from, end - from);
+        out += word.substr(0, from);
+        out += is_marked(name) ? code_span(name) : name;
+        out += word.substr(end);
+    };
+    while (!text.empty()) {
+        const auto end = std::min(text.find_first_of(" \n"), text.size());
+        if (const auto open = text.find('`'); open < end) { // up to as many again, on its line
+            const auto inside = std::min(text.find_first_not_of('`', open), text.size());
+            const auto ticks = inside - open;
+            const auto close = find_ticks(text.substr(0, text.find('\n')), inside, ticks);
+            if (close != std::string_view::npos) {
+                add(text.substr(0, open));
+                out += text.substr(open, close + ticks - open);
+                text.remove_prefix(close + ticks);
+                continue;
+            }
+        }
+        add(text.substr(0, end));
+        const auto next = std::min(text.find_first_not_of(" \n", end), text.size());
+        out += text.substr(end, next - end);
+        text.remove_prefix(next);
+    }
+    return out;
+}
 
 std::vector<std::string>
 render_markdown(std::string_view markdown, std::size_t width, const Style& style) {

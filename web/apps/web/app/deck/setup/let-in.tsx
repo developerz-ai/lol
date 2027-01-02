@@ -1,10 +1,12 @@
 // A server that does not let the relay in: its password once, or the key put there by hand. And one
-// that is not who it was: whether it was installed anew only its owner knows.
+// whose host key nobody has said yes to: whether it is theirs, or was installed anew, only its owner
+// knows.
 
 import type { JSX } from '@solidjs/web';
 import type { Box, Input, Problem } from '@web/protocol';
 import { createMemo, createSignal, Show } from 'solid-js';
 import { Button } from '../parts/button';
+import { CopyCode } from '../parts/code';
 import { TextField } from '../parts/field';
 import { Confirm } from '../parts/sheet';
 import { useT } from '../parts/text';
@@ -12,7 +14,7 @@ import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import form from './form.module.scss';
-import { keyCommand } from './key-command';
+import { hostKeyCommand, keyCommand } from './key-command';
 import { KeyLine } from './key-line';
 import { addressOf } from './servers';
 
@@ -31,10 +33,11 @@ export function LetIn(props: LetInProps): JSX.Element {
   const [problem, setProblem] = createSignal<Problem | undefined>();
   const key = (): string | undefined => deck.relayOf(props.box.id)?.key()?.publicKey;
   const why = createMemo((): Problem | undefined => problem() ?? props.box.why);
-  /** The fingerprint it shows now, when that is what is wrong. */
+  /** The fingerprint it shows now, when that is what it waits for. */
   const stranger = createMemo((): string | undefined =>
     props.box.why?.code === 'host_key_changed' ? props.box.why.seen : undefined,
   );
+  const isFirst = (): boolean => props.box.why?.isFirst === true;
   const busy = (): boolean => asking() || props.box.state === 'connecting';
 
   const reconnect = async (how: Omit<Input<'box.reconnect'>, 'box'>): Promise<void> => {
@@ -94,13 +97,28 @@ export function LetIn(props: LetInProps): JSX.Element {
     >
       {(seen) => (
         <div class={form.form} role="alert">
-          <p class={form.lead}>{t('setup.box.stranger')}</p>
-          <p class={form.words}>{t('setup.box.strangerWords')}</p>
-          <p class={form.print}>{seen()}</p>
+          <p class={form.lead}>{t(isFirst() ? 'setup.box.first' : 'setup.box.stranger')}</p>
+          <Show when={!isFirst()}>
+            <p class={form.words}>{t('setup.box.strangerWords')}</p>
+          </Show>
+          <p class={form.print}>
+            {/* An older relay does not say which key it is. */}
+            <Show when={props.box.why?.keyType} fallback={seen()}>
+              {(type) => t('setup.box.print', { type: type(), seen: seen() })}
+            </Show>
+          </p>
+          <div class={form.part}>
+            <p class={form.words}>{t('setup.box.check')}</p>
+            <CopyCode text={hostKeyCommand(props.box.why?.keyType)} />
+          </div>
           <Show when={problem()}>{(what) => <Trouble problem={what()} />}</Show>
           <div class={form.actions}>
-            <Button busy={busy()} onClick={() => setSure(true)}>
-              {t('setup.box.strangerYes')}
+            <Button
+              kind={isFirst() ? 'primary' : 'plain'}
+              busy={busy()}
+              onClick={() => (isFirst() ? void reconnect({ accept: seen() }) : setSure(true))}
+            >
+              {t(isFirst() ? 'setup.box.firstYes' : 'setup.box.strangerYes')}
             </Button>
             <Button onClick={() => props.onNo?.()}>{t('setup.box.strangerNo')}</Button>
           </div>

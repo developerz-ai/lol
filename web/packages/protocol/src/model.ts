@@ -91,6 +91,8 @@ export interface Facts {
   readonly gh: string | null;
 }
 
+export type HostKeyType = 'ED25519' | 'ECDSA' | 'RSA';
+
 /** Why something does not work, and what to do about it. */
 export interface Problem {
   readonly code: string;
@@ -98,6 +100,14 @@ export interface Problem {
   readonly fix?: string;
   /** With `host_key_changed`: the fingerprint the server shows now, `SHA256:…`. */
   readonly seen?: string;
+  /** With `seen`: what `ssh` calls a key of that kind. An older relay does not say. */
+  readonly keyType?: HostKeyType;
+  /**
+   * With `host_key_changed`: nobody has said yes to a key of this server before, so none changed.
+   * It has no code of its own, as a page from before has its question for that code alone: of any
+   * other it makes a wrong password, and there nobody gets on.
+   */
+  readonly isFirst?: boolean;
 }
 
 export type StepId = 'connect' | 'system' | 'memory' | 'lol' | 'providers' | 'github' | 'workspace';
@@ -213,6 +223,30 @@ export interface FileNames {
   readonly names: readonly string[];
   /** There are more than are told. */
   readonly more: boolean;
+}
+
+/** Which part of a text it is, where it is not all of it: bytes, counted from 0, up to `to`. */
+export interface TextPart {
+  /** The number of its first line, from 1. */
+  readonly line: number;
+  readonly from: number;
+  readonly to: number;
+  /** Of the whole file. */
+  readonly size: number;
+}
+
+/** One that a page has, and the stamp it came with. */
+export interface SeenPart extends Omit<TextPart, 'size'> {
+  readonly stamp: string;
+}
+
+export interface TextWanted {
+  readonly box: string;
+  readonly path: string;
+  /** Of a text that is too large to go at once: a line, or the end. */
+  readonly near?: number | 'end';
+  /** Lines are counted from there on while it is as it was, and not from the start of the file. */
+  readonly seen?: SeenPart;
 }
 
 /** A part of a file as it is. */

@@ -35,7 +35,8 @@ struct PrEntry {
     int number = 0;
     std::string base{};     // the branch it merges into
     std::string head_sha{}; // its head as last seen
-    std::string state{};    // open | asked to merge | merged | closed
+    // open | merged | closed; or `asked to merge`, by a shell line of an earlier lol.
+    std::string state{};
     std::string gate_cmd{}; // the gate that last ran on its head, and its exit
     int gate_exit = -1;     // -1 = no gate seen
     std::string gate_sha{}; // the head the gate ran on; another head makes it stale

@@ -81,6 +81,29 @@ const EDITS: Readonly<Record<string, (text: string) => string>> = {
   '/manifest.webmanifest': asInstalled,
 };
 
+/**
+ * There is one look, and it is dark. The framework writes that a page has two: where its stylesheet
+ * does not come, a phone that is set to light would show the words of it on white.
+ */
+const inTheDark = (page: string): string =>
+  page.replace(
+    '<meta name="color-scheme" content="light dark">',
+    '<meta name="color-scheme" content="dark">',
+  );
+
+const isPage = ({ headers }: Response): boolean =>
+  headers.get('content-type')?.startsWith('text/html') === true;
+
+const edited = async (path: string, response: Response): Promise<Response> => {
+  const edit = EDITS[path];
+  if (response.status !== 200 || (edit === undefined && !isPage(response))) return response;
+  const text = await response.text();
+  const headers = new Headers(response.headers);
+  headers.delete('content-length');
+  headers.delete('etag');
+  return new Response(inTheDark(edit?.(text) ?? text), { status: 200, headers });
+};
+
 /** The worker fetches `/` as well, to keep it: it must get the page and not the deck under its name. */
 const isVisit = (request: UltimateRequest): boolean =>
   (request.header('sec-fetch-mode') ?? 'navigate') === 'navigate';
@@ -112,12 +135,6 @@ export const frontDoor =
     if (request.method !== 'GET') return await next(request, ctx);
     const signedIn = (request.cookie(cookieName()) ?? '') !== '';
     if (request.pathname === '/' && signedIn && isVisit(request)) return toDeck();
-    const response = await next(request, ctx);
-    if (request.pathname === SIGN_IN_PATH) return atSignIn(request, ctx, response);
-    const edit = EDITS[request.pathname];
-    if (edit === undefined || response.status !== 200) return response;
-    const headers = new Headers(response.headers);
-    headers.delete('content-length');
-    headers.delete('etag');
-    return new Response(edit(await response.text()), { status: 200, headers });
+    const page = await edited(request.pathname, await next(request, ctx));
+    return request.pathname === SIGN_IN_PATH ? atSignIn(request, ctx, page) : page;
   };

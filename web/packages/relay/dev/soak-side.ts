@@ -2,6 +2,7 @@
 import { type Call, type Input, type Output, readTermFrame, termFrame } from '@web/protocol';
 import type { Connection, ServerChannel } from 'ssh2';
 import { Server, utils } from 'ssh2';
+import { fingerprintOf } from '../src/box/ssh/connect';
 import { frontOf } from '../src/box/testing/front';
 import { refuse } from '../src/problem';
 
@@ -92,7 +93,9 @@ class Box {
   }
 }
 
-const key = utils.generateKeyPairSync('ed25519').private;
+const { private: key, public: shown } = utils.generateKeyPairSync('ed25519');
+/** All of them show this one. */
+const accept = fingerprintOf(Buffer.from(shown.split(' ')[1] ?? '', 'base64'));
 const serve = async (
   _: unknown,
   nth: number,
@@ -241,7 +244,9 @@ export const startSide = async (relay: number, many: number, workWithin: number)
     await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
     for (const [n, { port }] of boxes.entries()) {
       if (n % people.length === i)
-        await page.ask('box.add', { host: `box-${n}`, port, user: 'me' });
+        await page
+          .ask('box.add', { host: `box-${n}`, port, user: 'me' })
+          .then((box) => page.ask('box.reconnect', { box: box?.id ?? '', accept }));
     }
     socket.close();
   }

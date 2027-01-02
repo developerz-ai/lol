@@ -70,9 +70,11 @@
     "onTerminal": "{command} opens a list that only the terminal shows.",
     "running": "Tell lol something while it works",
     "send": "Send",
+    "sendAgain": "Send again",
     "stop": "Stop",
     "stopTitle": "Stop what it does (Esc)",
     "toTerminal": "Open the terminal",
+    "unsure": "lol may not have got this: {line}",
     "uploading": "{name}, {percent}"
   },
   "did": {

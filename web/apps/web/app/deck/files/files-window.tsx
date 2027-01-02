@@ -132,14 +132,29 @@ function Files(props: FilesWindowProps): JSX.Element {
     sought?.focus();
     sought?.setSelectionRange(0, sought.value.length);
   };
+  /**
+   * Some keys are for the open file, wherever they are pressed: it hears them as if it had been there.
+   * Answers whether it did something with this one.
+   */
+  const giveFile = ({ key, ctrlKey, metaKey, shiftKey }: KeyboardEvent): boolean => {
+    const file = root?.querySelector<HTMLElement>('[data-file]');
+    const keys = { key, ctrlKey, metaKey, shiftKey, cancelable: true };
+    given = new KeyboardEvent('keydown', keys);
+    return file?.dispatchEvent(given) === false;
+  };
+  /** That one comes by here on its way, as every key does. */
+  let given: KeyboardEvent | undefined;
   // Heard here as well: under a sheet the page has no panes to hear it.
   hearKeys((event) => {
-    if (isUnderneath) return false;
+    if (event === given) return false;
     const isTyping = isField(document.activeElement);
     const does = shortcutOf(event, true)?.does === 'file' ? 'file' : windowKey(event, isTyping);
+    // The browser would save the page.
+    if (isUnderneath) return does === 'save';
     const open = untrack(state.open);
     if (does === undefined || (does === 'close' && open === undefined)) return false;
-    if (does === 'file') {
+    if (does === 'save') giveFile(event);
+    else if (does === 'file') {
       setFinding(true);
       flush();
       field?.focus();
@@ -153,18 +168,14 @@ function Files(props: FilesWindowProps): JSX.Element {
     else if (open !== undefined) close(open);
     return true;
   });
-  // Beside the file as well, in the list of what changed above all: the file is given the keys, and
-  // this one first.
+  // To the next change, from the list of what changed above all: the file gets the keys. One with no
+  // more changes, or with none that can be gone to, a picture for one, leads on to the next file.
   hearKeys((event) => {
-    const way = isUnderneath ? undefined : wayOf(event);
-    const isInIt = (event.target as Partial<Element> | null)?.closest?.('[data-file]') != null;
-    if (way === undefined || isInIt) return false;
+    const way = isUnderneath || event === given ? undefined : wayOf(event);
+    if (way === undefined) return false;
     const file = root?.querySelector<HTMLElement>('[data-file]');
-    if (file == null) return nextFile('', way);
-    file.focus({ preventScroll: true });
-    file.dispatchEvent(
-      new KeyboardEvent('keydown', { key: event.key, shiftKey: way < 0, cancelable: true }),
-    );
+    if (file?.contains(document.activeElement) === false) file.focus({ preventScroll: true });
+    if (!giveFile(event)) nextFile(untrack(state.open) ?? '', way);
     return true;
   });
   let uncover = (): void => {};
@@ -205,11 +216,9 @@ function Files(props: FilesWindowProps): JSX.Element {
     const keys = how === 'done' || !isRoomy() ? 'file' : 'quiet';
     state.show(path, { line, isChange: false, keys });
   };
-  /** Answers whether there is one. */
-  const nextFile = (path: string, way: 1 | -1): boolean => {
+  const nextFile = (path: string, way: 1 | -1): void => {
     const next = beside(untrack(here.repos), path, way);
     if (next !== undefined) state.show(next.path, { isChange: true, keys: 'file' });
-    return next !== undefined;
   };
   return (
     <Sheet
@@ -365,7 +374,7 @@ function Files(props: FilesWindowProps): JSX.Element {
                   onGo={(to, line) => state.show(to, { line, isChange: false, keys: 'file' })}
                   onSaved={(written) => repos.touched(box, [path, written])}
                   onEdited={state.keep}
-                  onNextFile={(way) => void nextFile(path, way)}
+                  onNextFile={(way) => nextFile(path, way)}
                 />
               </div>
             )}

@@ -32,7 +32,7 @@ In scope for a report: a way for somebody without write access to start the acti
 
 [lol on the web](docs/guide/web.md) is for those who set it up; lol itself never calls it. It has two parts, and your browser talks to each directly:
 
-- **The page's server, `lol.developerz.ai`,** has your GitHub id, name and picture, the addresses of your relays, and where to push messages. No key, no server address, no code.
+- **The page's server, `lol.developerz.ai`,** has your GitHub id, name and picture, the addresses of your relays, and where to push messages. It stores no key, no server address and no code. But it is what says who you are: it sends your browser the page and signs the token a relay lets you in with. So whoever took it over, or its signing key, could sign in as you at your relays and work on your servers, as you can. To trust nobody else, run that server yourself ([how](web/docker/README.md#running-the-hub)) and give your relay its address as `RELAY_HUB`.
 - **The relay, a container you or your team runs,** has your SSH key, your provider keys and your list of servers. It stores the keys encrypted, and the secret for that lies beside them: whoever runs a relay can read what its members put there. Join only one whose owner you trust.
 
 ## What leaves your machine

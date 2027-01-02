@@ -47,6 +47,22 @@ test('a document has its headings, tables, lists and code, and nothing in it is 
   expect(texts('blockquote')).toEqual(['A refund is final. Ask before you send one.']);
 });
 
+test('of a very large one the beginning is drawn, and how much that is', async () => {
+  using _ = pageHere();
+  // Two bytes each letter: the limit falls anywhere, and no line is cut.
+  const line = `- ${'ü'.repeat(40)}`;
+  const large = `# Changes\n\n${`${line}\n`.repeat(6000)}`;
+  const { page, texts, asked } = await shown(large);
+  expect(texts('p')).toEqual(['These are the first 256kB of 486kB. “Download” has all of it.']);
+  const items = texts('li');
+  expect([items.length > 3000, new Set(items).size]).toEqual([true, 1]);
+  expect(page.textContent).not.toContain('\ufffd');
+  // No more of it was asked for.
+  expect(asked.reduce((sum, { length }) => sum + length, 0)).toBeLessThan(300_000);
+  // One line is all there is of it.
+  expect((await shown('a'.repeat(300_000))).texts('p')[1]).toHaveLength(256 * 1024);
+});
+
 test('tasks have a box with a name, beside their words', async () => {
   using _ = pageHere();
   const { page } = await shown('- [x] one\n- [ ] two\n  - three\n- four\n\n7. seven\n\n   more\n');

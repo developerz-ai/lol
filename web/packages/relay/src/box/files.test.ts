@@ -1,7 +1,8 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MAX_FILE_BYTES } from '@web/protocol';
+import { EMPTY_STAMP, MAX_FILE_BYTES, MAX_LOOK_BYTES } from '@web/protocol';
+import { problemIn } from '../problem';
 import script from './scripts/files.sh' with { type: 'text' };
 import { code, REPO, startFiles as start, startScript } from './testing/files';
 import { closeLeft } from './testing/sshd';
@@ -57,6 +58,118 @@ test('what is no text, too large, not there or not allowed is said, and nothing 
   expect(await code(at.files.write(`${dir}/b.md`, 'a\0b', stamp))).toBe('not_text');
   const large = 'ü'.repeat(MAX_FILE_BYTES / 2 + 1);
   expect(await code(at.files.write(`${dir}/b.md`, large, stamp))).toBe('too_big');
+});
+
+/** Nine bytes a line with its end, so a place in it is easily told. */
+const LOG = `seq -f 'l %06.0f' 100000 >server.log`;
+
+test('of a larger text comes the part with a line, its start or its end, and where that is', async () => {
+  await using at = await start(`${LOG}; printf 'small\\n' >small.log`);
+  const read = async (name: string, near: number | 'end') => {
+    const { text, stamp, part } = await at.files.read(`${at.home}/${name}`, near);
+    expect(stamp).toMatch(/^[0-9a-f]{64}$/);
+    const lines = text.split('\n');
+    return { part, lines, first: lines[0], last: lines.at(-1) };
+  };
+  const nameOf = (line: number): string => `l ${String(line).padStart(6, '0')}`;
+  const size = 900_000;
+
+  const begin = await read('server.log', 1);
+  const shown = begin.lines.length;
+  expect(begin).toMatchObject({ first: nameOf(1), last: nameOf(shown) });
+  expect(begin.part).toEqual({ line: 1, from: 0, to: shown * 9 - 1, size });
+  expect(shown * 9).toBeGreaterThan(MAX_FILE_BYTES - 9);
+
+  // The lines around it, each of them whole.
+  const middle = await read('server.log', 50_000);
+  const from = middle.part?.line ?? 0;
+  expect(middle.first).toBe(nameOf(from));
+  expect(middle.last).toBe(nameOf(from + middle.lines.length - 1));
+  expect([from > 30_000, from + middle.lines.length > 60_000]).toEqual([true, true]);
+  expect(middle.lines[50_000 - from]).toBe(nameOf(50_000));
+  expect(middle.part).toMatchObject({ from: (from - 1) * 9, size });
+
+  // A line past the end is the last one, as in a file that is small.
+  for (const near of ['end', 100_000, 9_999_999] as const) {
+    const { part, lines, first } = await read('server.log', near);
+    expect(part).toMatchObject({ to: size, size });
+    expect([first, ...lines.slice(-2)]).toEqual([nameOf(part?.line ?? 0), nameOf(100_000), '']);
+  }
+  // All of it, where that is no more than goes at once; and as before for who does not ask for a part.
+  expect(await read('small.log', 'end')).toMatchObject({ part: undefined, lines: ['small', ''] });
+  expect(await code(at.files.read(`${at.home}/server.log`))).toBe('too_big');
+});
+
+test('lines are counted from a part the page has, as long as that is what the file has there', async () => {
+  await using at = await start(LOG);
+  const path = `${at.home}/server.log`;
+  const { part, stamp, text } = await at.files.read(path, 'end');
+  if (part === undefined) expect.unreachable('all of it is here');
+  const { line, from, to } = part;
+  await at.sshd.shell(`seq -f 'l %06.0f' 100001 101000 >>server.log`);
+  const whole = await at.files.read(path, 'end');
+  // A number that is wrong shows from where it was counted.
+  const seen = { line: line + 5000, from, to, stamp };
+  for (const near of ['end', line + 5100, line + 5001, 9_999_999] as const) {
+    const got = await at.files.read(path, near, seen);
+    const first = Number(got.text.slice(2, 8));
+    expect([near, got.part?.line]).toEqual([near, first + 5000]);
+  }
+  expect(await at.files.read(path, 'end', { ...seen, line })).toEqual(whole);
+  // Who does not ask for a part gets none, whatever they have.
+  const why = await at.files.read(path, undefined, seen).catch(problemIn);
+  expect(why).toMatchObject({ message: expect.stringContaining('up to 256 KB') });
+  // What is above it was not counted then.
+  expect((await at.files.read(path, 20_000, seen)).text).toContain('l 020000\n');
+  for (const other of [
+    { ...seen, stamp: '0'.repeat(64) },
+    { ...seen, from: from + 9 },
+    { ...seen, to: to + 9_000_000 },
+    { ...seen, from: 0, to: 900_000 },
+    { ...seen, from: to, stamp: EMPTY_STAMP },
+  ])
+    expect(await at.files.read(path, 'end', other)).toEqual(whole);
+  // A new file in its place, as a log gets one each night.
+  await at.sshd.shell(`seq -f 'n %06.0f' 50000 >server.log`);
+  const anew = await at.files.read(path, 'end', seen);
+  expect(anew.text.startsWith(`n ${String(anew.part?.line).padStart(6, '0')}`)).toBe(true);
+  expect(text.startsWith(`l ${String(line).padStart(6, '0')}`)).toBe(true);
+});
+
+test('a part of one long line is cut between two letters, never in one', async () => {
+  // Three bytes each: no limit of ours falls between two of them.
+  await using at = await start(`yes '語' | head -n 200000 | tr -d '\\n' >one.json
+    { cat one.json; printf '\\nshort\\n'; } >two.json
+    { head -c 300000 /dev/zero | tr '\\0' a; printf '\\0'; } >late.bin`);
+  const whole = 600_000;
+  const begin = await at.files.read(`${at.home}/one.json`, 1);
+  expect(/^語+$/.test(begin.text)).toBe(true);
+  const to = Buffer.byteLength(begin.text);
+  expect(begin.part).toEqual({ line: 1, from: 0, to, size: whole });
+  expect(to).toBeGreaterThan(MAX_FILE_BYTES - 3);
+  const end = await at.files.read(`${at.home}/one.json`, 'end');
+  expect(/^語+$/.test(end.text)).toBe(true);
+  expect(end.part).toMatchObject({ line: 1, from: whole - Buffer.byteLength(end.text), to: whole });
+  // The end of it is not the short line alone.
+  const last = await at.files.read(`${at.home}/two.json`, 'end');
+  expect([last.part?.line, last.text.length > 80_000]).toEqual([1, true]);
+  expect(last.text.endsWith('語\nshort\n')).toBe(true);
+  // Text is told by the part that goes: the rest of it nobody has read.
+  expect((await at.files.read(`${at.home}/late.bin`, 1)).text).toMatch(/^a+$/);
+  expect(await code(at.files.read(`${at.home}/late.bin`, 'end'))).toBe('not_text');
+});
+
+test('a file beyond what a page can look into is refused, also for its end', async () => {
+  await using at = await start(`truncate -s ${MAX_LOOK_BYTES + 1} huge.log`);
+  for (const near of [1, 'end'] as const) {
+    const why = await at.files.read(`${at.home}/huge.log`, near).catch(problemIn);
+    expect(why).toMatchObject({ code: 'too_big', message: expect.stringContaining('up to 4 GB') });
+  }
+});
+
+test('nothing in a file has the stamp a new one is saved over with', async () => {
+  await using at = await start('touch new.txt');
+  expect((await at.files.read(`${at.home}/new.txt`)).stamp).toBe(EMPTY_STAMP);
 });
 
 test('a folder: folders first, by name as a person counts, whatever the names are', async () => {

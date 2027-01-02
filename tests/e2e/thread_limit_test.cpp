@@ -26,7 +26,8 @@
 using namespace lol::e2e;
 using namespace std::chrono_literals;
 
-TEST_CASE("e2e: lol ends with a reason where it may start no thread", "[e2e]") {
+TEST_CASE("e2e: lol ends with a reason where it may start no thread", "[e2e][linux]") {
+#if defined(__linux__)
     // Failure first: "Resource temporarily unavailable" was all it said, and where a few threads
     // could start it hung without a word (app_runners_test.cpp).
     if (::geteuid() == 0) {
@@ -55,6 +56,9 @@ TEST_CASE("e2e: lol ends with a reason where it may start no thread", "[e2e]") {
     CHECK(ran->err.contains("cannot start a thread: this user or container is at its limit"));
     CHECK(ran->err.contains("fix: end some, or raise it"));
     CHECK(ran->out.contains(R"({"t":"done","exit":1,"report":"cannot start a thread: )") == json);
+#else
+    SKIP("macOS counts processes alone for RLIMIT_NPROC: no limit here stops a thread");
+#endif
 }
 
 TEST_CASE("e2e: an output that takes no more is not called a limit of processes", "[e2e]") {

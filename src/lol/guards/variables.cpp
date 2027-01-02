@@ -430,9 +430,8 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
             }
         }
         for (const auto& word : w) {
-            if (const auto plus = word.find("+=");
-                plus != word.npos && is_assignment(word.substr(0, plus) + "=")) {
-                learned(word.substr(0, plus), unknown); // `S+=x`
+            if (is_appending(word)) {
+                learned(word.substr(0, word.find("+=")), unknown);
             }
             if (word.contains("${") && word.contains('=')) {
                 Reads reads;

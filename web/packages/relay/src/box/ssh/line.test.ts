@@ -129,12 +129,43 @@ test('the accepted key takes the place of the old one, also when the sign-in the
   expect(known.pinned).toBe(sshd.hostKey);
 });
 
-test('the host key is kept at the first use', async () => {
-  await using sshd = await startSshd();
-  using box = testLine(sshd);
-  box.line.open();
+test('a server nobody has said yes to gets nothing, and shows its key as ssh names it', async () => {
+  await using sshd = await startSshd({ methods: ['publickey', 'password'], password: 'right' });
+  using box = testLine(sshd, { isNew: true });
+  for (const given of [{}, { password: 'right' }]) {
+    box.line.open(given);
+    expect(await box.next()).toBe('down host_key_changed refused');
+  }
+  const asks = { isFirst: true, keyType: 'ED25519', seen: sshd.fingerprint };
+  expect(box.problems).toEqual([expect.objectContaining(asks), expect.objectContaining(asks)]);
+  expect([sshd.logins, box.pinned]).toEqual([[], null]);
+  box.line.open({ accept: sshd.fingerprint });
   expect(await box.next()).toBe('up key');
   expect(box.pinned).toBe(sshd.hostKey);
+});
+
+test('the yes is to the key that was shown: with another one the server is not who it was', async () => {
+  await using shown = await startSshd();
+  await using other = await startSshd({ methods: ['password'], password: 'right' });
+  using box = testLine(other, { isNew: true });
+  box.line.open({ password: 'right', accept: shown.fingerprint });
+  expect(await box.next()).toBe('down host_key_changed refused');
+  expect(box.problems[0]?.seen).toBe(other.fingerprint);
+  expect(box.problems[0]?.isFirst).toBeUndefined();
+  expect([other.logins, box.pinned]).toEqual([[], null]);
+});
+
+test('to be asked first takes nobody a try: a key put there by hand is tried at once', async () => {
+  await using sshd = await startSshd();
+  const key = makeTestKey();
+  using box = testLine(sshd, { key, isNew: true });
+  box.line.open({ password: 'any' });
+  await box.next();
+  box.line.open({ password: 'any', accept: sshd.fingerprint });
+  expect(await box.next()).toBe('down no_password_login refused');
+  sshd.accept.add(key.publicKey);
+  box.line.open();
+  expect(await box.next()).toBe('up key');
 });
 
 test('no server there: it says so and tries again until there is one', async () => {

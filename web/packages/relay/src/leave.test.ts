@@ -104,7 +104,7 @@ const letIn = async () => {
   await furnish(sshd);
   return sshd;
 };
-const box = { host: 'new.example.com', user: 'dev', password: 'right' };
+const box = { host: 'new.example.com', password: 'right' };
 
 test('one that is let in with its password just now: the key goes over that connection', async () => {
   await using it = await startReal();
@@ -112,7 +112,7 @@ test('one that is let in with its password just now: the key goes over that conn
   // It was there from before.
   await sshd.write(FILE, `# mine\n${it.key.publicKey}\n`);
   await sshd.write('bin/flock', hangs('flock'), 0o755);
-  it.member().addBox({ ...box, port: sshd.port });
+  it.add(box, sshd);
   while ((await sshd.shell('ls')).includes('held') === false) await Bun.sleep(5);
   expect(await it.member().leave(4403, 'left')).toEqual([]);
   expect(await sshd.read(FILE)).toBe('# mine\n');
@@ -126,7 +126,7 @@ test('one that has the key and is yet to sign in with it for the first time is n
   };
   await using it = await startReal(undefined, () => ({ size: 0, pass }));
   await using sshd = await letIn();
-  it.member().addBox({ ...box, port: sshd.port });
+  it.add(box, sshd);
   while (passed < 2) await Bun.sleep(5);
   expect(await sshd.read(FILE)).toBe(`${it.key.publicKey}\n`);
   expect(await it.member().leave(4403, 'left')).toEqual([
@@ -140,17 +140,13 @@ test('one that is away is named: also where the key was put there by hand, and t
   await online(it, id);
   await away(it, id, sshd);
   await using other = await letIn();
-  const { id: asked } = it
-    .member()
-    .addBox({ host: 'hand.example.com', user: 'dev', port: other.port });
+  const asked = it.add({ host: 'hand.example.com' }, other);
   await it.until(() => it.box(asked).why?.code === 'refused_key');
   // Then the page's command is run there, and the relay is not there to see it.
   await other.write(FILE, `${it.key.publicKey}\n`);
   await other.listen(false);
   await it.restart();
-  const { id: never } = it
-    .member()
-    .addBox({ host: 'never.example.com', user: 'dev', port: other.port });
+  const never = it.add({ host: 'never.example.com' }, other);
   await it.until(() => [id, asked, never].every((each) => it.box(each).state === 'offline'));
   const kept = await it.member().leave(4403, 'left');
   expect(kept.map(({ name }) => name)).toEqual([
@@ -176,7 +172,7 @@ test.each(made)('one still signing in during a slow goodbye gets no key: %s', as
   await using other = await letIn();
   const { promise, resolve: go } = Promise.withResolvers<void>();
   turn = promise;
-  it.member().addBox({ ...box, port: other.port });
+  it.add(box, other);
   const left = it.member().leave(4403, 'left');
   while ((await sshd.shell('ls')).includes('held') === false) await Bun.sleep(5);
   go();

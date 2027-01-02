@@ -67,6 +67,7 @@ const open = async (
 ) => {
   const kept = more.kept ?? new Map<string, string>();
   let held: Held | undefined;
+  let putBack = (): void => undefined;
   const watches: Seen[] = [];
   class Watch {
     readonly #targets = new Set<Element>();
@@ -91,7 +92,11 @@ const open = async (
     begin: (given) => {
       held = given;
       furnish();
-      Object.assign(globalThis.Element.prototype, {
+      const all = globalThis.Element.prototype;
+      const { getBoundingClientRect } = all;
+      // The same class is the one of the next test, also in another file.
+      putBack = () => void Object.assign(all, { getBoundingClientRect });
+      Object.assign(all, {
         getBoundingClientRect(this: Element) {
           const top = topOf(this);
           return { top, bottom: top + sizeOf(this) };
@@ -148,7 +153,10 @@ const open = async (
     button,
     kept,
     watches,
-    [Symbol.dispose]: () => page[Symbol.dispose](),
+    [Symbol.dispose]: () => {
+      putBack();
+      page[Symbol.dispose]();
+    },
     to: (texts: Parameters<Held['to']>[0]) => {
       to(texts);
       page.flush();

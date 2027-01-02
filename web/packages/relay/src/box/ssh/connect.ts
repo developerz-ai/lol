@@ -1,6 +1,6 @@
 // One attempt to sign in at a server: a ready client, or a `Problem` that says what to do.
 import { connect as connectTcp } from 'node:net';
-import type { Problem } from '@web/protocol';
+import type { HostKeyType, Problem } from '@web/protocol';
 import type { AuthHandlerMiddleware, Client as ClientType, ConnectConfig } from 'ssh2';
 import { Client } from 'ssh2';
 import { problemIn, refuse } from '../../problem';
@@ -17,9 +17,9 @@ export interface Attempt {
   /** Ends the attempt, for a reason made by `refuse`. */
   readonly ends?: AbortSignal;
   readonly password?: string;
-  /** The host key this server had, `ssh-ed25519 AAAA…`; `null` at the first use. */
+  /** The host key this server had, `ssh-ed25519 AAAA…`; `null`: nobody has said yes to one. */
   readonly pinned: string | null;
-  /** The fingerprint a person has said yes to, for a server that is not the one it was. */
+  /** The fingerprint a person has said yes to, for a server that is new or not the one it was. */
   readonly accept?: string;
   readonly timeoutMs?: number;
 }
@@ -66,6 +66,12 @@ export const fingerprintOf = (blob: Buffer): string =>
 export const hostKeyText = (blob: Buffer): string => {
   const type = blob.subarray(4, 4 + blob.readUInt32BE(0)).toString('latin1');
   return `${type} ${blob.toString('base64')}`;
+};
+
+/** As ssh names its kind when it asks: `ED25519 key fingerprint is SHA256:…`. */
+export const keyTypeOf = (hostKey: string): HostKeyType => {
+  if (hostKey.startsWith('ecdsa-')) return 'ECDSA';
+  return hostKey.startsWith('ssh-rsa') ? 'RSA' : 'ED25519';
 };
 
 /** The type of the pinned key first: a server that got a second key later is still the same one. */
@@ -142,6 +148,20 @@ const refusedLogin = (attempt: Attempt, tried: readonly string[]): Refusal => {
   );
 };
 
+/** Nobody has said that this key is the server's: nothing was signed, and no password was sent. */
+const unknownKey = (isFirst: boolean): Refusal =>
+  isFirst
+    ? refuse(
+        'host_key_changed',
+        'Nobody has said yet that this is your server.',
+        'Compare its host key and say yes on its page.',
+      )
+    : refuse(
+        'host_key_changed',
+        'This is not the server it was: its host key changed.',
+        'If you installed it anew, accept the new key. If not, somebody may stand in between: ask who runs it.',
+      );
+
 const lost = (attempt: Attempt, error: NodeJS.ErrnoException): Refusal => {
   const at = `port ${attempt.port}`;
   if (error.code === 'ECONNREFUSED') {
@@ -184,16 +204,16 @@ export const connect = (
     let hostKey = '';
     /** From here on a connection that ends without a sign-in is one a server may count. */
     let met = false;
-    let changed = false;
+    /** What it shows, when a person has to say yes to that first. */
+    let asks: Pick<Problem, 'seen' | 'keyType' | 'isFirst'> | undefined;
     let accepted = false;
-    let seen = '';
     let settled = false;
 
     const fail = (error: Refusal, refused: boolean, failures: number): void => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      const why = { ...(problemIn(error) as Problem), ...(changed ? { seen } : {}) };
+      const why = { ...(problemIn(error) as Problem), ...asks };
       onFailure({ why, refused, failures, ...(accepted ? { accepted: hostKey } : {}) });
       reject(error);
     };
@@ -202,19 +222,11 @@ export const connect = (
     ends?.addEventListener('abort', () => fail(ends.reason, false, met ? 1 : 0));
 
     client.on('error', (error: Error & { level?: string; code?: string }) => {
-      if (changed) {
-        return fail(
-          refuse(
-            'host_key_changed',
-            'This is not the server it was: its host key changed.',
-            'If you installed it anew, accept the new key. If not, somebody may stand in between: ask who runs it.',
-          ),
-          true,
-          1,
-        );
-      }
+      if (asks !== undefined) return fail(unknownKey(asks.isFirst === true), true, 1);
       if (error.level === 'client-authentication') {
-        return fail(refusedLogin(attempt, tried), true, Math.max(1, tried.length));
+        const failures = Math.max(1, tried.length);
+        // The visit at which it was asked about is counted already, and it is one with this.
+        return fail(refusedLogin(attempt, tried), true, accepted ? failures - 1 : failures);
       }
       fail(lost(attempt, error), false, met ? 1 : 0);
     });
@@ -251,12 +263,15 @@ export const connect = (
       },
       hostVerifier: (blob: Buffer) => {
         hostKey = hostKeyText(blob);
-        seen = fingerprintOf(blob);
-        const known = attempt.pinned === null || attempt.pinned === hostKey;
-        accepted = !known && attempt.accept === seen;
+        const seen = fingerprintOf(blob);
+        const { pinned, accept } = attempt;
+        accepted = pinned !== hostKey && accept === seen;
         // Before anything is signed or a password is sent.
-        changed = !known && !accepted;
-        return !changed;
+        if (pinned === hostKey || accepted) return true;
+        // Another one than somebody has just said yes to is no first one.
+        const isFirst = pinned === null && accept === undefined;
+        asks = { seen, keyType: keyTypeOf(hostKey), ...(isFirst ? { isFirst } : {}) };
+        return false;
       },
       authHandler: authOrder(attempt, tried),
       ...(attempt.password === undefined ? {} : { password: attempt.password }),

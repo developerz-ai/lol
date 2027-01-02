@@ -53,7 +53,7 @@ test('one that is too large is not begun', async () => {
   expect(await why(source.blob(600_000, ''))).toBe('tooBig');
   expect(asked).toHaveLength(1);
   expect(toldIn(await source.whole(1024 ** 2 / 2).catch((error: unknown) => error)).vars).toEqual({
-    most: '1 MB',
+    most: '512 KB',
   });
 });
 

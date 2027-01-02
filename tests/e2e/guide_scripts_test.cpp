@@ -1,4 +1,6 @@
 // The scripts of docs/guide/recipes.md, taken from the page and run: what a user copies works.
+#include "lol/store/session_lock.hpp"
+
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -7,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <filesystem>
@@ -16,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -24,6 +28,7 @@
 #endif
 
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 namespace {
@@ -200,6 +205,12 @@ TEST_CASE("e2e: the guide's until-done.sh goes on after a kill -9 and a reboot, 
     INFO(show(cut));
     CHECK(cut.exit.signal == SIGKILL);
     CHECK(times(d.home("lol-runs/job.starts"), "\n") == 2); // it had started lol again by itself
+    // After a boot no lol of before is there. Here the killed one may still be on its way out, and
+    // has its session until then.
+    for (int n = 0; n < 2000 && lol::store::SessionLock::held(d.world.home() / ".lol/locks", 1);
+         ++n) {
+        std::this_thread::sleep_for(10ms);
+    }
 
     const auto done = d.run(argv);
     INFO(show(done) << d.home("lol-runs/job.err"));

@@ -22,6 +22,8 @@ import type {
   SessionKind,
   Sort,
   SshKey,
+  TextPart,
+  TextWanted,
   Vitals,
 } from './model';
 
@@ -69,7 +71,7 @@ export interface Calls {
       readonly port: number;
       readonly user: string;
       readonly name?: string;
-      /** Used once, to put the member's key there. Never stored. */
+      /** Used once, to put the member's key there. Never stored: see `OpenWith` of the relay. */
       readonly password?: string;
     };
     out: Box;
@@ -91,10 +93,7 @@ export interface Calls {
       readonly box: string;
       /** Used once, to put the member's key there. Never stored. */
       readonly password?: string;
-      /**
-       * The new host key's fingerprint, as `Problem.seen` told it: the member says it is their
-       * server, reinstalled. Any other key the server shows then is refused as before.
-       */
+      /** `Problem.seen`: the member says this is their server. Any other key is refused then. */
       readonly accept?: string;
     };
     out: null;
@@ -133,10 +132,15 @@ export interface Calls {
    * this call.
    */
   'files.names': { in: { readonly box: string; readonly dir: string }; out: FileNames };
-  /** One file of text, up to `MAX_FILE_BYTES`. `stamp` stands for what was in it. */
+  /**
+   * One file of text, up to `MAX_FILE_BYTES`. `stamp` stands for what was in it. Of a larger one
+   * `near` asks for so much of it around that line, from 1, or for its end: then `part` says which
+   * that is, and the stamp is of that alone: nothing is saved with it. Without `near` (an older relay
+   * drops it) and beyond `MAX_LOOK_BYTES` it is refused with `too_big`.
+   */
   'files.read': {
-    in: { readonly box: string; readonly path: string };
-    out: { readonly text: string; readonly stamp: string };
+    in: TextWanted;
+    out: { readonly text: string; readonly stamp: string; readonly part?: TextPart };
   };
   /**
    * A part of a file as it is, for what is no text: at most `MAX_PART_BYTES`, and nothing beyond
@@ -461,6 +465,8 @@ export const UPLOAD_PART_BYTES = 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 /** Of a file that is shown and saved here. */
 export const MAX_FILE_BYTES = 256 * 1024;
+/** What `files.read` gives for a file with nothing in it: one that `files.make` has just made. */
+export const EMPTY_STAMP = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 /** Of `files.bytes`: one part, and how far into a file a page can look. */
 export const MAX_PART_BYTES = 256 * 1024;
 export const MAX_LOOK_BYTES = 4 * 1024 ** 3;

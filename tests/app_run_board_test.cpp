@@ -62,6 +62,13 @@ struct Rig {
         tool("main", "bash", R"({"command":")" + std::string{command} + "\"}", std::move(text));
     }
 
+    void queued(int number) {
+        tool("main",
+             "pr_write",
+             R"({"action":"merge"})",
+             std::format("PR #{} queued to merge (state OPEN) at head abc", number));
+    }
+
     void merged(int number) {
         tool("main",
              "pr_write",
@@ -111,7 +118,7 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* build  ship  ");
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
     CHECK(r.stages() == "plan+ merged* build  ship  ");
-    r.bash("gh pr merge 1 --squash", "exit=0 (9 ms)"); // asked for, and maybe queued
+    r.queued(1);
     CHECK(r.stages() == "plan+ merged* build  ship  ");
     r.merged(1);
     CHECK(r.stages() == "plan+ merged+ build  ship  ");
@@ -168,9 +175,9 @@ TEST_CASE("app board: a PR that GitHub merges later is merged once a look says s
     Rig r;
     r.board.begin("g", "feature", {});
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
-    r.bash("gh pr merge 7 --auto --squash", "exit=0 (9 ms)");
+    r.queued(7);
     CHECK(r.board.view({}, std::nullopt).prs_merged == 0);
-    CHECK(r.board.report("done", {}).prs.at(0).state == "asked to merge");
+    CHECK(r.board.report("done", {}).prs.at(0).state == "open");
     r.tool("main",
            "pr",
            R"({"pr":7})",
@@ -187,22 +194,22 @@ TEST_CASE("app board: a PR closed without a merge is not open", "[app]") {
                    {{.number = 4, .state = "open"},
                     {.number = 5, .state = "merged"},
                     {.number = 6, .state = "closed"},
-                    {.number = 7, .state = "asked to merge"}});
+                    {.number = 7, .state = "asked to merge"}}); // by an earlier lol
     r.board.begin("g", "feature", {});
     CHECK(r.board.prs_open() == 2);
     CHECK(r.board.view({}, std::nullopt).prs_opened == 4); // `PRs 1/4`: all of the run's
 }
 
-TEST_CASE("app board: a merge that a line hides is listed, never missed", "[app]") {
+TEST_CASE("app board: a PR that a line hides is listed, never missed", "[app]") {
     using Rows = std::vector<std::string>;
     Rig r;
     r.board.begin("g", "", {});
-    r.bash("gh pr merge $PR --squash", "exit=0 (9 ms)");
-    r.bash("gh pr merge 7 --squash | cat", "exit=0 (9 ms)");
+    r.bash("u=$(gh pr create --fill)", "exit=0 (9 ms)");
+    r.bash("gh pr create --fill > url; cat log", "exit=0 (9 ms)");
     const auto report = r.board.report("done", {});
     CHECK(report.prs.empty());
-    CHECK(report.unknown == Rows{"which PR was asked to merge: gh pr merge $PR --squash",
-                                 "whether #7 was merged: gh pr merge 7 --squash | cat"});
+    CHECK(report.unknown == Rows{"which PR was opened: u=$(gh pr create --fill)",
+                                 "whether a PR was opened: gh pr create --fill > url; cat log"});
 }
 
 TEST_CASE("app board: a PR of another repo is told with its repo", "[app]") {
@@ -210,7 +217,8 @@ TEST_CASE("app board: a PR of another repo is told with its repo", "[app]") {
     r.board.begin("g", "", {});
     r.bash("gh pr create --fill -R team/other",
            "exit=0 (9 ms)\nhttps://github.com/team/other/pull/9");
-    r.bash("gh pr merge https://github.com/team/lib/pull/3 -s", "exit=0 (9 ms)");
+    r.bash("cd /elsewhere && gh pr create --fill",
+           "exit=0 (9 ms)\nhttps://github.com/team/lib/pull/3");
     const auto prs = r.board.report("done", {}).prs;
     REQUIRE(prs.size() == 2);
     CHECK(prs[0].repo == "team/other");
@@ -218,7 +226,7 @@ TEST_CASE("app board: a PR of another repo is told with its repo", "[app]") {
     CHECK(prs[0].state == "open");
     CHECK(prs[1].repo == "team/lib");
     CHECK(prs[1].number == 3);
-    CHECK(prs[1].state == "asked to merge");
+    CHECK(prs[1].state == "open");
 }
 
 TEST_CASE("app board: pace, ETA and the projected cost come from finished items", "[app]") {
@@ -548,6 +556,10 @@ TEST_CASE("app board: parked agents wait until the fuel is back", "[app]") {
     r.board.on_park({.until = std::chrono::system_clock::now() + 1h, .model = "m"});
     CHECK_FALSE(r.board.view({}, std::nullopt).resumes_at.empty());
     CHECK(r.board.rows()[0].state == ui::AgentState::waiting);
+    // The user topped up and wrote: a run at work again said "resumes 16:40" until that time.
+    r.board.on_unpark();
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    CHECK(r.board.rows()[0].state == ui::AgentState::working);
 }
 
 TEST_CASE("app board: each agent waits for its own model, and the line for none that nobody asks",

@@ -8,12 +8,12 @@ import { Button } from '../../parts/button';
 import { useT } from '../../parts/text';
 import { Trouble } from '../../parts/trouble';
 import { useDeck } from '../../store/context';
-import { problemOf } from '../../store/error';
 import { draftOf, unsavedOn } from '../drafts';
 import styles from '../edit/file.module.scss';
 import { FileHead } from '../edit/file-head';
 import { FileView, type FileViewProps } from '../file-view';
-import { loadLook } from './load';
+import { windowKey } from '../window-keys';
+import { loadLook, readerOn, unloaded } from './load';
 import { lookOf } from './looks';
 import { isRead, keepRead, type Way, Ways } from './ways';
 
@@ -33,6 +33,8 @@ export function FilePane(props: FilePaneProps): JSX.Element {
   );
   /** Of one that is drawn by its name: whether it was text is asked once. */
   const [isAsked, setIsAsked] = createSignal(look?.isText !== false);
+  /** In the words of the relay, where it gives no text of this size. */
+  const [tooLarge, setTooLarge] = createSignal<string>();
   /** What there is to be rendered is still to be written. */
   const [isEmpty, setIsEmpty] = createSignal(false);
   /** Good until somebody goes to a line of the same file, or to its changes. */
@@ -48,6 +50,14 @@ export function FilePane(props: FilePaneProps): JSX.Element {
     flush();
     // The switch may have gone with what it was in, and the keys with it.
     place?.querySelector<HTMLElement>('[data-file]')?.focus({ preventScroll: true });
+  };
+  /** Somebody saves while it is drawn: what they typed is saved where one sees what becomes of it. */
+  let isToSave = false;
+  const saveText = (): void => {
+    isToSave = true;
+    setChosen({ to: props.to, isChange: props.isChange, way: 'text' });
+    flush();
+    isToSave = false;
   };
   const isGone = (): boolean => props.change?.state === 'gone' && draftOf(box, path) === undefined;
   const way = createMemo((): Way => {
@@ -78,6 +88,8 @@ export function FilePane(props: FilePaneProps): JSX.Element {
           onWay={is() === 'both' ? choose : undefined}
           onText={isAsked() ? undefined : onText}
           onEmpty={() => setIsEmpty(true)}
+          onSave={saveText}
+          tooLarge={tooLarge()}
         />
       }
     >
@@ -97,7 +109,11 @@ export function FilePane(props: FilePaneProps): JSX.Element {
         way={way() === 'changes' ? 'changes' : 'text'}
         onWay={choose}
         isDrawn={is() === 'both'}
-        onNoText={() => setIs('drawn')}
+        isToSave={isToSave}
+        onNoText={({ code, message }) => {
+          setTooLarge(code === 'too_big' ? message : undefined);
+          setIs('drawn');
+        }}
       />
     </Show>
   );
@@ -112,10 +128,14 @@ function Drawn(props: {
   readonly onText: (() => void) | undefined;
   /** There is nothing in it. */
   readonly onEmpty: () => void;
+  /** Ctrl+S, while its text has something that is not saved. */
+  readonly onSave: () => void;
+  /** Why it is not shown as the text that it may well be. */
+  readonly tooLarge: string | undefined;
 }): JSX.Element {
   const t = useT();
-  const deck = useDeck();
   const { box, path } = untrack(() => ({ box: props.pane.box, path: props.pane.path }));
+  const read = readerOn(useDeck(), box);
   const [why, setWhy] = createSignal<Problem>();
   let root!: HTMLElement;
   let tools!: HTMLElement;
@@ -131,22 +151,18 @@ function Drawn(props: {
         path,
         tools,
         read: async (of, part) => {
-          try {
-            const got = await deck.call(box, 'files.bytes', { box, path: of, ...part });
-            if (of === path && got.size === 0) props.onEmpty();
-            return got;
-          } catch (error) {
-            return { why: problemOf(error) };
-          }
+          const got = await read(of, part);
+          if (of === path && 'size' in got && got.size === 0) props.onEmpty();
+          return got;
         },
         go: (to, line) => props.pane.onGo?.(to, line),
         onText: props.onText,
+        tooLarge: props.tooLarge,
         // The keys wait here meanwhile, unless somebody has taken them elsewhere.
         focus: document.activeElement === root,
       });
     } catch {
-      const [message, fix] = [t('deck.unloaded.title'), t('deck.unloaded.words')];
-      if (!closed) setWhy({ code: 'unloaded', message, fix });
+      if (!closed) setWhy(unloaded(t));
     }
   };
   onSettled(() => {
@@ -167,6 +183,11 @@ function Drawn(props: {
     <section
       ref={(element) => {
         root = element;
+        element.addEventListener('keydown', (event) => {
+          if (windowKey(event) !== 'save' || draftOf(box, path) === undefined) return;
+          event.preventDefault();
+          props.onSave();
+        });
       }}
       class={styles.file}
       aria-label={path}

@@ -361,3 +361,50 @@ describeStage(
   },
   { globals: card.globals },
 );
+
+const slow = browser();
+const came = Promise.withResolvers<void>();
+describeStage(
+  'terminal',
+  (it) => {
+    /** The keys are in a sheet over the terminal, once its file is there. */
+    const cover = async (): Promise<Element> => {
+      it.stage().nav.open({ name: 'keys' });
+      await it.until(() => it.page().find('dialog') !== null);
+      const dialog = it.page().find('dialog') as unknown as HTMLElement;
+      dialog.focus();
+      return dialog;
+    };
+
+    test('what lay over a terminal that is still coming leaves it the keys', async () => {
+      // As after a reload: a browser gives none to what lies under an open window.
+      const field = () => it.page().find('[data-state] textarea');
+      await it.until(() => field() !== null);
+      await cover();
+      it.stage().nav.close();
+      await it.until(() => document.activeElement === (field() as unknown));
+      came.resolve();
+      await it.until(() => slow.fake.terminals.length === 1 && field() === null);
+    });
+
+    test('an Escape that Chrome only reports gives the terminal the keys at once', async () => {
+      // The first key after a load: no page may refuse it, and `close` comes some letters later.
+      const given = () => slow.fake.terminals[0]?.focused ?? 0;
+      const dialog = await cover();
+      const before = given();
+      it.page().fire(dialog as never, 'cancel', { cancelable: false });
+      await it.settle();
+      expect(it.stage().nav.sheet()).toBeUndefined();
+      expect(given()).toBeGreaterThan(before);
+    });
+  },
+  {
+    globals: {
+      ...slow.globals,
+      lolXterm: async () => {
+        await came.promise;
+        return slow.fake.module;
+      },
+    },
+  },
+);

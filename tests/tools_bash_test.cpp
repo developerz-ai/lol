@@ -290,6 +290,39 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     CHECK(slurp(h.dir, "run.log") == "one\n"); // the row was a line of the user's file
 }
 
+TEST_CASE("bash: what may be a check that lol does not know says how it ended, too",
+          "[tools][bash]") {
+    // `dart test | tail -1` was red and read as `exit=0`, without a word: no list knows every
+    // runner, and agents pipe into tail all the time.
+    lol::test::ToolHarness h;
+    std::filesystem::permissions(
+        put(h.dir, "zspec", "#!/bin/sh\necho one\necho 1 failed\nexit ${1:-3}\n"),
+        std::filesystem::perms::owner_all);
+    const auto said = [&h](std::string c) {
+        const auto r = h.call(bash_tool(), cmd(std::move(c)));
+        const auto at = r.content.rfind("[exit codes");
+        return at == r.content.npos ? std::string("nothing") : r.content.substr(at);
+    };
+    CHECK(said("./zspec | tail -1") == "[exit codes of the pipe: 3 0]");
+    CHECK(said("./zspec 2>&1 | grep -i fail") == "[exit codes of the pipe: 3 0]");
+    CHECK(said("{ ./zspec; } 2>&1 | tail -1") == "[exit codes of the pipe: 3 0]");
+    CHECK(said("./zspec > out.txt; tail -3 out.txt") == "[exit codes: zspec 3; tail 0]");
+    CHECK(said("./zspec 0 | tail -1; git --version") == "[exit codes: zspec 0 | tail 0; git 0]");
+    CHECK(said("X=1 timeout 9 ./zspec || echo red") == "[exit codes: zspec 3 || echo 0]");
+    // Nothing that only looks, moves or talks; and nothing is hidden where the line's code tells.
+    for (const auto* const quiet : {"ls | tail -1",
+                                    "cat zspec | grep one | wc -l",
+                                    "cd . && git --version | head -1",
+                                    "echo a > b; cat b",
+                                    "./zspec",
+                                    "cd . && ./zspec",
+                                    "./zspec --help | head -1",
+                                    "for i in 1 2; do echo $i; done | tail -1"}) {
+        CAPTURE(quiet);
+        CHECK(said(quiet) == "nothing");
+    }
+}
+
 TEST_CASE("bash: a line runs as written beside the row of its codes", "[tools][bash]") {
     // `mkdir -p build && cd $_` went to a directory named 0, and a `readonly i` printed an error at
     // every command behind it.
@@ -2647,7 +2680,12 @@ TEST_CASE("heavy: the test runners of other languages, and a repo's own, are see
                               "perl -w -I lib t/../test/run.pl",
                               "php -d memory_limit=1G vendor/bin/phpunit",
                               "php -c php.ini artisan test",
-                              "coverage run --source src -m pytest"}) {
+                              "coverage run --source src -m pytest",
+                              "dart test",
+                              "rebar3 eunit",
+                              "rebar3 ct",
+                              "busted",
+                              "robot --outputdir out tests"}) {
         INFO(suite);
         CHECK(weigh(suite, {}) == Weight::heavy);
     }
@@ -2656,6 +2694,11 @@ TEST_CASE("heavy: the test runners of other languages, and a repo's own, are see
                             "python3 tests/test_api.py",
                             "ruby -Itest test/user_test.rb",
                             "rails test test/models/user_test.rb",
+                            "dart test test/user_test.dart",
+                            "robot tests/login.robot",
+                            "newman run api.json",
+                            "hurl --test api.hurl",
+                            "k6 run load.js",
                             "python3 -m unittest tests.test_api"}) {
         INFO(one);
         CHECK(weigh(one, {}) == Weight::small);
@@ -2673,7 +2716,10 @@ TEST_CASE("heavy: what only has the name of a suite near it is none", "[tools][b
                               "bash -n test.sh",       "./deploy.sh build-7",
                               "just --list",           "rake -T",
                               "rake db:migrate",       "rails server",
-                              "php artisan migrate",   "composer install"}) {
+                              "php artisan migrate",   "composer install",
+                              "dart run app",          "rebar3 shell",
+                              "hurl api.hurl",         "k6 inspect load.js",
+                              "newman --help"}) {
         INFO(light);
         CHECK(weigh(light, {}) == Weight::light);
     }

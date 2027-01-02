@@ -127,6 +127,7 @@ public:
     void on_restart(std::string_view agent) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(const provider::Park& park) override;
+    void on_unpark() override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;

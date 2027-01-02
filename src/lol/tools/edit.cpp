@@ -8,6 +8,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/charset.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/index_git.hpp"
@@ -30,6 +31,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -147,6 +149,7 @@ struct Spec {
     std::string old;
     std::string replacement;
     bool all = false;
+    bool foreign = false; // `old` has a character the file's encoding lacks, and is UTF-8 still
 };
 
 std::expected<std::vector<Spec>, std::string> specs_of(const Args& args) {
@@ -165,6 +168,60 @@ std::expected<std::vector<Spec>, std::string> specs_of(const Args& args) {
         return std::unexpected(std::string("edits is empty"));
     }
     return out;
+}
+
+// Why `text`, the `new` of an edit, does not go into the file at `path`.
+std::string
+does_not_fit(std::string_view text, const std::filesystem::path& path, Charset charset) {
+    const auto character = not_in_charset(text, charset);
+    if (character == "\uFFFD") { // how a byte that is no character is shown
+        return std::format(
+            "\uFFFD in new stands for a byte of {}, which is no UTF-8; leave what it "
+            "stands in out of old and new. Nothing was changed",
+            path.string());
+    }
+    return std::format(
+        "new has {}, and {} is no UTF-8 but {}: written there, it would be valid in "
+        "neither. Nothing was changed. Write it in ASCII, or convert the file first: "
+        "`iconv -f <its encoding> -t UTF-8`",
+        character,
+        path.string(),
+        to_string(charset));
+}
+
+// `specs` with their text as the file at `path` has it. What was written that way goes into
+// `notes`.
+std::expected<std::vector<Spec>, std::string> as_in_file(std::vector<Spec> specs,
+                                                         Charset charset,
+                                                         const std::filesystem::path& path,
+                                                         std::vector<std::string>& notes) {
+    bool changed = false;
+    for (std::size_t i = 0; i < specs.size() && charset != Charset::utf8; ++i) {
+        auto& s = specs[i];
+        auto with = in_charset(s.replacement, charset);
+        if (!with) {
+            return std::unexpected(
+                std::format("edit {}: {}", i + 1, does_not_fit(s.replacement, path, charset)));
+        }
+        changed = changed || *with != s.replacement;
+        s.replacement = std::move(*with);
+        if (auto old = in_charset(s.old, charset)) {
+            s.old = std::move(*old);
+        } else {
+            s.foreign = true;
+        }
+    }
+    if (changed) {
+        notes.push_back(std::format("the file is {}, and new went in as that", to_string(charset)));
+    }
+    return specs;
+}
+
+// Whether an edit has more than ASCII in it: only then does the encoding of the file matter.
+bool past_ascii(std::span<const Spec> specs) {
+    return std::ranges::any_of(specs, [](const Spec& s) {
+        return !search::is_ascii(s.old) || !search::is_ascii(s.replacement);
+    });
 }
 
 // What the agent knows of the bytes an edit is planned on.
@@ -210,15 +267,34 @@ struct Located {
     std::string note{};           // how it was read, when not as it was sent
 };
 
+// A character that the file's encoding lacks is not in the file: an `old` with one may stand for
+// ASCII (its curly quotes for straight ones), and never for the bytes that UTF-8 has for it, which
+// are other characters there.
+void drop_raw(std::optional<edit::Match>& match, std::string_view text, bool foreign) {
+    if (match && foreign) {
+        std::erase_if(match->spans, [text](const edit::Span& at) {
+            return !search::is_ascii(text.substr(at.begin, at.end - at.begin));
+        });
+        if (match->spans.empty()) {
+            match.reset();
+        }
+    }
+}
+
 std::expected<Located, std::string>
 locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubber* keys) {
-    Located out{.match = edit::find(text, s.old), .old = s.old, .replacement = s.replacement};
+    const auto find = [&](std::string_view old) {
+        auto match = edit::find(text, old);
+        drop_raw(match, text, s.foreign);
+        return match;
+    };
+    Located out{.match = find(s.old), .old = s.old, .replacement = s.replacement};
     if (out.match) {
         return out;
     }
     // Some models send XML-escaped arguments (&lt; &#10;): retry unescaped.
     if (auto unescaped = edit::xml_unescape(s.old)) {
-        if (auto match = edit::find(text, *unescaped)) {
+        if (auto match = find(*unescaped)) {
             return Located{.match = std::move(match),
                            .old = std::move(*unescaped),
                            .replacement = edit::xml_unescape(s.replacement).value_or(s.replacement),
@@ -231,7 +307,12 @@ locate(std::string_view text, const Spec& s, std::size_t n, const config::Scrubb
         return std::unexpected(std::format("edit {}: {}", n, found.error()));
     }
     if (std::optional<edit::Unnumbered>& bare = *found) {
-        return Located{.match = std::move(bare->match),
+        std::optional match(std::move(bare->match));
+        drop_raw(match, text, s.foreign);
+        if (!match) {
+            return out;
+        }
+        return Located{.match = std::move(match),
                        .old = std::move(bare->old),
                        .replacement = std::move(bare->replacement),
                        .from_line_start = true,
@@ -489,7 +570,9 @@ std::vector<Fold> fold_into_earlier(std::string_view text,
     std::vector<Fold> folds(specs.size());
     for (std::size_t i = 1; i < specs.size(); ++i) {
         const auto& old = specs[i].old;
-        if (old.empty() || simd::find_literal(text, old) != simd::kNpos) {
+        // What an earlier one writes is in the file's encoding by now: one it lacks is not in
+        // there.
+        if (old.empty() || specs[i].foreign || simd::find_literal(text, old) != simd::kNpos) {
             continue;
         }
         const auto earlier = specs.first(i);
@@ -714,6 +797,22 @@ std::expected<BigText, std::string> open_big(const std::filesystem::path& path,
                    .basis = basis_of(path, seen, hash)};
 }
 
+std::expected<Charset, std::string> charset_of(const MappedFile& file) {
+    CharsetScan scan;
+    const auto read = file.scan(
+        0, file.size(), [&scan](std::string_view window, std::uint64_t) { scan.feed(window); });
+    if (!read) {
+        return std::unexpected(read.error());
+    }
+    return scan.result();
+}
+
+Charset charset_of(std::string_view bytes) {
+    CharsetScan scan;
+    scan.feed(bytes);
+    return scan.result();
+}
+
 // The replacement of one regex match, given its groups (0: the whole match): `$N` and `${N}` a
 // group the regex has, `$&` the whole match, `$$` one `$`; every other byte as written, so `\d` and
 // `$5` of a regex with fewer groups stay the text the model typed (code is full of them). `with`
@@ -922,7 +1021,6 @@ EditDone dry_result(std::size_t edits, std::size_t added, std::size_t removed) {
 // through the mapping and written as splices.
 std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
     const auto& path = job.path;
-    const auto& specs = job.specs;
     auto big = open_big(path, job.seen);
     if (!big) {
         return std::unexpected(big.error());
@@ -932,6 +1030,16 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
             std::format("{} is binary; edit works on text files", path.string()));
     }
     const auto& file = big->file;
+    const auto charset = past_ascii(job.specs) ? charset_of(file) : Charset::utf8;
+    if (!charset) {
+        return std::unexpected(charset.error());
+    }
+    std::vector<std::string> told;
+    const auto fitted = as_in_file(job.specs, *charset, path, told);
+    if (!fitted) {
+        return std::unexpected(fitted.error());
+    }
+    const auto& specs = *fitted;
     std::deque<std::string> owned; // what the splices point into
     std::vector<Tagged> tagged;
     std::size_t added = 0;
@@ -952,7 +1060,9 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
         const auto& old = owned.emplace_back(edit::with_endings(s.old, big->crlf));
         const auto& with = owned.emplace_back(edit::with_endings(s.replacement, big->crlf));
         std::vector<std::uint64_t> hits;
-        if (s.all && big->basis.known) {
+        if (s.foreign) {
+            // its bytes are other characters there
+        } else if (s.all && big->basis.known) {
             auto all = literal_hits(file, old);
             if (!all) {
                 return std::unexpected(all.error());
@@ -1031,6 +1141,9 @@ std::expected<EditDone, std::string> edit_mapped(const EditJob& job) {
     }
     if (splices->empty()) {
         return std::unexpected(std::string(kAllNoOps));
+    }
+    for (const auto& note : told) {
+        notes += "\n" + note;
     }
     if (job.dry) {
         auto done = dry_result(splices->size(), added, removed);
@@ -1113,7 +1226,12 @@ edit_one(PathLocks& locks, const EditJob& job, const std::stop_token& stop) {
     const auto basis = basis_of(path, job.seen, job.seen ? hash_bytes(bytes) : 0);
     const edit::Normalized norm(bytes);
     std::vector<std::string> notes;
-    auto planned = plan(norm, bytes, job.specs, basis, among(job), job.keys, notes);
+    const auto specs = as_in_file(
+        job.specs, past_ascii(job.specs) ? charset_of(bytes) : Charset::utf8, path, notes);
+    if (!specs) {
+        return std::unexpected(specs.error());
+    }
+    auto planned = plan(norm, bytes, *specs, basis, among(job), job.keys, notes);
     if (!planned) {
         return std::unexpected(std::move(planned.error())); // the call named the file
     }
@@ -1181,6 +1299,7 @@ struct Rule {
     std::optional<search::Alphabet> alphabet{};
     boost::regex narrow_re = boost::regex();
     bool refers_back = false; // then the characters of the file need bytes of their own too
+    bool foreign = false;     // a literal `old` the file's encoding lacks: Spec::foreign
 };
 
 // `.` stops at a line end, as in grep and sed: `from .*;` must not run on to the last `;` of the
@@ -1431,6 +1550,9 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
             }
             continue;
         }
+        if (r.foreign) {
+            continue;
+        }
         const auto& old = owned.emplace_back(edit::with_endings(r.old, crlf));
         const auto& with = owned.emplace_back(edit::with_endings(r.with, crlf));
         mark = config::mark_in(with);
@@ -1497,6 +1619,7 @@ struct FilePlan {
     FileStamp stamp{};
     bool binary = false;
     bool too_big = false; // over kInMemoryEditBytes, and a rule is a regex
+    std::string unfit{};  // why the `new` of a rule that matches does not go in: then no splices
     bool whole = false;   // FileState::Seen::whole after the replace
     std::size_t added = 0;
     std::size_t removed = 0;
@@ -1507,8 +1630,51 @@ struct FilePlan {
     }
 };
 
-// Every match of every rule in one file; `per_rule` counts them across the files. nullopt: the
-// file is gone.
+// The rules as a file that is no UTF-8 has their text.
+struct FileRules {
+    std::vector<Rule> own{};
+    std::vector<std::size_t> unfit{}; // those whose `new` has a character it has not
+};
+
+bool past_ascii(std::span<const Rule> rules) {
+    return std::ranges::any_of(rules, [](const Rule& r) {
+        return !search::is_ascii(r.with) || (!r.re && !search::is_ascii(r.old));
+    });
+}
+
+FileRules as_in_file(std::span<const Rule> rules, Charset charset) {
+    FileRules out{.own = {rules.begin(), rules.end()}};
+    for (std::size_t i = 0; i < out.own.size(); ++i) {
+        auto& r = out.own[i];
+        if (auto with = in_charset(r.with, charset)) {
+            r.with = std::move(*with);
+        } else {
+            out.unfit.push_back(i);
+        }
+        if (auto old = r.re ? std::nullopt : in_charset(r.old, charset)) {
+            r.old = std::move(*old);
+        } else {
+            r.foreign = !r.re;
+        }
+    }
+    return out;
+}
+
+// Why the file at `path` takes no rule of `rules` that is in `unfit` and matches (`met`, by rule).
+std::string why_unfit(std::span<const Rule> rules,
+                      std::span<const std::size_t> unfit,
+                      std::span<const std::size_t> met,
+                      const std::filesystem::path& path,
+                      Charset charset) {
+    for (const auto i : unfit) {
+        if (met[i] > 0) {
+            return std::format("edit {}: {}", i + 1, does_not_fit(rules[i].with, path, charset));
+        }
+    }
+    return {};
+}
+
+// Every match of every rule in one file, counted in `per_rule`. nullopt: the file is gone.
 std::expected<std::optional<FilePlan>, std::string>
 plan_file(const std::filesystem::path& f,
           const std::optional<FileState::Seen>& seen,
@@ -1537,8 +1703,25 @@ plan_file(const std::filesystem::path& f,
         const auto start = conventions.bom ? kUtf8Bom.size() : 0;
         const auto text = std::string_view(p.bytes).substr(start);
         Keys file_keys(text, keys, kKeysAhead);
-        auto splices = matches_in(
-            text, rules, conventions.crlf, file_keys, p.owned, per_rule, p.added, p.removed);
+        const auto charset = past_ascii(rules) ? charset_of(p.bytes) : Charset::utf8;
+        FileRules fitted;
+        if (charset != Charset::utf8) {
+            fitted = as_in_file(rules, charset);
+        }
+        auto splices =
+            matches_in(text,
+                       charset == Charset::utf8 ? rules : std::span<const Rule>(fitted.own),
+                       conventions.crlf,
+                       file_keys,
+                       p.owned,
+                       per_rule,
+                       p.added,
+                       p.removed);
+        // First: nothing goes into such a file, so nothing of it can be in the way of the others.
+        p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, charset);
+        if (!p.unfit.empty()) {
+            return p;
+        }
         if (!splices) {
             return std::unexpected(std::format("{}: {}", f.string(), splices.error()));
         }
@@ -1563,11 +1746,19 @@ plan_file(const std::filesystem::path& f,
     if (p.binary) {
         return p;
     }
+    const auto charset = past_ascii(rules) ? charset_of(big->file) : Charset::utf8;
+    if (!charset) {
+        return std::unexpected(charset.error());
+    }
+    const auto fitted = as_in_file(rules, *charset);
     std::vector<Tagged> found;
     Keys file_keys(big->file, keys, kKeysAhead);
     for (std::size_t i = 0; i < rules.size(); ++i) {
-        const auto& old = p.owned.emplace_back(edit::with_endings(rules[i].old, big->crlf));
-        const auto& with = p.owned.emplace_back(edit::with_endings(rules[i].with, big->crlf));
+        if (fitted.own[i].foreign) {
+            continue;
+        }
+        const auto& old = p.owned.emplace_back(edit::with_endings(fitted.own[i].old, big->crlf));
+        const auto& with = p.owned.emplace_back(edit::with_endings(fitted.own[i].with, big->crlf));
         auto hits = literal_hits(big->file, old);
         if (!hits) {
             return std::unexpected(hits.error());
@@ -1586,6 +1777,10 @@ plan_file(const std::filesystem::path& f,
         }
         p.removed += hits->size() * edit::count_lines(rules[i].old);
         p.added += hits->size() * edit::count_lines(rules[i].with);
+    }
+    p.unfit = why_unfit(rules, fitted.unfit, per_rule, f, *charset);
+    if (!p.unfit.empty()) {
+        return p;
     }
     auto in_order = ordered(std::move(found));
     if (!in_order) {
@@ -1650,8 +1845,8 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
             return std::unexpected(std::string("cancelled; no file was changed"));
         }
         const bool writable = f.refused.empty();
-        auto planned =
-            plan_file(f.path, f.seen, job.rules, job.keys, writable ? per_rule : skipped);
+        std::vector<std::size_t> met(job.rules.size());
+        auto planned = plan_file(f.path, f.seen, job.rules, job.keys, met);
         if (!planned && !writable) { // what stops a write there stops nothing
             left_out.add("left out: " + f.refused);
             continue;
@@ -1671,6 +1866,11 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
             ++binary;
             continue;
         }
+        if (!p.unfit.empty() && writable && !job.globbed) {
+            return std::unexpected(p.unfit);
+        }
+        auto& counts = writable && p.unfit.empty() ? per_rule : skipped;
+        std::ranges::transform(counts, met, counts.begin(), std::plus{});
         if (p.too_big) {
             auto why = std::format("{} is over {} MiB: a regex replace works on files up to that "
                                    "size; use a literal old for it",
@@ -1682,11 +1882,14 @@ replace_files(PathLocks& locks, const ReplaceJob& job, const std::stop_token& st
             left_out.add("left out, not searched: " + why);
             continue;
         }
-        if (p.splices.empty()) {
+        if (p.splices.empty() && p.unfit.empty()) {
             continue;
         }
-        if (!writable) {
-            left_out.add(std::format("left out, {} matches: {}", p.splices.size(), f.refused));
+        if (const auto& why = writable ? p.unfit : f.refused; !why.empty()) {
+            const auto matches = p.unfit.empty()
+                                     ? p.splices.size()
+                                     : std::accumulate(met.begin(), met.end(), std::size_t{0});
+            left_out.add(std::format("left out, {} matches: {}", matches, why));
             continue;
         }
         if (!job.dry) {

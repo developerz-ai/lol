@@ -6,18 +6,29 @@ import { iconArrowUp } from '@ultimat3/ui/icons/arrow-up';
 import { iconPaperclip } from '@ultimat3/ui/icons/paperclip';
 import { iconSquare } from '@ultimat3/ui/icons/square';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createMemo, createSignal, createUniqueId, For, Show } from 'solid-js';
-import { IconButton } from '../parts/button';
+import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from 'solid-js';
+import { Button, IconButton } from '../parts/button';
 import { percent } from '../parts/format';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import { useDeck } from '../store/context';
 import { useActions } from './actions';
-import { type As, lineOf, readDraft, situationOf, usualAs, withPath, writeDraft } from './compose';
+import {
+  type As,
+  type Draft,
+  lineOf,
+  readDraft,
+  situationOf,
+  together,
+  usualAs,
+  withPath,
+  writeDraft,
+} from './compose';
 import styles from './composer.module.scss';
 import { useSession } from './feed-context';
 import { OfferList, offerId } from './offer-list';
 import { type Model, meantBy, type Offer, offered, wantsModels } from './offers';
+import { fieldOf, onWay, sayOn } from './on-way';
 import { createUploads, type Upload } from './uploads';
 
 export interface ComposerHandle {
@@ -32,26 +43,30 @@ export interface ComposerProps {
   readonly onSend: (line: string) => Promise<void>;
 }
 
+const stored = (): Storage => localStorage;
+
 /** With a finger Enter is a new line and a button sends. */
 const byFinger = (): boolean => matchMedia('(pointer: coarse)').matches;
 
-const FileChip = (props: { readonly file: Upload; readonly onDrop: () => void }): JSX.Element => {
+/** What stands over the field, until it is put away. */
+const Chip = (props: {
+  readonly words: string;
+  readonly name: string;
+  readonly isBad?: boolean;
+  readonly children?: JSX.Element;
+  readonly onDrop: () => void;
+}): JSX.Element => {
   const t = useT();
-  const words = (): string => {
-    const { why, name, sent, size } = props.file;
-    if (why !== undefined) return `${name}: ${why.message}`;
-    const part = percent(t.locale, size === 0 ? 0 : (sent / size) * 100);
-    return t('session.compose.uploading', { name, percent: part });
-  };
   return (
-    <li class={[styles.file, { [styles.bad ?? '']: props.file.why !== undefined }] as string[]}>
-      <span class={styles.fileName} title={words()}>
-        {words()}
+    <li class={[styles.file, { [styles.bad ?? '']: props.isBad === true }] as string[]}>
+      <span class={styles.fileName} title={props.words}>
+        {props.words}
       </span>
+      {props.children}
       <IconButton
         small
         icon={iconX}
-        label={t('session.compose.cancel', { name: props.file.name })}
+        label={t('session.compose.cancel', { name: props.name })}
         onClick={() => props.onDrop()}
       />
     </li>
@@ -65,8 +80,14 @@ export function Composer(props: ComposerProps): JSX.Element {
   const actions = useActions();
   const { id, session } = useSession();
   const listId = createUniqueId();
-  const kept = readDraft(() => localStorage, id);
-  const [text, setText] = createSignal(kept.text);
+  const kept = readDraft(stored, id);
+  // What an earlier page has sent and had no answer to. Of a line of this one the answer comes yet.
+  const unsure = kept.sent.filter((line) => !onWay(id).includes(line));
+  const first = together([...unsure, kept.text]);
+  const [text, setText] = createSignal(first.text);
+  // Beside the signal, which is written later.
+  let unsaid = first.apart;
+  const [apart, setApart] = createSignal(unsaid);
   const [chosen, setChosen] = createSignal<As | undefined>(kept.as);
   const [at, setAt] = createSignal(0);
   const [shut, setShut] = createSignal(false);
@@ -80,7 +101,7 @@ export function Composer(props: ComposerProps): JSX.Element {
   const marked = (): Offer | undefined => offers()[Math.min(at(), offers().length - 1)];
 
   const keep = (next: string, nextAs: As | undefined): void =>
-    writeDraft(() => localStorage, id, { text: next, as: nextAs });
+    writeDraft(stored, id, { text: next, as: nextAs, sent: [...unsaid, ...onWay(id)] });
   const type = (next: string): void => {
     setText(next);
     setAt(0);
@@ -118,6 +139,44 @@ export function Composer(props: ComposerProps): JSX.Element {
     type(next);
   });
 
+  let isGone = false;
+  const typed = (): string => field?.value ?? '';
+  const leaveApart = (lines: readonly string[]): void => {
+    unsaid = lines;
+    setApart(lines);
+  };
+  /** Those that were refused go before what was typed since: that is the reader's. */
+  const ended = (refused: readonly string[]): void => {
+    // Of one who is gone: as it was left, maybe by another who was here after them.
+    const since: Draft = isGone ? readDraft(stored, id) : { text: typed(), as: chosen() };
+    if (isGone) unsaid = unsaid.filter((line) => since.sent?.includes(line));
+    if (refused.length === 0) {
+      // What is written since keeps what was chosen for it.
+      const next = since.text === '' ? undefined : since.as;
+      setChosen(next);
+      keep(since.text, next);
+      return;
+    }
+    const next = together([...refused, since.text]);
+    leaveApart([...unsaid, ...next.apart]);
+    type(next.text);
+    keep(next.text, since.as);
+  };
+  const leave = fieldOf(id, ended);
+  onCleanup(() => {
+    isGone = true;
+    leave();
+  });
+
+  const say = async (line: string): Promise<void> => {
+    const said = sayOn(id, line, () => props.onSend(line), ended);
+    keep(typed(), chosen());
+    await said.catch(toast.fail);
+  };
+  const drop = (line: string): void => {
+    leaveApart(unsaid.toSpliced(unsaid.indexOf(line), 1));
+    keep(typed(), chosen());
+  };
   const send = async (): Promise<void> => {
     const line = lineOf(field?.value ?? '', as(), situation());
     if (line === '' || uploads.busy()) return;
@@ -126,7 +185,6 @@ export function Composer(props: ComposerProps): JSX.Element {
       write(`${line} `);
       return;
     }
-    const before = text();
     type('');
     if (field !== undefined) field.value = '';
     if (meant === 'close') {
@@ -140,16 +198,7 @@ export function Composer(props: ComposerProps): JSX.Element {
       });
       return;
     }
-    try {
-      await props.onSend(line);
-      setChosen(undefined);
-      keep(field?.value ?? '', undefined);
-    } catch (error) {
-      toast.fail(error);
-      // What was typed since is the reader's: the refused line goes before it.
-      const since = field?.value ?? '';
-      type(since === '' ? before : `${before}\n${since}`);
-    }
+    await say(line);
   };
 
   const take = (offer: Offer | undefined): void => {
@@ -217,6 +266,12 @@ export function Composer(props: ComposerProps): JSX.Element {
     }
   };
 
+  const fileSays = ({ why, name, sent, size }: Upload): string => {
+    if (why !== undefined) return `${name}: ${why.message}`;
+    const part = percent(t.locale, size === 0 ? 0 : (sent / size) * 100);
+    return t('session.compose.uploading', { name, percent: part });
+  };
+
   props.ref({ write, add: (files) => uploads.add(files) });
 
   return (
@@ -225,10 +280,37 @@ export function Composer(props: ComposerProps): JSX.Element {
         <Show when={offers().length > 0}>
           <OfferList id={listId} offers={offers()} marked={marked()} onTake={take} />
         </Show>
-        <Show when={uploads.all().length > 0}>
+        <Show when={uploads.all().length + apart().length > 0}>
           <ul class={styles.files}>
+            <For each={apart()}>
+              {(line) => (
+                <Chip
+                  words={t('session.compose.unsure', { line })}
+                  name={line}
+                  onDrop={() => drop(line)}
+                >
+                  <Button
+                    small
+                    kind="quiet"
+                    onClick={() => {
+                      drop(line);
+                      void say(line);
+                    }}
+                  >
+                    {t('session.compose.sendAgain')}
+                  </Button>
+                </Chip>
+              )}
+            </For>
             <For each={uploads.all()} keyed={(file) => file.id}>
-              {(file) => <FileChip file={file()} onDrop={() => uploads.drop(file().id)} />}
+              {(file) => (
+                <Chip
+                  words={fileSays(file())}
+                  name={file().name}
+                  isBad={file().why !== undefined}
+                  onDrop={() => uploads.drop(file().id)}
+                />
+              )}
             </For>
           </ul>
         </Show>

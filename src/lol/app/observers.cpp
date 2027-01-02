@@ -94,6 +94,14 @@ void Fanout::on_text(std::string_view agent, std::string_view delta) {
     send_text(agent, ready);
 }
 
+void Fanout::on_lines_below(std::string_view text) {
+    finish_text("main"); // they come whole, under what it said
+    const auto shown = clean(ui::text::strip_ansi(text));
+    for (auto* s : sinks_) {
+        s->on_lines_below(shown);
+    }
+}
+
 void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
     finish_text(agent);
     auto shown = call;
@@ -168,6 +176,12 @@ void Fanout::on_park(const provider::Park& park) {
                                .accounts = clean(park.accounts)};
     for (auto* s : sinks_) {
         s->on_park(shown);
+    }
+}
+
+void Fanout::on_unpark() {
+    for (auto* s : sinks_) {
+        s->on_unpark();
     }
 }
 
@@ -347,6 +361,11 @@ void Ledger::on_park(const provider::Park& park) {
     if (parked_) {
         parked_(park);
     }
+}
+
+void Ledger::unpark() {
+    const std::scoped_lock lock(mutex_);
+    parked_until_.clear();
 }
 
 // The screen hears of it from the hub, which knows the screen; here it is counted for the run.

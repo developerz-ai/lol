@@ -36,9 +36,11 @@ It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and ne
 ## A usage limit
 A limit with a reset time parks the run until then:
 ```
-⏸ work.router/glm-5.4 is out of fuel until tomorrow 00:50 (1h00m): team plan. Goes on by itself
+⏸ work.router/glm-5.4 is out of fuel until tomorrow 00:50 (1h00m): team plan. Goes on by itself; a line you type asks again now
 ```
 It names the model and, behind a [router](providers.md#pool-your-subscriptions-and-keys) that says it, the account. Another account of the router may be free and still not help: it does not serve that model. If you would rather go on now with another one: Esc, `/model <name>`, then type a line.
+
+**You topped up, or the limit is gone for another reason?** Type any line, `go on` will do: lol asks the provider for real once more, and goes on if it may. If it is refused again, it waits until the time it is told then. By itself it asks nobody before the reset.
 
 An agent that works for the main one waits an hour at most. Is its model back later than that, the main agent is told which one is empty and until when, and gives the work to another.
 

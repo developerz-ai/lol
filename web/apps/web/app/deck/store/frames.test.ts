@@ -62,6 +62,16 @@ describe('one bad field', () => {
     expect(push({ t: 'box', box })).toEqual({ t: 'box', box });
   });
 
+  test('what a server shows that is new here comes through, and its kind of key is a known one', () => {
+    const why = { code: 'host_key_changed', message: 'New.', seen: 'SHA256:a', isFirst: true };
+    const box = aBox('b', { state: 'refused', why: { ...why, keyType: 'RSA' } });
+    expect(push({ t: 'box', box })).toEqual({ t: 'box', box });
+    // It is part of a line for a shell.
+    const wrong = { ...box, why: { ...why, keyType: 'RSA; reboot' } };
+    expect(push({ t: 'box', box: wrong })).toMatchObject({ box: { why } });
+    expect(JSON.stringify(push({ t: 'box', box: wrong }))).not.toContain('reboot');
+  });
+
   test('a number JSON can write and nobody can use is none', () => {
     const far = JSON.stringify({ t: 'vitals', box: 'b', vitals: VITALS }).replace(
       '"rx":1',
@@ -119,6 +129,12 @@ test('answers and refusals', () => {
   expect(answerTo('files.bytes', part)).toEqual(part);
   expect(answerTo('files.bytes', { ...part, path: '/b' })).toEqual({ ...part, path: '/b' });
   expect(answerTo('files.bytes', { ...part, path: 5 })).toEqual(part);
+  // Nor does it send a part of a text.
+  const read = { text: 'a', stamp: '1' };
+  const which = { line: 3, from: 10, to: 20, size: 400 };
+  expect(answerTo('files.read', read)).toEqual(read);
+  expect(answerTo('files.read', { ...read, part: which })).toEqual({ ...read, part: which });
+  expect(answerTo('files.read', { ...read, part: { line: 3 } })).toEqual(read);
   expect(answerTo('session.open', { from: 3, todo: [{ text: 'x', state: 'done' }] })).toEqual({
     from: 3,
     todo: [{ text: 'x', state: 'done' }],

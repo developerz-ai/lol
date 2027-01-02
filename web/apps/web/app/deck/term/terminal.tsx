@@ -317,7 +317,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
     >
       {el}
       <Show when={props.shown && props.focused && screen() === null && state().at === 'opening'}>
-        <EarlyKeys early={props.early} place={session} />
+        <EarlyKeys early={props.early} place={session} onKeys={props.onKeys} />
       </Show>
       <div role="status">
         <Switch>

@@ -14,6 +14,8 @@ export interface Stage {
   /** For whatever a viewer waits for before it begins something. */
   readonly still: Still;
   readonly t: LookTranslator;
+  /** As text it is too large for the relay, which says so in these words. */
+  readonly tooLarge?: string | undefined;
   /** 0.5 as `50%`. */
   readonly percent: (share: number) => string;
   /** How much of the file is there, while it loads. */

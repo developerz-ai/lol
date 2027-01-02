@@ -953,6 +953,18 @@ TEST_CASE("app checks: what lol does not know as a check is told when it ended t
     }
     CHECK(unknown_after({{"./accept", "exit=127 (3 ms)"}}).empty());
     CHECK(unknown_after({{"./accept | tee log", green}}).empty());
+    // Its output went somewhere: the bash tool's row has its end.
+    CHECK(unknown_after({{"./accept | tail -1", green + "\n[exit codes of the pipe: 3 0]"}}) ==
+          Names{"./accept | tail -1 (exit 3), which lol does not know as a check"});
+    CHECK(
+        unknown_after({{"./accept | tee log", green + "\n[exit codes of the pipe: 3 0]"}}).size() ==
+        1);
+    CHECK(unknown_after({{"./accept > out.txt; tail -3 out.txt",
+                          green + "\n[exit codes: accept 3; tail 0]"}}) == told);
+    CHECK(
+        unknown_after({{"./accept | tail -1", green + "\n[exit codes of the pipe: 0 0]"}}).empty());
+    CHECK(unknown_after({{"./accept | head -1", green + "\n[exit codes of the pipe: 141 0]"}})
+              .empty()); // head had enough of it
     CHECK(unknown_after({{"for i in 1 2; do ./accept; done", red}}).empty());
 
     // Neither the judge nor a PR's page has it, and a run that goes on remembers it.

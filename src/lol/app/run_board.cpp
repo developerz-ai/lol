@@ -731,7 +731,8 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     if (call.name == "pr_write") {
         for (const auto& act : pr_acts(call, result)) {
             if (const auto* title = call.args.if_contains("title");
-                act.did == PrAct::Did::opened && title != nullptr && title->is_string()) {
+                act.did == PrAct::Did::opened && act.dir.empty() && title != nullptr &&
+                title->is_string()) { // of another repo's its number says nothing here
                 run_.pr_titles[act.number] = title->get_string();
             }
         }
@@ -884,6 +885,11 @@ void RunBoard::on_compact(std::string_view agent, std::int64_t /*before*/, std::
 void RunBoard::on_park(const provider::Park& park) {
     const std::scoped_lock lock(mutex_);
     parked_.insert_or_assign(park.model, park.until);
+}
+
+void RunBoard::on_unpark() {
+    const std::scoped_lock lock(mutex_);
+    parked_.clear();
 }
 
 void RunBoard::on_wait(std::string_view provider,

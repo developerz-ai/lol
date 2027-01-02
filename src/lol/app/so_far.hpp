@@ -36,9 +36,10 @@ struct PastCheck {
 
 // A PR the run opened or merged in another repo than its own.
 struct OtherPr {
-    std::string repo; // `o/r`; a directory as the shell line named it, while nobody knows more
+    std::string repo; // `o/r`; of an earlier lol maybe a directory, as the shell line named it
     int number = 0;
-    std::string state{}; // open | asked to merge | merged | closed
+    // open | merged | closed; or `asked to merge`, by a shell line of an earlier lol.
+    std::string state{};
     std::string url{};
 
     bool operator==(const OtherPr&) const = default;

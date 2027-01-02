@@ -242,6 +242,10 @@ public:
 
     virtual void on_text(std::string_view /*agent*/, std::string_view /*delta*/) {}
 
+    // lol's own lines under main's text, each name in them as it is: who renders text as markdown
+    // marks those up first (ui::literal).
+    virtual void on_lines_below(std::string_view text) { on_text("main", text); }
+
     virtual void on_tool(std::string_view /*agent*/, const provider::ToolCall& /*call*/) {}
 
     virtual void on_tool_result(std::string_view /*agent*/,
@@ -269,9 +273,13 @@ public:
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
 
-    // Out of fuel: whoever asks this model waits. There is no end event; it is over once that time
-    // has passed or the run ended.
+    // Out of fuel: whoever asks this model waits. It is over once that time has passed, the run
+    // ended, or with on_unpark().
     virtual void on_park(const provider::Park& /*park*/) {}
+
+    // The user wrote, or picked a model: whoever waits for fuel asks again now, and who is refused
+    // once more says it in an on_park() of its own.
+    virtual void on_unpark() {}
 
     // The provider is down and the run waits for it, without an end: once per outage, however many
     // agents wait. `why`: "503", or what the connection said.

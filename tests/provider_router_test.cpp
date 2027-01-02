@@ -9,14 +9,20 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cstddef>
+#include <deque>
 #include <format>
+#include <functional>
 #include <optional>
 
 using namespace lol::provider;
@@ -87,6 +93,25 @@ struct World {
             {.clock = clock, .gauge = gauge, .catalog = catalog, .listener = &listener});
         REQUIRE(r.has_value());
         return std::move(*r);
+    }
+};
+
+// Time stands still: a sleep ends by an Esc alone.
+class StandingClock final : public Clock {
+public:
+    std::function<void()> on_sleep; // as each one starts
+
+    [[nodiscard]] SystemTime now() const override {
+        return must(parse_rfc3339("2026-12-14T12:00:00Z"));
+    }
+
+    boost::asio::awaitable<bool> sleep_for(milliseconds /*duration*/) override {
+        boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor,
+                                        std::chrono::hours{1});
+        boost::asio::post(timer.get_executor(), [this] { on_sleep(); });
+        boost::system::error_code ec;
+        co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        co_return !ec;
     }
 };
 
@@ -200,6 +225,161 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     CHECK(std::ranges::fold_left(w.clock.sleeps, milliseconds{0}, std::plus{}) ==
           std::chrono::hours{1});
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
+}
+
+TEST_CASE("router: a park ends when the user wants the model asked again, and a new refusal's time "
+          "counts",
+          "[provider][router]") {
+    // They had topped up two seconds after the 429, and lol would not ask for an hour.
+    World w;
+    StandingClock clock;
+    auto router = Router::create({{&w.first, "glm"}},
+                                 {.clock = clock, .gauge = w.gauge, .listener = &w.listener});
+    REQUIRE(router.has_value());
+    w.transport.push_fixture("router/429-usage-limit.http"); // resetAt 13:00
+    const auto first = must(parse_rfc3339("2026-12-14T13:00:00Z"));
+    const auto later = must(parse_rfc3339("2026-12-14T14:00:00Z"));
+    int lines = 0;
+    clock.on_sleep = [&] {
+        CHECK(w.transport.requests.size() == static_cast<std::size_t>(lines) + 1);
+        if (++lines == 1) {
+            w.transport.push(response(429,
+                                      R"({"error":{"message":"limit reached",)"
+                                      R"("resetAt":"2026-12-14T14:00:00Z"}})"));
+        } else {
+            CHECK(w.gauge.exhausted_until("zai", "glm", clock.now()) == later);
+            w.transport.push_fixture("zai/text.sse");
+        }
+        w.gauge.ask_again();
+    };
+    RecordingSink sink;
+    REQUIRE(run(router->stream(hello(), sink)).has_value());
+    CHECK(w.transport.requests.size() == 3);
+    CHECK(w.listener.parks == std::vector<SystemTime>{first, later});
+}
+
+TEST_CASE("router: one answer to the user's line goes for every agent on the model",
+          "[provider][router]") {
+    // A hive on one model: whoever wakes after the first was refused anew has its answer, and
+    // sixteen questions would get the same one.
+    constexpr std::size_t kAgents = 16;
+    World w;
+    StandingClock clock;
+    w.transport.push_fixture("router/429-usage-limit.http"); // resetAt 13:00
+    std::size_t waits = 0;
+    clock.on_sleep = [&] {
+        if (++waits % kAgents != 0) {
+            return;
+        }
+        CHECK(w.transport.requests.size() == waits / kAgents); // of all of them together
+        if (waits == kAgents) {
+            w.transport.push(response(429,
+                                      R"({"error":{"message":"limit reached",)"
+                                      R"("resetAt":"2026-12-14T14:00:00Z"}})"));
+        } else {
+            for (std::size_t agent = 0; agent < kAgents; ++agent) {
+                w.transport.push_fixture("zai/text.sse");
+            }
+        }
+        w.gauge.ask_again();
+    };
+    boost::asio::io_context io;
+    std::deque<Router> routers; // one an agent, as a session has them, and one gauge
+    std::deque<RecordingSink> sinks;
+    std::size_t answered = 0;
+    for (std::size_t agent = 0; agent < kAgents; ++agent) {
+        auto router = Router::create({{&w.first, "glm"}},
+                                     {.clock = clock, .gauge = w.gauge, .listener = &w.listener});
+        REQUIRE(router.has_value());
+        routers.push_back(std::move(*router));
+        boost::asio::co_spawn(
+            io,
+            routers.back().stream(hello(), sinks.emplace_back()),
+            [&](const std::exception_ptr& failed, const std::expected<Message, Error>& reply) {
+                CHECK_FALSE(failed);
+                answered += reply.has_value() ? std::size_t{1} : 0;
+            });
+    }
+    io.run();
+    CHECK(answered == kAgents);
+    CHECK(w.transport.requests.size() == 2 + kAgents);
+    std::vector<SystemTime> parks(kAgents, must(parse_rfc3339("2026-12-14T13:00:00Z")));
+    parks.insert(parks.end(), kAgents, must(parse_rfc3339("2026-12-14T14:00:00Z")));
+    CHECK(w.listener.parks == parks);
+}
+
+TEST_CASE("router: a refusal of what was asked before the user's line is no answer to it",
+          "[provider][router]") {
+    // They top up and type while a request is under way: its 429 is of the time before, and lol
+    // would wait an hour for a limit that is gone.
+    class Typed final : public Transport {
+    public:
+        Typed(FakeTransport& inner, FuelGauge& gauge) : inner_(inner), gauge_(gauge) {}
+
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        request(lol::net::Request request) override {
+            return inner_.request(std::move(request));
+        }
+
+        boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+        stream(lol::net::Request request, lol::net::OnChunk on_chunk) override {
+            auto reply = co_await inner_.stream(std::move(request), std::move(on_chunk));
+            if (inner_.requests.size() == 1) {
+                gauge_.ask_again();
+            }
+            co_return reply;
+        }
+
+    private:
+        FakeTransport& inner_;
+        FuelGauge& gauge_;
+    };
+
+    World w;
+    w.transport.push_fixture("router/429-usage-limit.http");
+    w.transport.push_fixture("zai/text.sse");
+    Typed typed{w.transport, w.gauge};
+    Provider provider{endpoint("zai"), {.transport = typed}};
+    auto router = w.router({{&provider, "glm"}});
+    RecordingSink sink;
+    auto request = hello();
+    SECTION("main") {
+    }
+    SECTION("a subagent, whose wait has an end") {
+        request.longest_park = std::chrono::minutes{30};
+    }
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    CHECK(w.transport.requests.size() == 2);
+    CHECK(w.clock.sleeps.empty());
+    CHECK(w.listener.parks.empty());
+}
+
+TEST_CASE("router: an Esc still ends a park that the user could have cut short",
+          "[provider][router]") {
+    World w;
+    StandingClock clock;
+    auto router = Router::create({{&w.first, "glm"}},
+                                 {.clock = clock, .gauge = w.gauge, .listener = &w.listener});
+    REQUIRE(router.has_value());
+    w.transport.push_fixture("router/429-usage-limit.http");
+    boost::asio::io_context io;
+    boost::asio::cancellation_signal esc;
+    clock.on_sleep = [&] { esc.emit(boost::asio::cancellation_type::terminal); };
+    RecordingSink sink;
+    std::optional<std::expected<Message, Error>> reply;
+    boost::asio::co_spawn(
+        io,
+        router->stream(hello(), sink),
+        boost::asio::bind_cancellation_slot(
+            esc.slot(), [&](const std::exception_ptr& failed, std::expected<Message, Error> r) {
+                CHECK_FALSE(failed);
+                reply = std::move(r);
+            }));
+    io.run();
+    const auto& outcome = must(reply);
+    REQUIRE_FALSE(outcome.has_value());
+    CHECK(outcome.error().kind == ErrorKind::cancelled);
+    CHECK(w.transport.requests.size() == 1);
 }
 
 TEST_CASE("router: a balance other requests still hold is waited for, not the end of a run",

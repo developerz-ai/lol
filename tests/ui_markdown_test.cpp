@@ -80,6 +80,37 @@ TEST_CASE("ui markdown: escapes in model text never reach the terminal", "[ui]")
     CHECK(lines[0] == "hi there");
 }
 
+TEST_CASE("ui markdown: a name in a line of lol's own comes out as it is", "[ui]") {
+    // `Changed, not committed: init.py, pkg/main.py.`: two files that do not exist.
+    CHECK(literal("Changed, not committed: __init__.py, pkg/__main__.py and a_b.py.") ==
+          "Changed, not committed: `__init__.py`, `pkg/__main__.py` and a_b.py.");
+    for (const std::string_view line :
+         {"Changed, not committed: __init__.py, pkg/__main__.py.",
+          "Changed: src/*.ts, lib/*.ts, _a.py, b_.py, snake_case.py, é_ü.py and 2 more.",
+          "New: a~b~c, x.c~, ~/app, app/[id](group)/page.tsx, [id]:x, a&amp;b, <b>, a\\*b\\*.",
+          "- __tests__/a.js:1 test skipped (`it.skip`)",
+          "- **/x.js: tests left out (*.spec.js), `a * b` and `c * d`",
+          "New: a`b``c and b.txt.", // a run of backticks is closed by one of its length alone
+          "New: x``y`z and b.txt.",
+          "Stopped: grep -E '^__x__|*y*' `tick"}) {
+        CAPTURE(line);
+        const auto rows = render_markdown(literal(line), 200, Style{.color = false});
+        std::string shown;
+        for (const auto& row : rows) {
+            shown += row;
+        }
+        std::string expected{line};
+        if (line.starts_with("- ")) { // a row of a list, and lol's own code span is one
+            expected.erase(0, 2);
+            std::erase(expected, '`');
+            CHECK(shown.ends_with(expected));
+            continue;
+        }
+        CHECK(shown == expected);
+    }
+    CHECK(literal("").empty());
+}
+
 TEST_CASE("ui markdown: entities and links cannot smuggle control bytes", "[ui]") {
     const auto lines = render_markdown(
         "a&#13;b &#27;[2J c &#7; [x](http://e.com/&#27;) &#x9b;\n", 80, Style{.color = true});

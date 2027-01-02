@@ -32,7 +32,7 @@ No modes. No approval step. Tool calls run from the complete reply, the moment i
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?, topic?, worktree?}` → its final report ([05](05-subagents.md)); only main spawns |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo). Work for several PRs is grouped by PR, dependencies first: a group is a whole capability with its tests, an item a slice of behaviour with its tests, never one file and never "verify everything" (done-when does that). A small task stays a flat list |
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, Parallel when it refuses, neither with a key; SearXNG / Brave / Tavily / Exa / Jina optional) ([15 § 3a](15-contracts.md)); `look`: a page in the machine's browser, its outline and a screenshot ([decision 018](../decisions/018-look-on-web.md)) |
-| `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
+| `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green); `dir` for a PR of another repository ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 | `batch` | up to 10 other tool calls in one: for a model that sends one call per reply, where every extra reply resends the whole context. The loop opens it into those calls, which run exactly as if sent side by side (reads together, the rest in order, every guard, cap and record per call); one labelled result per call in the batch's result ([15 § 3](15-contracts.md)) |
 | `ask` · `send` · `done_when` · `set_models` | a question to the user ([decision 017](../decisions/017-ask-at-the-start.md)) · mail to an agent ([05](05-subagents.md) § Mailbox) · the list the judge holds a run to · who runs on what ([15 § 5](15-contracts.md)). Of these a subagent has `send` alone |
@@ -56,6 +56,7 @@ The remote line says where finished work can go, from `git remote -v` (`origin`,
 | a host gh knows no GitHub at | `origin on <host>: no GitHub that gh knows, so no PRs from here` | pushed |
 | github.com, or an Enterprise host by its name (`github.<company>`, `<company>.ghe.com`), and no login | `origin on <host>, but no PRs from here: gh is missing or not logged in (…)`, with the `gh auth login` that helps | pushed |
 | GitHub or GitHub Enterprise, gh logged in | `origin on <host>: PRs work`; `pr` and `pr_write` are offered | merged |
+| no repository, as a folder that holds several, gh logged in to github.com | none; `pr` and `pr_write` are offered, and each call names a checkout (`dir`) | as the checkout says |
 
 The line stands for the whole session, as the prefix does. gh's yes at the last start (`lol.db`) is taken at once; a no is asked again at every start and waited for (about 0.1 s), because the user may have logged in since. Agents other than main get the remote without the word on PRs.
 

@@ -60,7 +60,7 @@ export interface LineOptions {
 export interface OpenWith {
   /** Used in this attempt and then forgotten. */
   readonly password?: string;
-  /** The fingerprint of a host key that may take the place of the pinned one. */
+  /** The fingerprint of a host key that is pinned from now on. */
   readonly accept?: string;
 }
 

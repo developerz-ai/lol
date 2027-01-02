@@ -58,8 +58,11 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
       .filter(({ id }) => id === here)
       .map(({ id }) => ({ id }));
   });
+  /** New, and waiting for a yes to its host key: a question, no trouble. */
+  const isNew = (): boolean => box()?.state === 'refused' && box()?.why?.isFirst === true;
   const trouble = (): string | undefined => {
     const state = box()?.state;
+    if (isNew()) return t('deck.box.first');
     if (state === 'offline') return t('deck.box.offline');
     if (state === 'refused') return t('deck.box.refused');
     // What is so now. A program that was killed is over: the server's page tells it, with its time.
@@ -125,7 +128,11 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
                 </Show>
               }
             >
-              {(says) => <span class={[styles.dim, styles.bad] as string[]}>{says()}</span>}
+              {(says) => (
+                <span class={[styles.dim, { [styles.bad ?? '']: !isNew() }] as string[]}>
+                  {says()}
+                </span>
+              )}
             </Show>
           </span>
         </a>

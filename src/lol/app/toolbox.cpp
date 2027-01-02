@@ -231,7 +231,7 @@ boost::asio::awaitable<bool> RegistryToolbox::look_around(const provider::ToolCa
                                                           const std::filesystem::path& cwd,
                                                           const std::string* result) {
     std::stop_token asked;
-    if (where_.around && (call.name == "bash" || call.name == "pr")) {
+    if (where_.around && (call.name == "bash" || call.name == "pr" || call.name == "pr_write")) {
         auto look = [&, name = std::string(agent)](const std::stop_token& stop) {
             asked = stop;
             where_.around(name, call.id, cwd, result, stop);

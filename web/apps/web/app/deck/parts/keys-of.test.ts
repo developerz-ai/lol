@@ -36,7 +36,8 @@ const onRow = (press: KeyPress) => treeKey([ROW], ROW, press)?.does;
 
 /** Heard by one place alone, which has a test of its own; or by the browser. */
 const ELSEWHERE: readonly KeyOf[] = [
-  ...(['edit', 'save', 'findHere', 'nextMatch', 'previousMatch', 'startAgain'] as const),
+  ...(['edit', 'findHere', 'nextMatch', 'previousMatch', 'startAgain'] as const),
+  ...(['fileStart', 'fileEnd'] as const),
   'closeWindow',
 ];
 
@@ -65,6 +66,7 @@ const DOES: Readonly<Record<string, readonly [(press: KeyPress) => unknown, unkn
   newFile: [inWindow, 'new'],
   fileList: [inWindow, 'side'],
   closeTab: [inWindow, 'close'],
+  save: [inWindow, 'save'],
   rename: [onRow, 'rename'],
   delete: [onRow, 'delete'],
   copyPath: [onRow, 'copy'],

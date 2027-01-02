@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import { MAX_FILE_BYTES, type Pr } from '@web/protocol';
 import type { Files } from '../src/box/files';
 import { refuse } from '../src/problem';
+import { partNear } from './part-near';
 import type { Bytes } from './samples/bytes';
 import { type Held, ScriptedRepo } from './shop/repo';
 
@@ -21,10 +22,12 @@ const bytesOf = (held: Held): Promise<Bytes> => {
 const textOf = async (held: Held): Promise<string> => {
   const bytes = await bytesOf(held);
   if (bytes.length > MAX_FILE_BYTES) throw refuse('too_big', 'This is too large.');
+  return decoded(bytes);
+};
+const decoded = (bytes: Uint8Array): string => {
   if (bytes.includes(0)) throw refuse('not_text', 'This is no text.');
   return new TextDecoder().decode(bytes);
 };
-
 const stampOf = (text: string): string => new Bun.CryptoHasher('sha256').update(text).digest('hex');
 
 const notSeen = (): ReturnType<typeof refuse> =>
@@ -181,9 +184,15 @@ export const scriptedFiles = (
       const { repo, name } = at(dir);
       return { names: repo.names(name), more: false };
     },
-    read: async (path) => {
-      const text = await textOf(there(path));
-      return { text, stamp: stampOf(text) };
+    read: async (path, near) => {
+      const all = await bytesOf(there(path));
+      if (near === undefined || all.length <= MAX_FILE_BYTES) {
+        const text = await textOf(there(path));
+        return { text, stamp: stampOf(text) };
+      }
+      const { bytes, part } = partNear(all, near);
+      const text = decoded(bytes);
+      return { text, stamp: stampOf(text), part };
     },
     bytes: async (path, { at: from, length }) => {
       const bytes = await bytesOf(there(path));

@@ -43,6 +43,8 @@ export const startHost = (
   options: HostOptions & {
     readonly kept?: Map<string, string>;
     readonly spec?: Partial<BoxSpec>;
+    /** Nobody has said yes to its host key yet. */
+    readonly isNew?: boolean;
   } = {},
 ): TestHost => {
   const waiting = new Set<() => void>();
@@ -50,6 +52,7 @@ export const startHost = (
     for (const each of waiting) each();
   };
   const kept = options.kept ?? new Map<string, string>();
+  if (!options.isNew && !kept.has('hostkey')) kept.set('hostkey', sshd.hostKey);
   const spec: BoxSpec = {
     id: 'b1',
     name: 'box-1',

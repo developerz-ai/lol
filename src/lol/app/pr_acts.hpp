@@ -13,17 +13,14 @@
 namespace lol::app {
 
 struct PrAct {
-    enum class Did : std::uint8_t {
-        opened,
-        merged,
-        asked, // `gh pr merge` in bash: GitHub may queue it, so its exit code is no merge
-    };
+    enum class Did : std::uint8_t { opened, merged }; // merged by pr_write: bash refuses it
 
     Did did = Did::opened;
     int number = 0;        // 0: neither the line nor what it printed says which
     std::string repo{};    // `o/r` (`host/o/r` off github.com), as the line or a URL has it
     bool named = false;    // the line names the repo itself: it may be any
-    std::string dir{};     // where its command ran, seen from the one the line begins in (empty)
+    std::string dir{};     // where its command ran, seen from the one the line begins in (empty);
+                           // or the `dir` that pr_write was given
     bool sure = true;      // false: the line hides whether it worked
     std::string command{}; // as written, with what hides it, for who says that nobody knows
     std::string url{};

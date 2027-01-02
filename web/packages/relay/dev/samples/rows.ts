@@ -44,6 +44,16 @@ export const orders = (): Bytes => {
   return bytesOf(`order,day,city,item,amount,price,coupon,note\n${rows.join('\n')}\n`);
 };
 
+/** What a server writes in a day: more than is shown of a text at once. */
+export const log = (): Bytes => {
+  const lines = Array.from({ length: 12_000 }, (_, at) => {
+    const time = new Date(START + at * 9_500).toISOString();
+    if (at % 700 === 699) return `${time} ERROR refund ${1001 + at}: no answer from the bank`;
+    return `${time} INFO  GET /orders/${1001 + ((at * 31) % COUNT)} 200 ${3 + ((at * 7919) % 90)}ms`;
+  });
+  return bytesOf(`${lines.join('\n')}\n`);
+};
+
 const PAGE = 4096;
 /** As a running program leaves them, and in every one of them other numbers: here always these. */
 const SALT = joined(number32(0x5107_1204, false), number32(0x2026_0301, false));

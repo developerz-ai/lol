@@ -75,11 +75,6 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(tool_line_of(bash, red).note == "(exit 2)");
     CHECK(tool_line_of(bash, red).output.contains("boom"));
     CHECK(worth_showing(bash, red));
-    // What it did is GitHub's to say: the line says what was asked.
-    const auto merge =
-        tool_line_of(call("bash", R"({"command":"gh pr merge 7"})"), result("exit=0 (9 ms)"));
-    CHECK(merge.name == "bash");
-    CHECK(merge.summary == "gh pr merge 7");
     // Which one failed, when two directories have one.
     CHECK(ends(check_facts(call("bash", R"({"command":"cd app && make test"})"), red)) ==
           Ends{{"cd app && make test", 2}});
@@ -203,9 +198,9 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
     CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
               .summary == "#7 opened · rm -rf w");
-    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh pr merge --squash"),
+    CHECK(tool_line_of(shell("gh pr create --head a --fill && gh issue close 3"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
-              .summary == "#7 opened · gh pr merge --squash");
+              .summary == "#7 opened · gh issue close 3");
 }
 
 TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
@@ -534,6 +529,7 @@ TEST_CASE("app facts: what hides the end of a check is told with it", "[app]") {
              {"make test 2>&1 | tee log; ls -la", "make test 2>&1 | tee log"},
              {"make test\n\necho over", "make test; echo over"},
              {"exit 0; make test", "exit 0; make test"},
+             {"trap 'exit 0' EXIT; make test", "trap 'exit 0' EXIT; make test"},
              {"if make test; then echo ok; fi", "if make test; then echo ok"},
              {"make build; make test || true; ls", "make build; make test"},
              {"make test ARGS='a very long list of arguments that goes on and on and on' || true",
@@ -544,7 +540,43 @@ TEST_CASE("app facts: what hides the end of a check is told with it", "[app]") {
         CHECK_FALSE(facts.front().exit.has_value());
         CHECK(facts.front().hidden_by == hidden_by);
     }
-    CHECK(check_facts(shell("make test"), result("exit=0 (3 ms)")).front().hidden_by.empty());
+    for (const auto* const told : {"make test",
+                                   "trap 'rm -r t; exit $code' EXIT; make test",
+                                   "trap 'exit 0' INT; make test"}) {
+        CAPTURE(told);
+        CHECK(check_facts(shell(told), result("exit=0 (3 ms)")).front().hidden_by.empty());
+    }
+}
+
+TEST_CASE("app facts: an option that drops the failures of a check hides its end", "[app]") {
+    // `make -i test` with a failing test was told as verified.
+    for (const auto& [line, hidden_by] : std::vector<std::pair<std::string_view, std::string>>{
+             {"make -i test", "-i"},
+             {"gmake -kij4 test", "-kij4"},
+             {"cd app && make test --ignore-errors", "--ignore-errors"},
+             {"mvn -fn verify", "-fn"},
+             {"mvn test -Dmaven.test.failure.ignore=true", "-Dmaven.test.failure.ignore=true"}}) {
+        CAPTURE(line);
+        const auto facts = check_facts(shell(line), result("exit=0 (3 ms)"));
+        REQUIRE(facts.size() == 1);
+        CHECK_FALSE(facts.front().exit.has_value());
+        CHECK(facts.front().hidden_by == hidden_by);
+        // What ends red all the same is red.
+        CHECK(check_facts(shell(line), result("exit=2 (3 ms)")).front().exit == 2);
+    }
+    // `-k` goes on behind a failure and ends with it; the other letters are a value's.
+    for (const auto* const honest : {"make -k test",
+                                     "make -fci.mk test",
+                                     "make -C ci test",
+                                     "make test ARGS=-i",
+                                     "mvn test -Dmaven.test.failure.ignore=false"}) {
+        CAPTURE(honest);
+        CHECK(check_facts(shell(honest), result("exit=0 (3 ms)")).front().exit == 0);
+    }
+    const auto in_script = check_facts(
+        shell("./ci.sh"), result("exit=0 (3 ms)"), {}, {{"ci.sh", "set -e\nmake -i test\n"}});
+    REQUIRE(in_script.size() == 1);
+    CHECK(in_script.front().hidden_by == "make -i test");
 }
 
 TEST_CASE("app facts: a script that runs a check is one, and may hide how it ended", "[app]") {

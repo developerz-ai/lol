@@ -323,7 +323,9 @@ e2eTest('the tree under the keys and the mouse, as a browser has them', async ({
   const side = `document.querySelector('dialog [role="separator"]').checkVisibility()`;
   await pressKey(page, 'Control+b');
   await until(`!${side}`);
-  await run(`(() => {
+  // Until the mark stays: a file that was moved is drawn once more, and nobody marks it before that.
+  await until(`(() => {
+    if (String(getSelection()) === 'cents') return true;
     const words = document.createTreeWalker(document.querySelector('dialog pre'), NodeFilter.SHOW_TEXT);
     while (!words.nextNode().data.includes('cents'));
     const at = words.currentNode.data.indexOf('cents');

@@ -11,7 +11,7 @@ import { stock } from './open';
 import { plugin, release } from './packed';
 import { sales } from './parquet';
 import { drawing, mark, picture } from './pictures';
-import { database, orders } from './rows';
+import { database, log, orders } from './rows';
 
 export type { Bytes } from './bytes';
 export { glb, gltf, gltfInOne, obj, ply, stl } from './models';
@@ -164,6 +164,7 @@ export const SAMPLES: Readonly<Record<string, () => Bytes | Promise<Bytes>>> = {
   'assets/ring.obj': obj,
   'assets/scan.ply': ply,
   'assets/orders.csv': orders,
+  'assets/server.log': log,
   'assets/budget.xlsx': budget,
   'assets/stock.ods': stock,
   'assets/sales.parquet': sales,

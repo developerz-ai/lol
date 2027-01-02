@@ -26,7 +26,7 @@ export interface Repos {
 
 const EVERY_MS = 4000;
 /** A large repository is asked less often: git works for at most this share of the time. */
-const SHARE = 10;
+export const SHARE = 10;
 /** Of those nobody looks at any more: what git said last is there when somebody comes back. */
 const MOST = 50;
 

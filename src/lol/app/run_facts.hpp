@@ -87,6 +87,8 @@ public:
     [[nodiscard]] std::vector<std::string> unknown_prs() const;
     // What to ask GitHub about the PRs whose state no tool of the run told, and what it answered.
     [[nodiscard]] std::vector<ShellPrs::Question> pr_questions() const;
+    // The user ran `command` themselves at the prompt.
+    void user_ran(std::string_view command);
     void prs_answered(const ShellPrs::Question& question, std::string_view answer);
 
     // The checks all its agents ran since begin(), in order, the newest result of each.
@@ -203,6 +205,7 @@ private:
     // `entry` with the agent's newest check, unless files changed since.
     agent::PrEntry with_gate_locked(std::string_view agent, agent::PrEntry entry);
     [[nodiscard]] std::string home_locked(std::string_view agent) const;
+    [[nodiscard]] std::string elsewhere_locked(const Pending& pending, std::string_view to) const;
     std::optional<agent::PrEntry> reviewed(const Review& review, std::string_view report) const;
     void note_result_locked(std::string_view agent,
                             const provider::ToolCall& call,

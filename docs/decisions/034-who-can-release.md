@@ -15,7 +15,7 @@
 **Why not the alternatives.**
 - *A second signature on every release*: then both keys are in the workflow, and both are lost together.
 - *Signing in a cloud's key service, or keyless with Sigstore*: another account or service in the way of every update, and much code in a binary that checks 64 bytes with OpenSSL today. The build provenance that GitHub signs is there beside ours for whoever wants it.
-- *A deploy key that alone moves `v1`*: the organization switches deploy keys off, rightly. What is left: somebody who may push here can move `v1` forward to a commit of their own, once CI passed it.
+- *A deploy key that alone moves `v1`*: the organization switches deploy keys off, rightly. What is left: somebody who may push here can move `v1` forward to a commit of their own, once CI passed it. The same person can push an image as `lol-relay:latest`, which `relay.sh` takes unasked; `gh attestation verify oci://ghcr.io/developerz-ai/lol-relay:latest --repo developerz-ai/lol --signer-workflow developerz-ai/lol/.github/workflows/web-images.yml --source-ref refs/heads/main` tells whether main's job made it, and our own relay runs no other.
 
 **Consequences.** A release needs a tag by an admin or the maintainer. A wrong release cannot be repaired in place, only followed by the next one; that was the rule already, GitHub holds it now.
 

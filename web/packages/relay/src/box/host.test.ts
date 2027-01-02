@@ -1,7 +1,7 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { advanceClock } from '@ultimat3/testing';
 import { furnish, online, startHost, step, type TestHost } from './testing/host';
-import { closeLeft, startSshd } from './testing/sshd';
+import { closeLeft, type SshdOptions, startSshd } from './testing/sshd';
 
 setDefaultTimeout(120_000);
 afterAll(closeLeft);
@@ -36,6 +36,80 @@ test('a refused key stops there, and a password then brings the key', async () =
   expect(it.host.box().why).toBeUndefined();
   sameTogether(it);
   expect([...it.kept.values()].join()).not.toContain('right');
+});
+
+/** One that nobody has said yes to, and what it would be given. */
+const meets = async (options: SshdOptions = {}) => {
+  await using made = new AsyncDisposableStack();
+  const sshd = made.use(
+    await startSshd({
+      ...{ methods: ['publickey', 'password'], password: 'pa55', readsKeys: true },
+      ...options,
+    }),
+  );
+  await furnish(sshd);
+  const it = made.use(startHost(sshd, { isNew: true }));
+  it.providers = [{ name: 'a', url: 'https://a.example.com', key: 'k-1', sort: null }];
+  it.token = 'token-of-another-box';
+  const all = made.move();
+  return { sshd, it, [Symbol.asyncDispose]: () => all.disposeAsync() };
+};
+const asked = (it: TestHost): Promise<void> => it.until(() => it.host.box().why?.isFirst === true);
+
+test('a new server gets nothing before the yes to its key, and the password with it', async () => {
+  await using at = await meets();
+  const { it, sshd } = at;
+  it.host.open({ password: 'pa55' });
+  await asked(it);
+  expect(it.host.box()).toMatchObject({
+    state: 'refused',
+    why: { keyType: 'ED25519', seen: sshd.fingerprint },
+  });
+  // It waits for a person, and nothing went wrong.
+  expect(step(it, 'connect')).toEqual({ id: 'connect', state: 'todo' });
+  await Bun.sleep(100);
+  expect([sshd.logins, sshd.commands]).toEqual([[], []]);
+  expect(JSON.stringify([...it.kept, ...it.boxes])).not.toContain('pa55');
+
+  it.host.open({ accept: sshd.fingerprint });
+  await online(it);
+  expect(sshd.logins).toEqual(['password ok', 'publickey ok']);
+  expect(await sshd.read('gh-token')).toBe('token-of-another-box\n');
+  // From here on it is known, and nobody is asked.
+  sshd.cut();
+  await it.until(() => it.host.box().state === 'offline');
+  await online(it);
+  expect(it.boxes.filter(({ why }) => why?.isFirst).length).toBe(1);
+});
+
+test('the password does not wait for a yes to a key that nobody was shown', async () => {
+  await using at = await meets();
+  const { it, sshd } = at;
+  it.host.open({ password: 'pa55' });
+  await asked(it);
+  it.host.open({ accept: 'SHA256:shown' });
+  await it.until(() => step(it, 'connect')?.state === 'failed');
+  expect(it.host.box().why).toMatchObject({ code: 'host_key_changed', seen: sshd.fingerprint });
+  it.host.open({ accept: sshd.fingerprint });
+  await it.until(() => it.host.box().why?.code === 'refused_key');
+  expect(sshd.logins).toEqual(['publickey no']);
+});
+
+test('one that was off when it was added waits for a yes when it is back, with nobody there', async () => {
+  await using at = await meets();
+  const { it, sshd } = at;
+  sshd.accept.add(it.key.publicKey);
+  await sshd.listen(false);
+  it.host.open();
+  await it.until(() => it.host.box().state === 'offline');
+  await sshd.listen(true);
+  await asked(it);
+  // As the relay does it when it starts again.
+  await it.host.close();
+  await using next = startHost(sshd, { kept: it.kept, isNew: true });
+  next.host.open();
+  await asked(next);
+  expect([sshd.logins, sshd.commands]).toEqual([[], []]);
 });
 
 test('a server that does not go by the file the key was put in says so', async () => {

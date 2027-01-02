@@ -22,6 +22,7 @@ test.each([
   ['ring.gltf', '{'],
   ['scan.ply', 'ply\n'],
   ['orders.csv', 'order,day,city'],
+  ['server.log', '2026-01-01T00:00:00.000Z INFO'],
   ['budget.xlsx', 'PK\x03\x04'],
   ['stock.ods', 'PK\x03\x04'],
   ['sales.parquet', 'PAR1'],
@@ -47,6 +48,8 @@ test('those that are text as well can be read as text: a server sends no more of
   for (const name of ['guide.md', 'orders.csv', 'training.ipynb']) {
     expect([name, (await bytes(name)).length < MAX_FILE_BYTES]).toEqual([name, true]);
   }
+  // But for one, that there is something to see of that.
+  expect((await bytes('server.log')).length).toBeGreaterThan(2 * MAX_FILE_BYTES);
 });
 
 test('a file in several parts has all of them: the Word file its text, the model its bytes', async () => {

@@ -40,5 +40,8 @@
 }
 
 .action {
-  flex: none;
+  max-inline-size: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: t.space(2);
 }

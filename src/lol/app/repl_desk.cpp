@@ -617,6 +617,8 @@ void ReplDesk::run(const Job& job) {
                                                   : session_.run_wake();
     log::info("repl: run ended, exit {} paused={}", code(outcome.exit), outcome.paused);
     outcome.report = clean(outcome.report);
+    // Of a run that was cut short the screen has the lines, and there is no report over them.
+    outcome.below = outcome.cut_short() ? std::string{} : clean(outcome.below);
     outcome.blocked = clean(outcome.blocked);
     {
         const std::scoped_lock lock(mutex_);
@@ -626,7 +628,7 @@ void ReplDesk::run(const Job& job) {
     pulser_.cancel(); // one of a run that is over says nothing
     // A run that ends for good has a report: main's own, which the screen shows if it does not yet.
     const bool over = outcome.not_proven || (outcome.exit == Exit::done && !session_.unfinished());
-    out_.end_run(over ? std::string_view{outcome.report} : std::string_view{});
+    out_.end_run(over ? outcome.markdown() : std::string{});
     say_end(job, outcome);
     tell_link_end(job, outcome);
 
@@ -685,7 +687,7 @@ void ReplDesk::tell_link_end(const Job& job, const Outcome& outcome) {
     }
     const auto state = outcome.interrupted ? RunState::stopped : state_after(outcome);
     const bool ran = report.tokens > 0 || !report.changed.empty();
-    link_->ended(state, outcome.report, ran ? &report : nullptr);
+    link_->ended(state, outcome.markdown(), ran ? &report : nullptr);
 }
 
 void ReplDesk::say_paused(const std::string& goal) {
@@ -704,7 +706,8 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     if (outcome.exit == Exit::input) {
         // Asked on news with nobody at the screen (decision 017): the questions, whole.
         std::vector<std::string> lines;
-        for (std::string_view rest = outcome.report; !rest.empty();) {
+        const auto text = outcome.text();
+        for (std::string_view rest = text; !rest.empty();) {
             const auto end = std::min(rest.find('\n'), rest.size());
             lines.emplace_back(rest.substr(0, end));
             rest.remove_prefix(std::min(end + 1, rest.size()));
@@ -768,7 +771,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     for (const auto& pr : full.prs) { // of a run taken up again nothing else says where they are
         screen_.learn_link(std::format("{}#{}", pr.repo, pr.number), pr.url);
     }
-    session_.keep_report(outcome.report, full, width());
+    session_.keep_report(outcome.markdown(), full, width());
     // Before it is broken into rows: half a key on each of two is not seen as one.
     full = scrubbed(std::move(full),
                     [this](std::string_view text) { return session_.scrubber().scrub(text); });
@@ -1504,6 +1507,7 @@ void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command
     owner.stop = stop; // Esc, or this desk going away
     owner.grace = kShellGrace;
     const auto ran = run_command(argv, session_.cwd(), kShellTimeout, owner);
+    session_.user_ran(command);
     ui::ToolLine line{.ok = ran && ran->exit == 0, .name = "!" + command};
     std::string how;
     if (!ran) {

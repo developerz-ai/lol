@@ -64,6 +64,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 - `<who>` is a login that `relay members` shows, or `gh:<number>`, the `id` at `https://api.github.com/users/<login>`. With the number it also works for somebody who has not joined yet: all is there when they join, for which they still need the password. Look twice at the number: whoever has that account gets what is in the document.
 - Run it again with more, or with changes. A provider with the same name, or a server with the same address, user and port, is brought up to date; what is not in the document stays.
 - It prints a line for each thing and waits up to 60 s for the servers. It ends with 1 when something was refused; the rest is done all the same.
+- A new server waits until its member has said yes to its host key on the page: nothing is sent there before, and the yes cannot be given here. The line for it has the key, and the command ends with 1. Once it is said, run it again.
 - The key counts as the member's own: the relay never takes it off a server.
 - Without `key` they keep the one the relay made for them. Its public half is the first line that is printed: it belongs in `~/.ssh/authorized_keys` of their servers.
 - It needs the running relay, and talks to it through a socket file that only the container's own user can open. No port leads there. Keep the document out of the arguments and out of a history: it holds keys.

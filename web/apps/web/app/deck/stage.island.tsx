@@ -4,6 +4,7 @@ import { mountOver } from '@ultimat3/render/client';
 import { deckStrings } from '@web/i18n/deck';
 import { flush } from 'solid-js';
 import { DeckApp } from './app';
+import { keepDraft, unsavedOn } from './files/drafts';
 import { createSignedOut } from './files/signed-out';
 import { createNav, type Nav, type NavHost } from './nav/nav';
 import { startKit } from './parts/kit';
@@ -78,6 +79,10 @@ export function mount(el: HTMLElement, props: StageProps): () => void {
     ),
   );
   return () => {
+    // The next stage is another tab: what was typed in this one and not saved is not there.
+    for (const id of stage.deck.boxIds()) {
+      for (const path of unsavedOn(id)) keepDraft(id, path, undefined);
+    }
     stop();
     nav.stop();
     deafen();

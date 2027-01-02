@@ -43,8 +43,10 @@ namespace forge {
 // edit {paths, dry_run, regex} took 428 of them, each replacing several calls (decisions 009, 013).
 // 2026-12-20, v1.1: 8,000 → 8,300 for bash {until} (decision 019), web {look} (018) and read's
 // offset note: each replaces a poll loop or a second call.
+// 2027-01-01, v1.19: 8,300 → 8,400 for `dir` of pr and pr_write: a PR of another repository, which
+// the shell merges no more.
 // Raise these only in a reviewed diff that says what the bytes buy.
-inline constexpr std::size_t kToolBlockBudgetBytes = 8'300;
+inline constexpr std::size_t kToolBlockBudgetBytes = 8'400;
 inline constexpr std::size_t kToolCountBudget = 13;
 
 struct BuiltinOptions {

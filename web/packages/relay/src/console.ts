@@ -73,7 +73,10 @@ const readDocument = (text: string) => {
   };
 };
 
-const words = ({ message, fix }: Problem): string => [message, fix].filter(Boolean).join(' ');
+const words = ({ message, fix, seen, keyType }: Problem): string => {
+  const key = seen && `${keyType} key fingerprint is ${seen}.`;
+  return [message, key, fix].filter(Boolean).join(' ');
+};
 
 const find = async (parts: ConsoleParts, who: string): Promise<Member> => {
   const wanted = who.replace(/^@/, '').toLowerCase();

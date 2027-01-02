@@ -53,6 +53,9 @@ struct Repo {
     std::string name;
 };
 
+// That of `https://github.com/acme/widget/pull/12`.
+[[nodiscard]] std::optional<Repo> repo_of(std::string_view pr_url);
+
 // One GraphQL call (more past 100 checks). A commit GitHub does not show yet is an error.
 [[nodiscard]] boost::asio::awaitable<std::expected<Landed, std::string>>
 fetch_landed(GhRunner& gh, const Repo& repo, const std::string& sha, const std::string& base);
@@ -64,6 +67,7 @@ struct Watcher {
     GhRunner* gh;
     boost::asio::any_io_executor executor;
     std::shared_ptr<Reminders> main;
+    std::string where; // where_it_is()
 };
 
 // Looks at the checks of a merge commit on its base branch from now on, in the background: red
@@ -125,6 +129,13 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
 [[nodiscard]] std::string opt_str(const Args& args, std::string_view key);
 
 [[nodiscard]] ToolResult no_gh();
+
+// Whether what runs in ctx.cwd is about the project's own PRs (Services::in_project).
+[[nodiscard]] bool of_project(const Ctx& ctx);
+
+// What a text about a PR of another repository ends with: how to name it in the next call, as its
+// number can be one here too. Empty for the project's own.
+[[nodiscard]] std::string where_it_is(const Ctx& ctx);
 
 // The actions behind `pr` and `pr_write` (contracts § 3b). tools.cpp dispatches to them after it
 // has checked that ctx.services.gh is set and that the action's required arguments are present.

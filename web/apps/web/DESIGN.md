@@ -107,7 +107,7 @@ By its own room and not by the window: a task's row, one line instead of two fro
 
 **Keys** stand where they help and weigh nothing: `micro`, `fg-muted`, no edge and no ground, at the right of what they do. Never a second line for one, and none under a finger (`hover: none`). Where no file is open five of them stand in the middle of the empty pane, and that is all that is there. A menu has one only where the key does the same on the row itself.
 
-**A low window**, under 30 rem: a phone on its side, a page enlarged to 400 %. Head, tabs and plan would leave a task a line or none. They stand still no longer but scroll away with what lol wrote, in one page with one scrollbar; the line to write in stays at the bottom from 22 rem on and below that is the end of the page. A terminal keeps 12 rem under its tabs.
+**A low window**, under 30 rem: a phone on its side, a page enlarged to 400 %. Head, tabs and plan would leave a task a line or none. They stand still no longer but scroll away with what lol wrote, in one page with one scrollbar; the line to write in stays at the bottom from 22 rem on and below that is the end of the page. A terminal keeps 12 rem under its tabs; over a phone's keyboard it has all that can be seen, and its head and tabs are away until that is gone.
 
 The same places at every width. Heights in `dvh`; everything at an edge adds `t.safe-area-inset`. A page scrolls in `main`, never sideways; a long name is cut with its whole text in `title`.
 

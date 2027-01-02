@@ -391,3 +391,40 @@ TEST_CASE("a check out of quota is no CI when it is alone", "[tools][forge]") {
     f.gh.state().now = [] { return lol::test::must(forge::parse_time("2026-12-14T10:25:00Z")); };
     CHECK(has(f.status(), "verdict: stalled"));
 }
+
+// ---- what only the user merges past ------------------------------------------------------------
+
+TEST_CASE("pr_write merge goes past nothing, and names the user's own command", "[tools][forge]") {
+    Land f;
+    const auto failing = json::parse(gh_fixture("status_failing.json"));
+    auto talked = green();
+    pr_of(talked)["reviewThreads"] = {{"nodes", json::array{{{"isResolved", false}}}}};
+    for (const auto& status : {failing, talked}) {
+        f.now(status);
+        const auto refused = f.merge();
+        INFO(refused.content);
+        CHECK(refused.is_error);
+        CHECK(has(refused.content, "not merged: PR #12 is not green\n"));
+        CHECK(has(refused.content,
+                  "\nOnly the user merges past that, with a command of their own: `!gh pr merge 12 "
+                  "--squash` at the prompt."));
+    }
+    // Not where GitHub takes no merge, nor where waiting is the answer.
+    auto conflict = failing;
+    pr_of(conflict)["mergeable"] = "CONFLICTING";
+    auto draft = failing;
+    pr_of(draft)["isDraft"] = true;
+    auto closed = failing;
+    pr_of(closed)["state"] = "CLOSED";
+    auto running = green();
+    checks_of(running).front().as_object()["status"] = "IN_PROGRESS";
+    checks_of(running).front().as_object()["conclusion"] = nullptr;
+    for (const auto& status : {conflict, draft, closed, running}) {
+        f.now(status);
+        const auto refused = f.merge();
+        INFO(refused.content);
+        CHECK(refused.is_error);
+        CHECK_FALSE(has(refused.content, "!gh pr merge"));
+    }
+    CHECK(f.gh.count("pr merge") == 0);
+}

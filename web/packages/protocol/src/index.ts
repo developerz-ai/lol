@@ -28,6 +28,7 @@ export type {
   FoundLine,
   FoundLines,
   FoundPath,
+  HostKeyType,
   Me,
   Meter,
   Millis,
@@ -40,6 +41,7 @@ export type {
   RelayInfo,
   Repo,
   Sample,
+  SeenPart,
   Session,
   SessionKind,
   SessionState,
@@ -48,6 +50,7 @@ export type {
   Step,
   StepId,
   StepState,
+  TextPart,
   Vitals,
 } from './model';
 export { NOTICE_AGAIN, NOTICE_TITLE_MOST } from './notice';
@@ -65,6 +68,7 @@ export type {
   Uploaded,
 } from './wire';
 export {
+  EMPTY_STAMP,
   MAX_FILE_BYTES,
   MAX_LOOK_BYTES,
   MAX_PART_BYTES,

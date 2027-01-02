@@ -10,7 +10,8 @@
 // its checks never ran on top of the new commits. What a person of the repository wrote on the PR
 // without an answer is shown once in place of the merge: GitHub keeps no state that says it was
 // read. So are commits of the PR's branch that were never pushed. What the merge starts on the base
-// branch is watched (wait.cpp).
+// branch is watched (wait.cpp). What is not green is never merged here, on nobody's word (decision
+// 007): the user has a command of their own for it, and the refusal names that.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -241,6 +242,26 @@ merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
                              watched));
 }
 
+// The command by which the user merges `f` past what stands against it; empty where GitHub takes no
+// merge, or where waiting is the answer.
+std::string users_command(const PrFacts& f, const Decision& d, bool own) {
+    if (f.state != "OPEN" || f.draft || f.mergeable == "CONFLICTING" ||
+        d.verdict == Verdict::pending) {
+        return {};
+    }
+    std::string named;
+    if (const auto repo = own ? std::nullopt : repo_of(f.url)) {
+        named = std::format(" -R {}{}/{}",
+                            repo->host == "github.com" ? std::string() : repo->host + "/",
+                            repo->owner,
+                            repo->name);
+    }
+    return std::format("\nOnly the user merges past that, with a command of their own: `!gh pr "
+                       "merge {} --squash{}` at the prompt. Name it in the report",
+                       f.number,
+                       named);
+}
+
 // What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
 // still at the head of the look before (when there was one), holds the base's tip, and nobody's
 // words wait to be read. The result that ends the merge here; nullopt: try it. `refused`: what
@@ -268,7 +289,10 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     const bool behind_only = verdict == Verdict::unmergeable && f.merge_state == "BEHIND" &&
                              !f.draft && f.mergeable == "MERGEABLE";
     if (f.state != "OPEN" || (verdict != Verdict::green && !behind_only)) {
-        co_return stop(std::format("not merged: PR #{} is not green\n{}", pr, look.text));
+        co_return stop(std::format("not merged: PR #{} is not green\n{}{}",
+                                   pr,
+                                   look.text,
+                                   users_command(f, look.status.decision, of_project(ctx))));
     }
     if (!head.empty() && f.head_sha != head) {
         co_return stop(std::format("not merged: the head moved from {} to {} meanwhile\n{}",

@@ -24,6 +24,7 @@ public:
         : screen_(screen), style_(style), markdown_(width, style) {}
 
     void on_text(std::string_view agent, std::string_view delta) override;
+    void on_lines_below(std::string_view text) override;
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;

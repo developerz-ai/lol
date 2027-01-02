@@ -306,6 +306,9 @@ report() {
     output cost "$cost"
     output pr-url "$url"
     [ ! -e "$DIR/events.jsonl" ] || output log "$DIR/events.jsonl"
+    # GitHub takes the report for markdown, where `__init__.py` is a bold init.py: such a name goes
+    # into a code span, unless it stands in code or in an address already.
+    said=$(jq -Rrs 'gsub("(?<code>```[\\s\\S]*?```|`[^`\n]*`|\\]\\([^)]*\\)|https?://[^\\s)>]*)|(?<name>[\\w./-]*__\\w+__([\\w./-]*[\\w/-])?)"; .code // "`\(.name)`")' <<<"$said")
     # Two spaces end a line on this page; without them the report's rows would run into one.
     { printf '### lol %s\n\n' "$how${cost:+ · \$$cost}${url:+ · $url}" && awk '{ print $0 "  " }' <<<"$said"; } >>"$GITHUB_STEP_SUMMARY"
     if [ -e "$DIR/issue" ] && { [ "$code" != 0 ] || [ -z "$url" ]; }; then

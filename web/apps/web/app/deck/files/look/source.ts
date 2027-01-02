@@ -17,6 +17,10 @@ const PASSES: ReadonlySet<string | undefined> = new Set(['interrupted', 'offline
 /** Of a file that is put together for a download: the browser may keep these outside of memory. */
 const PIECE = 4 * 1024 * 1024;
 
+/** A limit of ours, in round figures. */
+const sizeOf = (bytes: number): string =>
+  bytes < 1024 ** 2 ? `${bytes / 1024} KB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+
 const fromBase64 = (text: string): Bytes => {
   const native = Uint8Array as unknown as { fromBase64?: (text: string) => Bytes };
   return native.fromBase64?.(text) ?? Uint8Array.from(atob(text), (sign) => sign.charCodeAt(0));
@@ -143,7 +147,7 @@ export class Source {
 
   async #within(most: number): Promise<number> {
     const size = await this.size();
-    if (size > most) throw because('tooBig', { most: `${Math.round(most / 1024 ** 2)} MB` });
+    if (size > most) throw because('tooBig', { most: sizeOf(most) });
     return size;
   }
 

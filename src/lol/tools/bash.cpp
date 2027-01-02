@@ -385,6 +385,9 @@ Weight task_run(const Words& w, std::size_t p) {
         name = operand(w, args);
         args = past_operand(w, args);
     }
+    if (prog == "rebar3" && one_of(name, {"eunit", "ct"})) {
+        return test_run(w, args);
+    }
     if (!suite_name(name)) {
         return name == "compile" ? Weight::heavy : Weight::light;
     }
@@ -421,14 +424,14 @@ Weight weigh_one(const Words& w) {
     const auto sub = operand(w, p + 1);
     // Behind it: a launcher in front may have the same word (`uv run vitest run`).
     const auto past_sub = past_operand(w, p + 1);
-    if (one_of(prog, {"playwright", "cypress", "vitest"})) {
+    if (one_of(prog, {"playwright", "cypress", "vitest", "newman", "k6"})) {
         const bool runs = one_of(sub, {"test", "run"});
         if (!runs && prog != "vitest") {
             return Weight::light; // `playwright install` fetches a browser
         }
         return test_run(w, runs ? past_sub : p + 1);
     }
-    if (prog == "node") { // `node --test`; of `node a.js` the program is `a.js`
+    if (one_of(prog, {"node", "hurl"})) { // with `--test`; of `node a.js` the program is `a.js`
         const auto tests = std::ranges::find(w, "--test");
         return tests == w.end() ? Weight::light
                                 : test_run(w, static_cast<std::size_t>(tests - w.begin()) + 1);
@@ -436,25 +439,9 @@ Weight weigh_one(const Words& w) {
     if (prog == "unittest" && sub == "discover") {
         return Weight::heavy;
     }
-    if (one_of(prog,
-               {"pytest",
-                "py.test",
-                "unittest",
-                "nose2",
-                "nosetests",
-                "jest",
-                "mocha",
-                "ava",
-                "karma",
-                "rspec",
-                "pest",
-                "phpunit",
-                "bats",
-                "behave",
-                "cucumber",
-                "gotestsum",
-                "prove",
-                "ctest"})) {
+    if (one_of(prog, {"pytest", "py.test", "unittest", "nose2",     "nosetests", "jest", "mocha",
+                      "ava",    "karma",   "rspec",    "pest",      "phpunit",   "bats", "behave",
+                      "busted", "robot",   "cucumber", "gotestsum", "prove",     "ctest"})) {
         return test_run(w, p + 1);
     }
     if (one_of(prog,
@@ -478,7 +465,7 @@ Weight weigh_one(const Words& w) {
     if (prog == "cmake") {
         return std::ranges::find(w, "--build") != w.end() ? Weight::heavy : Weight::light;
     }
-    if (one_of(prog, {"cargo", "go", "dotnet", "swift", "mix", "zig", "deno", "flutter"})) {
+    if (one_of(prog, {"cargo", "go", "dotnet", "swift", "mix", "zig", "deno", "flutter", "dart"})) {
         if (sub == "test") {
             return test_run(w, past_sub);
         }
@@ -507,6 +494,25 @@ Weight weigh_one(const Words& w) {
 }
 
 } // namespace
+
+bool proves_nothing(std::string_view program) {
+    // The shell's own, what looks, what moves files, other processes, other machines.
+    static constexpr auto kOthers = std::to_array<std::string_view>(
+        {"for",      "case",     "done",     "fi",     "esac",   "}",       "cd",       "pushd",
+         "popd",     "set",      "unset",    "exit",   "true",   "false",   ":",        "echo",
+         "printf",   "export",   "readonly", "read",   "source", ".",       "test",     "[",
+         "[[",       "wait",     "sleep",    "cat",    "head",   "tail",    "less",     "grep",
+         "egrep",    "rg",       "ls",       "tree",   "find",   "fd",      "sed",      "awk",
+         "sort",     "uniq",     "tr",       "cut",    "column", "nl",      "wc",       "seq",
+         "date",     "tee",      "diff",     "cmp",    "stat",   "file",    "du",       "df",
+         "jq",       "yq",       "which",    "type",   "env",    "pwd",     "basename", "dirname",
+         "realpath", "readlink", "uname",    "git",    "gh",     "glab",    "mkdir",    "rmdir",
+         "rm",       "cp",       "mv",       "ln",     "touch",  "chmod",   "chown",    "tar",
+         "unzip",    "ps",       "pgrep",    "pkill",  "kill",   "killall", "lsof",     "ss",
+         "curl",     "wget",     "ssh",      "scp",    "rsync",  "nc",      "ping",     "dig",
+         "psql",     "docker",   "podman",   "kubectl"});
+    return std::ranges::contains(kOthers, program);
+}
 
 Weight weigh(std::string_view command, std::span<const std::string> gate_commands) {
     auto worst = Weight::light;
@@ -626,10 +632,28 @@ bool runs_a_check(const Words& command, std::span<const std::string> gate_comman
             }));
 }
 
-// `pipe_codes`: a build or a test whose last pipe had more than one command also says how each of
-// them ended, as the last line of the output. Its own exit code is the last command's alone:
-// `make test | tail` ends with 0 however the tests went. One that stands further ahead on the line
-// has the codes of the whole line told (line_codes.hpp).
+// A check, or what may be one that lol does not know: `./accept`, `zspec run`. `command`: from its
+// program on.
+bool may_check(const Words& command, std::span<const std::string> gate_commands) {
+    const auto p = program_index(command);
+    return runs_a_check(command, gate_commands) ||
+           (p < command.size() && !only_answers(command) && !proves_nothing(base_of(command[p])));
+}
+
+// Several commands, and one of them may be a check: how each ended is worth a row.
+bool may_hide_a_check(std::string_view line, std::span<const std::string> gate_commands) {
+    const auto commands = guards::command_words(line);
+    const auto one_may = [gate_commands](const Words& words) {
+        const auto from = static_cast<std::ptrdiff_t>(guards::command_index(words));
+        return may_check({words.begin() + from, words.end()}, gate_commands);
+    };
+    return commands.size() > 1 && std::ranges::any_of(commands, one_may);
+}
+
+// `pipe_codes`: a line whose last pipe had more than one command also says how each of them ended,
+// as the last line of the output. Its own exit code is the last command's alone: `make test | tail`
+// ends with 0 however the tests went. What may be a check and stands further ahead on the line has
+// the codes of the whole line told (line_codes.hpp).
 // `prelude`: what stops it before git commits or pushes (git_stop.hpp).
 std::string wrap(std::string_view command,
                  bool pipe_codes,
@@ -649,7 +673,7 @@ std::string wrap(std::string_view command,
     pipe_codes = pipe_codes && !moves_its_output(command);
     const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
     const auto is_check = [gate_commands](const Words& words) {
-        return runs_a_check(words, gate_commands);
+        return may_check(words, gate_commands);
     };
     const auto noted = last ? note_codes(command, is_check) : std::string();
     return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}{}\n{}{}",
@@ -1042,7 +1066,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     const bool behind = calls || (svc.bash.external_heavy && weight == Weight::heavy);
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
     env.push_back("__LOL_RUN=" + wrap(command,
-                                      heavy,
+                                      heavy || may_hide_a_check(command, svc.bash.gate_commands),
                                       svc.bash.gate_commands,
                                       std::string(calls ? kNoSecondQueue : "") +
                                           (stop ? stop->prelude(stops) : "")));

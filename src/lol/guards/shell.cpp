@@ -588,13 +588,18 @@ bool is_assignment(std::string_view w) {
     });
 }
 
+bool is_appending(std::string_view w) {
+    const auto plus = w.find("+=");
+    return plus != std::string_view::npos && is_assignment(std::string(w.substr(0, plus)) + "=");
+}
+
 namespace {
 
 std::size_t past_keywords(const Words& w, std::size_t i) {
     static constexpr std::array<std::string_view, 10> kKeywords{
         "if", "while", "until", "do", "then", "else", "elif", "{", "!", "coproc"};
-    while (i < w.size() &&
-           (is_assignment(w[i]) || w[i] == "function" || std::ranges::contains(kKeywords, w[i]))) {
+    while (i < w.size() && (is_assignment(w[i]) || is_appending(w[i]) || w[i] == "function" ||
+                            std::ranges::contains(kKeywords, w[i]))) {
         i += w[i] == "function" ? 2U : 1U; // `function f { rm x; }`
     }
     return std::min(i, w.size());

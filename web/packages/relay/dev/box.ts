@@ -55,6 +55,16 @@ const NOT_SIGNED_IN: Step = {
   detail: 'Not signed in to GitHub yet',
 };
 
+/** As the real one says it of a server that nobody has said yes to. */
+const NEW_HERE: Problem = {
+  code: 'host_key_changed',
+  message: 'Nobody has said yet that this is your server.',
+  fix: 'Compare its host key and say yes on its page.',
+  seen: 'SHA256:Zr4XcTgLhB7dEoPsAiKfRjNqVxMe5vYkQ0m3w1uJ2n8',
+  keyType: 'ED25519',
+  isFirst: true,
+};
+
 export const NO_KEY: Problem = {
   code: 'refused',
   message: 'The server does not take your key.',
@@ -80,6 +90,9 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
   protected readonly folders: Dir[];
   private pulse: ReturnType<typeof setInterval> | null = null;
   private opened = false;
+  /** Added by hand: the password that waits until somebody says yes to the server's key. */
+  private password: string | undefined;
+  private isKnown = false;
   /** Who `gh` is signed in as there. */
   private gh: string | null;
 
@@ -155,7 +168,9 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
   open(given: { readonly password?: string; readonly accept?: string } = {}): void {
     const { plot } = this;
     if (plot === undefined) {
-      this.arrive(given.password);
+      this.password = given.password ?? this.password;
+      if (given.accept !== undefined) this.isKnown = given.accept === NEW_HERE.seen;
+      this.arrive(this.password);
       return;
     }
     if (this.opened) {
@@ -236,6 +251,9 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
           message: 'The server does not answer.',
           fix: 'Is it on, and is the port right?',
         };
+      } else if (!this.isKnown) {
+        this.state = 'refused';
+        this.why = NEW_HERE;
       } else if (host.includes('refused') && password === undefined) {
         this.state = 'refused';
         this.why = NO_KEY;

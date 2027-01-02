@@ -752,19 +752,23 @@ int run_headless(const cli::Run& run,
         if (!told) {
             outcome.report = why; // first, whatever cut it short
         }
-        outcome.report += (outcome.report.empty() ? "" : "\n\n") +
-                          measured(board,
-                                   told && outcome.paused ? why : "so far",
-                                   (*session)->ledger().totals(),
-                                   (*session)->scrubber());
+        outcome.below = measured(board,
+                                 told && outcome.paused ? why : "so far",
+                                 (*session)->ledger().totals(),
+                                 (*session)->scrubber()) +
+                        (outcome.below.empty() ? "" : "\n\n") + outcome.below;
     }
-    outcome.report += (outcome.below.empty() ? "" : "\n\n") + outcome.below;
+    const auto add = [&below = outcome.below](std::string_view gap, std::string_view line) {
+        below += below.empty() ? "" : gap;
+        below += line;
+    };
     for (const auto& command : (*session)->commands_at_work()) {
-        outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
-                                      agent::first_line(command));
+        add("\n",
+            std::format("Stopped: {}. It was still running, and it ends with lol.",
+                        agent::first_line(command)));
     }
     if (const auto where = work_elsewhere(**session, cwd); !where.empty()) {
-        outcome.report += "\n\n" + where;
+        add("\n\n", where);
     }
     (*session)->finish_background();
     const bool asks = !outcome.asked.empty();
@@ -783,7 +787,7 @@ int run_headless(const cli::Run& run,
         // too: a job's log is often stderr alone. There the stream has what was done before it.
         const auto& why = outcome.not_proven                 ? outcome.blocked
                           : run.json && !outcome.why.empty() ? outcome.why
-                                                             : outcome.report;
+                                                             : outcome.text();
         tell_stderr(std::format("lol: {}\nfix: {}\n",
                                 for_fd(STDERR_FILENO, (*session)->scrubber().scrub(why)),
                                 fix_of(outcome, next.empty() ? "lol -p" : next)));
@@ -795,12 +799,12 @@ int run_headless(const cli::Run& run,
         delivered = !events.failed();
         exit = settled();
         const auto all = board.report({}, (*session)->ledger().totals());
-        events.done(code(exit), outcome.report, next, &all);
+        events.done(code(exit), outcome.text(), next, &all);
         delivered = !events.failed();
     } else {
         if (outcome.exit != Exit::config || outcome.not_proven) {
             const auto report =
-                for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
+                for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.text())) + "\n";
             delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here
             exit = settled();
         }
@@ -815,7 +819,7 @@ int run_headless(const cli::Run& run,
     }
     if (exit == Exit::done) {
         (*session)->keep_report(
-            outcome.report, board.report("done", (*session)->ledger().totals()), kReportWidth);
+            outcome.markdown(), board.report("done", (*session)->ledger().totals()), kReportWidth);
     }
     log::info("run ended, exit {}", code(exit));
     if (const auto sig = StopSignals::heard();
@@ -835,7 +839,8 @@ int run_headless(const cli::Run& run,
         }
         const auto left =
             delivered || exit != Exit::done ? exit : Exit::stopped; // as finish() does
-        window->ended(link_end(**session, outcome, left, next, stopped_by_link), outcome.report);
+        window->ended(link_end(**session, outcome, left, next, stopped_by_link),
+                      outcome.markdown());
         if (!StopSignals::heard()) { // else lol was taken away: whoever reads there may start it
             link->bye();
         }

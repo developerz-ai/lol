@@ -241,6 +241,8 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
 
 // `NAME=value`.
 [[nodiscard]] bool is_assignment(std::string_view w);
+// `NAME+=value`, which stands before a command as well: `PATH+=:bin git push`.
+[[nodiscard]] bool is_appending(std::string_view w);
 
 // A word as the shell reads it back: bare when safe, else single-quoted.
 [[nodiscard]] std::string shell_word(std::string_view w);
