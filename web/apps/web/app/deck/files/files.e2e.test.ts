@@ -430,10 +430,11 @@ e2eTest(
 e2eTest('a button pressed beside a terminal leaves it the keys', async ({ page }) => {
   const { run, until } = await start(page);
   const TYPED = `document.activeElement?.classList.contains('xterm-helper-textarea')`;
-  /** As a mouse does it: what goes down on a button gives it the focus, unless the page says no. */
-  const click = (button: string) =>
+  /** As a browser does it: what goes down on a button gives it the focus, unless the page says no. */
+  const click = (button: string, pointerType = 'mouse') =>
     run(`(() => {
       const button = ${button};
+      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: '${pointerType}' }));
       const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
       if (button.dispatchEvent(down)) button.focus();
       button.click();
@@ -450,12 +451,23 @@ e2eTest('a button pressed beside a terminal leaves it the keys', async ({ page }
   await pressKey(page, 'Escape');
   await until(`!document.querySelector('dialog[open]')`);
   await until(TYPED);
-  // By the keyboard it has the focus, and a letter still is the terminal's, not a shortcut.
-  const at = await run<string>('location.hash');
-  await run(`${beside}.focus()`);
+  // A finger on the same machine takes them: the keyboard would stay over what it opened.
+  await click(beside, 'touch');
   expect(await run<boolean>(TYPED)).toBe(false);
-  await pressKey(page, 'h');
-  await until(TYPED);
+  // By the keyboard the button has the focus, and a letter still goes to the shell, the first one too.
+  const at = await run<string>('location.hash');
+  await run(`(() => {
+    const { send } = WebSocket.prototype;
+    window.sent = '';
+    WebSocket.prototype.send = function (frame) {
+      if (typeof frame !== 'string') window.sent += new TextDecoder().decode(frame.slice(4));
+      send.call(this, frame);
+    };
+  })()`);
+  await run(`${beside}.focus()`);
+  for (const letter of 'help') await pressKey(page, letter);
+  await until(`window.sent === 'help'`);
+  expect(await run<boolean>(TYPED)).toBe(true);
   expect(await run<string>('location.hash')).toBe(at);
   // In the window itself a press goes where it always did.
   await click(FILES);

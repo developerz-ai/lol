@@ -10,14 +10,19 @@ export const isField = (target: EventTarget | null): boolean =>
 export const keepFocus = (event: MouseEvent): void => event.preventDefault();
 
 /**
- * The same for every button of the page, where somebody types in a terminal or to lol: Enter and the
+ * The same for every button in `page`, where somebody types in a terminal or to lol: Enter and the
  * space bar would press the button once more, and what it opens gives the keys back to who had them.
- * Not by a finger: the keyboard would stay over what the press shows. Nor in a dialog, which has its
- * own ways with them.
+ * Not by a finger, also where there is a mouse: the keyboard would stay over what the press shows.
+ * Nor in a dialog, which has its own ways with them.
  */
-export const keepTyping = (event: MouseEvent): void => {
-  const button = event.target instanceof Element ? event.target.closest('button') : null;
-  if (button === null || button.closest('dialog') !== null) return;
-  if (!isField(document.activeElement) || matchMedia('(pointer: coarse)').matches) return;
-  keepFocus(event);
+export const keepTyping = (page: HTMLElement): void => {
+  let byMouse = false;
+  page.addEventListener('pointerdown', (event) => {
+    byMouse = event.pointerType === 'mouse';
+  });
+  page.addEventListener('mousedown', (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button') : null;
+    if (!byMouse || button === null || button.closest('dialog') !== null) return;
+    if (isField(document.activeElement)) keepFocus(event);
+  });
 };

@@ -162,7 +162,7 @@ function Frame(): JSX.Element {
       // What is pressed are the links and buttons in it.
       ref={(el) => {
         el.addEventListener('click', follow);
-        el.addEventListener('mousedown', keepTyping);
+        keepTyping(el);
       }}
     >
       <Apart instead={<PlainNav />}>
