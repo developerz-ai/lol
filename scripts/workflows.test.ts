@@ -470,6 +470,53 @@ esac`,
   );
 });
 
+// Failure first: a machine set up without ccache compiled all of lol in every new tree, past the limit
+// bin/check gives one build, and said no more than "optional".
+describe('bin/setup installs ccache and mold on Ubuntu', () => {
+  const install = (tools: string): string => `apt-get install -y ${tools}`;
+
+  /** What is asked of apt on a box that has `there`, and how it ends. */
+  async function setup({ id = 'ubuntu', password = false, there = [] as string[], red = false }) {
+    const dir = mkdtempSync(join(scratch, 'speed-'));
+    writeFileSync(join(dir, 'os-release'), `ID=${id}\n`);
+    const f = fakes({
+      sudo: `[ "$1" = -n ] && exit ${password ? 1 : 0}\nexec "$@"`,
+      'apt-get': `exit ${red ? 100 : 0}`,
+      ...Object.fromEntries(there.map((tool) => [tool, ''])),
+    });
+    for (const tool of ['bash', 'grep'])
+      if (!existsSync(join(f.dir, tool))) symlinkSync(Bun.which(tool) ?? '', join(f.dir, tool));
+    const r = await run(
+      ['bash', '-c', 'set -euo pipefail; source bin/lib.sh; need_speed; echo ready', 'bin/setup'],
+      { cwd: root, env: { PATH: f.dir, OS_RELEASE: join(dir, 'os-release') } },
+    );
+    return { ...r, apt: f.calls().filter((c) => c.startsWith('apt-get')) };
+  }
+
+  test('what is missing of the two, and nothing when neither is', async () => {
+    expect(await setup({})).toMatchObject({
+      code: 0,
+      stdout: 'ready\n',
+      apt: ['apt-get update', install('ccache mold')],
+    });
+    expect((await setup({ there: ['mold'] })).apt.at(-1)).toBe(install('ccache'));
+    expect(await setup({ there: ['ccache', 'mold'] })).toMatchObject({
+      code: 0,
+      stderr: '',
+      apt: [],
+    });
+  });
+
+  test.each([{ id: 'debian' }, { password: true }, { red: true }])(
+    'a note, and the setup goes on, for %j',
+    async (on) => {
+      const r = await setup(on);
+      expect(r).toMatchObject({ code: 0, stdout: 'ready\n' });
+      expect(r.stderr).toContain('bin/setup: optional ccache mold not found: builds work, slower');
+    },
+  );
+});
+
 describe('the nightly reaches someone (CI7)', () => {
   const script = join(root, 'ci', 'nightly-watch.sh');
   const TITLE = 'CI: the nightly full gate is red or missing';

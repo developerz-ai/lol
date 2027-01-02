@@ -19,6 +19,7 @@ import { join, relative } from 'node:path';
 import { bareBox, bareBoxLacks } from './bare-box';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
+import { fixedAddresses } from './fixed-addresses';
 import { heavyWrap } from './heavy';
 import type { Lock } from './lock';
 import { Progress } from './progress';
@@ -207,6 +208,14 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
   readonly limitMs?: number;
   /** Run it as in a small container (bare-box.ts); what of that cannot be made here is noted. */
   readonly bareBox?: boolean;
+  /** Run it, and all it starts, at fixed addresses (fixed-addresses.ts). */
+  readonly fixedAddresses?: boolean;
+}
+
+/** `argv` in the conditions its step asks for. */
+export function inConditions(argv: readonly string[], options: StepOptions): readonly string[] {
+  const boxed = options.bareBox === true ? bareBox(argv) : argv;
+  return options.fixedAddresses === true ? fixedAddresses(boxed) : boxed;
 }
 
 /** The processor time of the whole machine so far, all of it and what was not idle. */
@@ -316,10 +325,10 @@ export class Steps {
     this.logPaths.set(name, log);
     if (this.ci) this.write(`::group::${this.options.script}: ${name}\n`);
     const limit = options.limitMs;
-    const boxed = options.bareBox === true ? bareBox(argv) : argv;
+    const placed = inConditions(argv, options);
     const lacks = options.bareBox === true ? bareBoxLacks() : undefined;
     if (lacks !== undefined && !this.times.includes(lacks)) this.note(lacks);
-    const bounded = limit === undefined ? boxed : timeLimited(boxed, limit);
+    const bounded = limit === undefined ? placed : timeLimited(placed, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
     const before = machineCpu();
     const result = await this.watched(name, log, command, {

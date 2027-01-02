@@ -4,7 +4,8 @@
 # packages (its app and database are made by `cd web && bun run setup`).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}, where the bin/ scripts look; to run cmake by hand, export it.
 #
-# On Ubuntu it installs clang-tidy of CI's major from LLVM's apt repository, with sudo, if there is none.
+# On Ubuntu it installs, with sudo, what is missing of ccache and mold, and clang-tidy of CI's major from
+# LLVM's apt repository.
 #
 # Exit codes: 0 ready (a linter that is missing still is a note: bin/check refuses without it) ·
 #             75 a tool is missing, too old or could not be installed (the message says which and
@@ -112,14 +113,12 @@ fi
 mkdir -p tmp/lol
 # The bin/ scripts' dev tools (TypeScript, Biome), pinned by bun.lock; nothing is vendored.
 bun install --frozen-lockfile >&2
-for tool in ccache mold; do
-  command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
-done
 # The gate lints with CI's versions, never another one. Without them everything else still builds and
 # tests; bin/check refuses (75) until they are there. CI's legs take only what they use.
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
   (cd web && bun install --frozen-lockfile) >&2
   bun scripts/pinned-tools.ts >&2 || echo "bin/setup: note: bin/check refuses until bin/setup has fetched them" >&2
+  need_speed
   need_tidy
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then

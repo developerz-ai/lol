@@ -440,7 +440,8 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   if (asanBuild) await configure(c.steps, c.root, 'asan', cxx, true);
   // What GCC built is tested as in a small container, what Clang built as on any machine: CI runs
   // both on every change, so each condition is seen once and none costs a run of its own.
-  const bareBox = !/clang/.test(cxx.cxx);
+  const gcc = !/clang/.test(cxx.cxx);
+  const bareBox = gcc;
   if (has('asan')) {
     await build(c.steps, c.root, 'asan');
     await asanTests(c, await holds.testEnv(), bareBox);
@@ -486,7 +487,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
         ...tsanLabels(isNightly(c.env)),
         '--no-tests=error',
       ],
-      { cwd: c.root, env: await holds.testEnv(), heavy: true },
+      { cwd: c.root, env: await holds.testEnv(), heavy: true, fixedAddresses: gcc },
     );
   }
   if (has('bench')) {

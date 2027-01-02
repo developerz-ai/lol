@@ -174,9 +174,10 @@ export function provenCxx(root: string, preset: string): string | undefined {
 /**
  * Past these a step is stuck (a stalled download), not slow. A cold configure builds every
  * dependency (Boost, OpenSSL) through vcpkg: half an hour on a laptop, so the limit sits above it.
+ * A cold sanitizer build had 444 of its 699 files after an hour on eight shared cores.
  */
 export const CONFIGURE_LIMIT_MS = 45 * 60_000;
-export const BUILD_LIMIT_MS = 60 * 60_000;
+export const BUILD_LIMIT_MS = 120 * 60_000;
 
 /** vcpkg's words for a download that failed at the server's end or on the way: worth another try,
  * unlike a wrong address or hash. */
