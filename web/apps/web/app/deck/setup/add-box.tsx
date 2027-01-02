@@ -10,6 +10,7 @@ import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId, RelayLink } from '../store/types';
+import form from './form.module.scss';
 import { ServerForm } from './server-form';
 
 export function AddBox(props: {
@@ -47,7 +48,7 @@ export function AddBox(props: {
         }
       >
         {(one) => (
-          <>
+          <div class={form.form}>
             <Show when={online().length > 1}>
               <SelectField
                 label={t('setup.server.relay')}
@@ -57,7 +58,7 @@ export function AddBox(props: {
               />
             </Show>
             <ServerForm autofocus relay={one()} onAdded={go} />
-          </>
+          </div>
         )}
       </Show>
     </Sheet>

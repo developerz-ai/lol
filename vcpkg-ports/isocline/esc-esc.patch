@@ -1,0 +1,40 @@
+isocline: Esc pressed twice is Esc. Applies after unbound-keys.patch.
+
+Why: ESC ESC was the start of a key with Alt (macOS sends Alt-Left as ESC ESC [ D), and for the rest
+of it the editor took the long wait, which is for a sequence that comes in pieces over a slow line.
+So two quick presses, or Alt-Esc, were a key that nobody knows, a second late, and a key pressed in
+that second was lost with them.
+
+What: behind ESC ESC the editor waits as long as behind a lone ESC. Nothing, or anything but the `[`
+or `O` of a sequence, makes it one Esc, and what came is the next key. The same for Alt-Esc from a
+terminal that has a sequence for it (ESC [ 27 ; 3 ; 27 ~).
+
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -206,6 +206,10 @@
+   if (key == KEY_RUBOUT) {
+     code = KEY_BACKSP | mods;
+   }
++  // lol: alt+esc is esc, as where it comes as ESC ESC
++  else if (code == WITH_ALT(KEY_ESC)) {
++    code = KEY_ESC;
++  }
+   // ctrl+'_' is translated to '\x1F' on Linux, translate it back
+   else if (key == key_char('\x1F') && (mods & KEY_MOD_ALT) == 0) {
+     key = '_';
+--- a/src/tty_esc.c
++++ b/src/tty_esc.c
+@@ -385,7 +385,12 @@
+ 
+   // treat ESC ESC as Alt modifier (macOS sends ESC ESC [ [A-D] for alt-<cursor>)
+   if (peek == KEY_ESC) {
+-    if (!tty_readc_noblock(tty, &peek, esc_timeout)) goto alt;
++    // lol: esc pressed twice, or alt+esc, unless a sequence is right behind it
++    if (!tty_readc_noblock(tty, &peek, esc_initial_timeout)) return KEY_ESC;
++    if (peek != '[' && peek != 'O') {
++      tty_cpush_char(tty, peek);
++      return KEY_ESC;
++    }
+     mods |= KEY_MOD_ALT;
+   }
+ 

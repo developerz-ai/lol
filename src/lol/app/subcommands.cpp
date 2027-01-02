@@ -5,6 +5,7 @@
 #include "lol/app/io_context.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/model_choices.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/new_release.hpp"
 #include "lol/app/profiles.hpp"
@@ -29,6 +30,7 @@
 #include "lol/ui/markdown.hpp"
 #include "lol/ui/style.hpp"
 #include "lol/ui/terminal.hpp"
+#include "lol/ui/text.hpp"
 #include "lol/update/github_http.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
@@ -371,6 +373,31 @@ std::vector<config::Provider> configured_providers() {
     return providers;
 }
 
+// The models of `p`, a line each: for a person what each costs beside it, as `/model` has it; into
+// a pipe or a file the names alone, which scripts read. Whether any had a price to show.
+bool print_models(const config::Provider& p, std::span<const provider::ModelInfo> models) {
+    if (::isatty(STDOUT_FILENO) == 0) {
+        for (const auto& m : models) {
+            std::println("{}/{}", p.name, m.id);
+        }
+        return false;
+    }
+    std::size_t widest = 0;
+    for (const auto& m : models) {
+        widest = std::max(widest, ui::text::width(m.id));
+    }
+    bool priced = false;
+    for (const auto& m : models) {
+        ui::ModelChoice choice{.model = m.id};
+        set_price(choice, m, p.url);
+        const auto price = ui::price_text(choice);
+        priced = priced || !price.empty();
+        const auto room = price.empty() ? 0 : widest - ui::text::width(m.id) + 3;
+        std::println("{}/{}{}{}", p.name, m.id, std::string(room, ' '), price);
+    }
+    return priced;
+}
+
 } // namespace
 
 int run_models(const cli::Models& models) {
@@ -398,18 +425,17 @@ int run_models(const cli::Models& models) {
             ++failures;
             continue;
         }
-        for (const auto& m : listed->models) {
-            std::println("{}/{}", p.name, m.id);
-        }
+        const bool priced = print_models(p, listed->models);
         if (const auto failed = stdout_failed()) { // before the age, as a terminal shows both
             return *failed;
         }
         std::println(stderr,
-                     "{}: {} models, updated {}{}",
+                     "{}: {} models, updated {}{}{}",
                      p.name,
                      listed->models.size(),
                      ui::show::ago(std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now() - listed->fetched)),
+                     priced ? " · $ in / out per M" : "",
                      listed->stale ? "; asking again" : "");
         if (listed->stale) {
             old.push_back(p);

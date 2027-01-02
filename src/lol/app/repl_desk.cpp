@@ -242,8 +242,7 @@ std::string ReplDesk::clean(std::string_view text) const {
 }
 
 std::string ReplDesk::brief(std::string_view text) const {
-    const auto safe = clean(text);
-    return std::string{agent::first_line(safe)};
+    return agent::opening(clean(text));
 }
 
 void ReplDesk::begin(const std::string& prompt) {
@@ -779,7 +778,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         lines.push_back(std::move(l));
     }
     if (auto where = work_elsewhere(session_, launched_in_); !where.empty()) {
-        lines.push_back(clean(where));
+        std::ranges::move(ui::text::wrap_line(clean(where), width(), 2), std::back_inserter(lines));
     }
     if (refused) {
         std::ranges::move(cure, std::back_inserter(lines));
@@ -1334,8 +1333,7 @@ void ReplDesk::usage() {
         // Taken up again: the rows of the agents above are of this part.
         lines.push_back(" of that  " + spent_text(here) + "  since it was opened here");
     }
-    const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
-    const auto totals = session_.usage_since(today);
+    const auto totals = session_.usage_since(ui::show::day_start(std::chrono::system_clock::now()));
     if (!totals) {
         lines.push_back(" today    unknown: " + totals.error());
     } else {
@@ -1378,7 +1376,7 @@ void ReplDesk::usage() {
 
 void ReplDesk::bug(const std::string& text) {
     const auto staff = session_.staff_now();
-    auto lines = file_bug_report(
+    const auto report = file_bug_report(
         {.text = text,
          .cwd = session_.repo_root().empty() ? session_.cwd() : session_.repo_root(),
          .owner = session_.command_owner(),
@@ -1390,7 +1388,10 @@ void ReplDesk::bug(const std::string& text) {
                     {"compact", staff.compact.first()}},
          .scrubber = &session_.scrubber(),
          .narrow = true});
-    std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
+    std::vector<std::string> lines;
+    for (const auto& line : report) {
+        std::ranges::move(ui::text::wrap_line(clean(line), width(), 2), std::back_inserter(lines));
+    }
     out_.say_all(lines);
 }
 
@@ -1566,9 +1567,9 @@ void ReplDesk::wait_tick(const std::stop_token& stop, bool owed) {
 }
 
 std::vector<std::string>
-ReplDesk::frame_locked(const ui::RunView& view, bool running, std::size_t& held) const {
+ReplDesk::frame_locked(const ui::RunView& view, bool running, std::size_t& held) {
     std::vector<std::string> frame;
-    frame = picks_.render(width(), style_); // none, most of the time
+    frame = picks_.render(width(), screen_.held_room(), style_); // none, most of the time
     held = frame.size();
     if (compacting_) {
         frame.emplace_back(" ● compacting the conversation · Esc stops it");

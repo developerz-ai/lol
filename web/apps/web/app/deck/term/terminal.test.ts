@@ -408,3 +408,39 @@ describeStage(
     },
   },
 );
+
+const queued = browser();
+describeStage(
+  'task-queued',
+  (it) => {
+    const state = () => it.page().find('[data-state]')?.getAttribute('data-state');
+
+    test('the terminal of a task that waits for its turn opens when that has come', async () => {
+      it.stage().nav.go({ at: 'session', session: 'home/5', tab: 'term' });
+      await it.until(() => queued.fake.terminals.length === 1);
+      const el = it.page().find(PLACE);
+      if (el === null) expect.unreachable('no place for the screen');
+      it.page().resize(el, { width: 600, height: 300 });
+      await it.until(() => it.stage().term('home/5') !== undefined);
+      const opened = it.stage().sizes.length;
+      // As the relay has it: it is asked, and says no.
+      const code = 'not_started';
+      it.stage().term('home/5')?.end({ code, message: 'It waits in the queue.' });
+      await it.settle();
+      expect(it.text('main')).toContain('It waits in the queue.');
+      it.stage().set('home/5', { model: 'another' });
+      await it.settle();
+      expect([state(), it.stage().sizes.length]).toEqual(['ended', opened]);
+      it.stage().set('home/5', { state: 'starting' });
+      await it.settle();
+      expect(state()).toBe('live');
+      expect(it.stage().sizes.length).toBeGreaterThan(opened);
+      // One that ended for another reason waits for a hand, whatever the task does.
+      it.stage().term('home/5')?.end({ code: 'not_running', message: 'Its terminal is gone.' });
+      it.stage().set('home/5', { state: 'working' });
+      await it.settle();
+      expect(state()).toBe('ended');
+    });
+  },
+  { globals: queued.globals },
+);

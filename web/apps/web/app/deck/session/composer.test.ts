@@ -268,6 +268,65 @@ describeStage('task-works', (it) => {
     await it.press('Keep it');
     expect(it.asked('session.close')).toEqual([]);
   });
+
+  test('a file goes on when its task is left, and ends in what is written there', async () => {
+    const { deck, nav } = it.stage();
+    const { upload } = deck;
+    let end: { done: (path: string) => void; fail: (error: Error) => void } | undefined;
+    (deck as { upload: typeof upload }).upload = (_, file, options) => {
+      options?.onProgress?.(file.size / 2);
+      return new Promise((done, fail) => {
+        end = { done, fail };
+      });
+    };
+    const attach = async (name: string): Promise<void> => {
+      const clipboardData = { files: [new File(['xy'], name)] };
+      const preventDefault = (): void => undefined;
+      it.page().fire(it.page().find(FIELD), 'paste', { clipboardData, preventDefault });
+      await it.settle();
+    };
+    const leaves = async (): Promise<void> => {
+      nav.go({ at: 'fleet' });
+      await it.until(() => it.page().find(FIELD) === null);
+    };
+    const comes = async (): Promise<void> => {
+      nav.go({ at: 'session', session: 'home/1' });
+      await it.until(() => it.page().find(FIELD) !== null);
+    };
+    await it.type(FIELD, 'look at');
+    await attach('a.bin');
+    await leaves();
+    end?.done('up/a.bin');
+    await it.settle();
+    expect(it.kept.get('lol.draft.home/1')).toBe('{"text":"look at @up/a.bin "}');
+    await comes();
+    expect(fieldSays(it)).toBe('look at @up/a.bin ');
+
+    await attach('b.bin');
+    await leaves();
+    await comes();
+    expect(it.text('main')).toContain('b.bin, 50%');
+    end?.done('up/b.bin');
+    await it.until(() => fieldSays(it) === 'look at @up/a.bin @up/b.bin ');
+    expect(it.text('main')).not.toContain('b.bin, 50%');
+
+    // One that fails says so wherever one is, and there as well.
+    await attach('c.bin');
+    await leaves();
+    end?.fail(it.stage().refuse({ code: 'too_large', message: 'The disk is full.' }));
+    await it.until(() => it.text().includes('c.bin: The disk is full.'));
+    await comes();
+    expect(it.text('main')).toContain('c.bin: The disk is full.');
+    await it.press('Remove c.bin');
+    // Who closed the task has no use for it.
+    await attach('d.bin');
+    await leaves();
+    it.stage().drop('home/1');
+    end?.fail(it.stage().refuse({ code: 'not_found', message: 'This session is gone.' }));
+    await it.settle();
+    expect(it.text()).not.toContain('This session is gone.');
+    (deck as { upload: typeof upload }).upload = upload;
+  });
 });
 
 describeStage('task-done', (it) => {

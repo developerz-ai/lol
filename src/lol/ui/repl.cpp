@@ -410,8 +410,7 @@ void Repl::after_key(long key, KeyAction action, std::string_view input) {
     if (action == KeyAction::enter || action == KeyAction::quit ||
         (action == KeyAction::pass && key == kEnter)) {
         ending_ = input;
-    } else if (action == KeyAction::pass &&
-               (key == kCtrlC || key == kCtrlG || (key == kCtrlD && input.empty()))) {
+    } else if (action == KeyAction::pass && input.empty() && (key == kCtrlG || key == kCtrlD)) {
         ending_ = "";
     }
 }
@@ -518,6 +517,14 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
     if (const auto picks = picks_key(key); picks && input.empty() && handler_.pick(*picks)) {
         return KeyAction::handled;
     }
+    if (key == kCtrlL) { // from the history search, too: typing_ stays as that set it
+        // Not the editor's clear: it wipes the live area. The screen lays out what it shows again.
+        if (auto r = screen_.relayout(); !r) {
+            const std::scoped_lock lock{mutex_};
+            screen_error_ = std::move(r.error());
+        }
+        return KeyAction::handled;
+    }
     if (const auto done = on_list_key(key, input)) {
         typing_ = true;
         entered_ = *done == KeyAction::enter;
@@ -539,7 +546,7 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
         return KeyAction::handled;
     case kCtrlC:
         if (!input.empty()) {
-            return KeyAction::pass; // the editor clears the text (and returns an empty line)
+            return KeyAction::pass; // as Esc does
         }
         if (quit_armed_ && now - *quit_armed_ <= options_.quit_window) {
             return KeyAction::quit;
@@ -575,13 +582,6 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
         return KeyAction::handled;
     case kF1:
         return KeyAction::handled; // the editor's help scrolls in rows the screen does not know
-    case kCtrlL:
-        // Not the editor's clear: it wipes the live area. The screen lays out what it shows again.
-        if (auto r = screen_.relayout(); !r) {
-            const std::scoped_lock lock{mutex_};
-            screen_error_ = std::move(r.error());
-        }
-        return KeyAction::handled;
     default:
         return KeyAction::pass;
     }
@@ -636,7 +636,7 @@ std::expected<void, Error> Repl::run() {
             return {}; // Ctrl-D on an empty prompt, Ctrl-C twice, or input closed
         }
         if (trim(line).empty()) {
-            continue; // Ctrl-C cleared the text
+            continue; // Ctrl-G on the empty prompt
         }
         quit_armed_.reset();
         // A paste shown as its mark is never a command, whatever it starts with.

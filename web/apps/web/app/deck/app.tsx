@@ -31,6 +31,7 @@ import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
 import { nothingOpen, staysNewest } from './nav/newest';
+import { createPageTop, type PageTop } from './nav/page-top';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
@@ -53,7 +54,7 @@ import { quiet } from './store/relay';
 import type { Deck, DeckId } from './store/types';
 import { later } from './term/browser-host';
 import { EarlyKeys } from './term/early-keys';
-import { onKeyboard, type Seen } from './term/keyboard';
+import { keepInSight, onKeyboard, type Seen, tellStyles } from './term/keyboard';
 import { createPool, PoolContext } from './term/pool';
 import { DesksContext, hearsOfDesks } from './term/splits';
 
@@ -149,16 +150,36 @@ function Frame(): JSX.Element {
   const onSession = (): boolean => nav.place().at === 'session';
   const follow = useFollow();
   const [seen, setSeen] = createSignal<Seen | null>(null);
-  onSettled(() =>
-    onKeyboard(visualViewport, window, () => document.documentElement.clientHeight, setSeen),
-  );
+  onSettled(() => {
+    const root = document.documentElement;
+    return onKeyboard(
+      visualViewport,
+      window,
+      () => root.clientHeight,
+      (seen) => {
+        tellStyles(root.style, seen);
+        setSeen(seen);
+      },
+    );
+  });
+  // Once for each height: who looks elsewhere on the page meanwhile is not called back.
+  const height = createMemo(() => seen()?.height);
+  createEffect(height, (height) => {
+    if (height !== undefined) keepInSight(document.activeElement);
+  });
+  let main: HTMLElement | undefined;
+  let top: PageTop | undefined;
+  onCleanup(() => top?.stop());
+  // What lol wrote has its own way to where one reads (`transcript-view.tsx`).
+  const visit = createMemo(() => (onSession() ? undefined : nav.visit()));
+  createEffect(visit, (visit) => {
+    if (main === undefined) return;
+    top ??= createPageTop(main, later);
+    top.show(visit);
+  });
   return (
     <div
       class={[styles.frame, seen() ? styles.typing : !onSession() && styles.barred] as string[]}
-      style={{
-        '--seen': seen() === null ? undefined : `${seen()?.height}px`,
-        '--seen-from': seen() === null ? undefined : `${seen()?.offsetTop}px`,
-      }}
       // What is pressed are the links and buttons in it.
       ref={(el) => {
         el.addEventListener('click', follow);
@@ -168,10 +189,19 @@ function Frame(): JSX.Element {
       <Apart instead={<PlainNav />}>
         <Sidebar />
       </Apart>
-      <main class={styles.main} id="main">
-        <Apart>
-          <RelayLines />
-        </Apart>
+      <main
+        ref={(el) => {
+          main = el;
+        }}
+        class={styles.main}
+        id="main"
+      >
+        {/* Over a keyboard is room for what one writes, and little more. */}
+        <Show when={seen() === null}>
+          <Apart>
+            <RelayLines />
+          </Apart>
+        </Show>
         <Pages />
       </main>
       {/* A task's page has its own line to write in down there, and who types goes nowhere else. */}
@@ -180,6 +210,7 @@ function Frame(): JSX.Element {
           <BottomBar />
         </Apart>
       </Show>
+      <div class={styles.covered} data-edge-bar />
       <Errored fallback={(error, reset) => <Unopened error={error()} again={reset} />}>
         <Sheets />
       </Errored>

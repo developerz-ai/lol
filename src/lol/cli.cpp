@@ -147,7 +147,8 @@ constexpr std::array kSubcommands{
                .usage = "usage: lol models [profile]",
                .help = R"(usage: lol models [profile]
 
-  lol models              every provider/model ref, one per line
+  lol models              every provider/model ref, one per line; on a terminal with
+                          the price of a million tokens, in and out
   lol models work         only the providers of profile "work"
   lol models | grep glm   find a name for -m or /model
 

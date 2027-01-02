@@ -54,9 +54,12 @@ public:
     [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
 
     // `left`: until the answers are taken as they stand. Unset: a message's questions, which wait
-    // for the user, and which Esc ends.
-    [[nodiscard]] std::vector<std::string>
-    render(std::size_t width, std::optional<std::chrono::seconds> left, const Style& style) const;
+    // for the user, and which Esc ends. At most `rows` rows: the marked pick is among them, whole
+    // unless it alone takes more.
+    [[nodiscard]] std::vector<std::string> render(std::size_t width,
+                                                  std::size_t rows,
+                                                  std::optional<std::chrono::seconds> left,
+                                                  const Style& style) const;
 
 private:
     std::vector<Pick> picks_;

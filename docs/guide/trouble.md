@@ -41,8 +41,11 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 | `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
 | `git is not installed` | lol works, but makes no branches, commits or pull requests: install `git` |
+| `git refuses …, as another user owns it` | mostly a project that is mounted into a container. git does nothing there until you have run the command in that line, in the container: `git config --global --add safe.directory <project>` |
+| `[fallback] left out: …` | that row of `~/.lol/config.toml` is not used, so nothing stands in when its model goes down. It names a provider you do not have, or two of different profiles ([fallbacks](models-and-cost.md#a-model-that-stands-in-when-one-goes-down)) |
 | `cannot create …/.lol` | lol keeps its state in your home directory, and cannot write there (common in containers): `export HOME=…` to a directory you can write |
 | `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol`. The system's own words for it, `No space left on device`, mean the same |
+| `stopped before git: lol cannot write in …` | the directory for temporary files is full: `df -h /tmp`. lol reads a commit or a push before it goes, and needs a little room there for that, so none is made. Free some, or start lol with `TMPDIR` set to another directory |
 | `its file system has no file locks` | `~/.lol` is on a network disk that cannot lock files: keep it on a local one, and link it |
 | `cannot start a thread` | your user or container is at its limit of processes: end some, or raise it (`ulimit -u`, docker's `--pids-limit`) |
 | `this session cannot be saved` | the work goes on, but a `lol -c` would begin at the last saved step. The line says why, mostly a full disk; lol tells you when it works again |

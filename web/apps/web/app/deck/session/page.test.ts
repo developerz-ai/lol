@@ -1,6 +1,7 @@
 // The task's page as a browser runs it: the real components over a made-up deck.
 import { expect, test } from '@ultimat3/testing';
 import { describeStage } from '../../../test/stage';
+import { BESIDE, ROOMY } from '../parts/media';
 import { agent, at, call, result, words } from './sample';
 
 const FIELD = 'main textarea';
@@ -129,17 +130,25 @@ describeStage('task-works', (it) => {
   });
 
   test('Stop and Escape stop it, and Escape in a list or a sheet does not', async () => {
+    const hasKeys = () => (document.activeElement as unknown) === it.page().find(FIELD);
+    // On a phone the keyboard would come up over what one reads.
+    it.media.add('(pointer: coarse)');
     await it.press('Stop');
-    expect(it.asked('session.esc')).toHaveLength(1);
+    expect(hasKeys()).toBe(false);
+    it.media.delete('(pointer: coarse)');
+    await it.press('Stop');
+    // The button goes with the work, and what is typed next is for lol: not `t` for a terminal.
+    expect(hasKeys()).toBe(true);
+    const stopped = it.asked('session.esc').length;
     await it.type(FIELD, '/');
     expect(it.text('div[role="listbox"]')).toContain('/goalwork until it is done');
     expect(await it.key(FIELD, 'Escape')).toBe(true);
     expect(it.page().find('div[role="listbox"]')).toBeNull();
-    const view = it.page().find('main [data-pane="agent"] > div');
-    const field = it.page().find(FIELD);
-    it.page().fire(view, 'keydown', { key: 'Escape', target: field });
-    await it.settle();
-    expect(it.asked('session.esc')).toHaveLength(2);
+    // Nor one that gives up a word an input method puts together.
+    await it.key(FIELD, 'Escape', { isComposing: true });
+    expect(it.asked('session.esc')).toHaveLength(stopped);
+    await it.key(FIELD, 'Escape');
+    expect(it.asked('session.esc')).toHaveLength(stopped + 1);
   });
 
   test('what lol drew in columns stays in columns, and a long one is cut', async () => {
@@ -242,11 +251,14 @@ describeStage('task-done', (it) => {
     expect(text).not.toContain('Failed');
   });
 
-  test('New task here clears it, and the field is for a goal', async () => {
+  test('New task here clears it, and what stands in the field is for a goal', async () => {
+    await it.type(FIELD, 'the refunds');
+    await it.press('Message');
     await it.press('New task here');
     expect(it.asked('session.reset')).toEqual([{ session: 'home/3' }]);
     expect(it.button('Goal')?.getAttribute('aria-pressed')).toBe('true');
-    await it.type(FIELD, 'the refunds');
+    expect((it.page().find(FIELD) as { value?: string } | null)?.value).toBe('the refunds');
+    expect(it.kept.get('lol.draft.home/3')).toBe('{"text":"the refunds","as":"goal"}');
     await it.press('Send');
     expect(it.asked('session.say')).toEqual([{ session: 'home/3', text: '/goal the refunds' }]);
   });
@@ -261,11 +273,40 @@ describeStage('task-done', (it) => {
     expect(it.asked('session.say').at(-1)).toEqual({ session: 'home/3', text: 'why the lock?' });
   });
 
+  test('who went on while it is cleared or closed is not called back', async () => {
+    it.stage().set('home/3', { state: 'done' });
+    for (const [name, words] of [
+      ['session.reset', 'New task here'],
+      ['session.close', 'Close'],
+    ] as const) {
+      let answer = (): void => undefined;
+      it.stage().answer(
+        name,
+        () =>
+          new Promise((done) => {
+            answer = () => done(null);
+          }),
+      );
+      it.stage().nav.go({ at: 'session', session: 'home/3' });
+      await it.until(() => it.text('main h1') === 'acme/api');
+      await it.pick('More for this task', words);
+      it.stage().nav.go({ at: 'session', session: 'home/4' });
+      await it.until(() => it.text('main').includes('Needs you'));
+      answer();
+      await it.settle();
+      expect(it.stage().nav.place()).toEqual({ at: 'session', session: 'home/4' });
+    }
+    it.stage().answer('session.close', it.stage().usual('session.close'));
+    it.stage().nav.go({ at: 'session', session: 'home/3' });
+    await it.settle();
+  });
+
   test('closing one that is done asks nothing', async () => {
     it.stage().set('home/3', { state: 'done' });
     await it.settle();
+    const before = it.asked('session.close').length;
     await it.pick('More for this task', 'Close');
-    expect(it.asked('session.close')).toEqual([{ session: 'home/3' }]);
+    expect(it.asked('session.close').slice(before)).toEqual([{ session: 'home/3' }]);
   });
 });
 
@@ -407,3 +448,25 @@ describeStage('task-long', (it) => {
     expect(it.text('main')).toContain('The task began here');
   });
 });
+
+describeStage(
+  'task-works',
+  (it) => {
+    test('a server that is away says so on the page of its task, and gives no old numbers', async () => {
+      await it.until(() => /cpu/.test(it.text('main aside')));
+      it.stage().setBox('home/box-1', {
+        state: 'offline',
+        why: { code: 'offline', message: 'No route to box-1.', fix: 'Is it switched on?' },
+      });
+      await it.settle();
+      expect(it.text('main section')).toContain('No route to box-1. Is it switched on?');
+      expect(it.text('main aside')).toContain('box-1');
+      expect(it.text('main aside')).not.toMatch(/cpu|mem|disk/);
+      it.stage().setBox('home/box-1', { state: 'online', why: undefined });
+      await it.settle();
+      expect(it.text('main')).not.toContain('No route to box-1.');
+      expect(it.text('main aside')).toMatch(/cpu/);
+    });
+  },
+  { media: [ROOMY, BESIDE] },
+);

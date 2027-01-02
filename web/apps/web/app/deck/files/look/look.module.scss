@@ -429,7 +429,7 @@
     text-underline-offset: 0.2em;
 
     @media (hover: hover) {
-      &:hover {
+      @include t.hover {
         text-decoration-color: currentcolor;
       }
     }
@@ -508,7 +508,7 @@
   font-family: inherit;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 
@@ -599,7 +599,7 @@
     block-size: t.stroke(thick);
   }
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 
@@ -829,7 +829,7 @@
   font-family: inherit;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('bg-soft');
     color: t.role('fg-strong');
   }
@@ -959,7 +959,7 @@
   font-family: inherit;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('bg-soft');
     color: t.role('fg-strong');
   }
@@ -1097,7 +1097,7 @@
   text-underline-offset: 0.2em;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 

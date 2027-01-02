@@ -1,5 +1,6 @@
 // The files of a folder, as somebody uses them: from a terminal, to a file, and back.
-import { afterEach, expect, test } from '@ultimat3/testing';
+import { afterAll, afterEach, beforeAll, expect, test } from '@ultimat3/testing';
+import { fakeField } from '../../../test/fake-field';
 import { type Driver, describeStage } from '../../../test/stage';
 import { draftOf, hasDrafts, keepDraft } from './drafts';
 import { readText, writtenAs } from './line-ends';
@@ -95,6 +96,11 @@ const files = (it: Driver): void => {
     await it.press('Files');
     await it.until(() => it.text('dialog').includes('notes.txt'));
   };
+  let takeAway = (): void => {};
+  beforeAll(() => {
+    takeAway = fakeField(it, () => true);
+  });
+  afterAll(() => takeAway());
   afterEach(async () => {
     it.stage().nav.close();
     await it.settle();
@@ -131,7 +137,7 @@ const files = (it: Driver): void => {
     await it.until(() => text()?.value === kept);
     await it.type('dialog textarea', 'const b = 2;\n');
     await it.press('Read');
-    expect([code(), text()]).toEqual(['const b = 2;\n', null]);
+    expect([code(), text()?.getAttribute('hidden')]).toEqual(['const b = 2;\n', '']);
     expect(it.text('dialog')).toContain('Not saved');
     await it.press('Save');
     await it.until(() => it.text('dialog').includes('Saved'));
@@ -264,7 +270,7 @@ const files = (it: Driver): void => {
     expect(text()?.value).toBe('mine\n');
     await it.press('Save');
     await it.press('Open what is on the server');
-    await it.until(() => text() === null && code() === 'a\nb\n');
+    await it.until(() => text()?.getAttribute('hidden') === '' && code() === 'a\nb\n');
   });
 
   test('typed back to what the server has, the next change is one of that', async () => {

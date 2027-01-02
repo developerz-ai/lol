@@ -66,6 +66,24 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
     CHECK(fix(named, http(401)) == "lol connect https://llm.example");
 }
 
+TEST_CASE("app: what came from lol on the web is put right on its page", "[app]") {
+    // Failure first: it named `lol connect` or `lol init`, which both refuse to change it here.
+    auto paged = kWork;
+    paged.from_web = true;
+    for (const auto& error : {http(401),
+                              http(403),
+                              Error{.kind = ErrorKind::broken,
+                                    .message = "header 'authorization' holds a line break"}}) {
+        const auto none = no_list(paged, error, {});
+        CHECK(none.key);
+        CHECK(none.change == "change its key in lol on the web, under Providers");
+        CHECK_FALSE(none.fix().contains("lol connect"));
+    }
+    const auto url = fix(paged, http(404));
+    CHECK(url.ends_with("or: change its url in lol on the web, under Providers"));
+    CHECK_FALSE(url.contains("lol init"));
+}
+
 TEST_CASE("app: a key that cannot be sent is the key's fault, not the url's", "[app]") {
     const auto none = no_list(kEnv,
                               {.kind = ErrorKind::broken,

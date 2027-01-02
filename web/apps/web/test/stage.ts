@@ -45,6 +45,7 @@ export interface Driver {
   choose(label: string, words: string, typed?: string): Promise<void>;
   /** What is chosen in it. */
   chosen(label: string): string;
+  /** Presses it there, and it bubbles; answers whether the browser was kept from doing its own. */
   key(selector: string, key: string, more?: Readonly<Record<string, unknown>>): Promise<boolean>;
   /** Lets answers arrive and the page draw. */
   settle(): Promise<void>;
@@ -63,6 +64,9 @@ export interface Driver {
 const root = join(import.meta.dir, '..', '..', '..');
 /** The whole deck is built, on a machine that does other things too. */
 const BUILD_MS = 240_000;
+
+/** Where Solid keeps an `onKeyDown`. */
+type Delegated = Element & { readonly _$$keydown?: (event: unknown) => void };
 
 const within = function* (from: Element | null): Generator<Element> {
   for (let node = from; node !== null; node = node.parentNode as Element | null) yield node;
@@ -388,17 +392,31 @@ export const describeStage = (
       },
       chosen: (label) => String((called(label) as { value: string }).value),
       key: async (selector, key, more) => {
-        let stopped = false;
-        mounted().fire(selector, 'keydown', {
-          key,
+        let [prevented, stopped] = [false, false];
+        const event = {
+          ...{ key, target: mounted().find(selector) },
           preventDefault: () => {
+            prevented = true;
+          },
+          stopPropagation: () => {
             stopped = true;
           },
-          stopPropagation: () => undefined,
-          ...more,
-        });
+          get defaultPrevented() {
+            return prevented;
+          },
+        };
+        const path = [...within(event.target)];
+        // As in a browser: outwards through all that listens itself, and only then through what has
+        // an `onKeyDown`, which Solid hears at the document.
+        for (const [node, hear] of [
+          ...path.map((node) => [node, node.listenerFor?.('keydown')] as const),
+          ...path.map((node) => [node, (node as Delegated)._$$keydown] as const),
+        ]) {
+          if (!stopped) hear?.call(node, Object.assign(event, { currentTarget: node }, more));
+          mounted().flush();
+        }
         await settle();
-        return stopped;
+        return prevented;
       },
       asked: (name) =>
         stage()

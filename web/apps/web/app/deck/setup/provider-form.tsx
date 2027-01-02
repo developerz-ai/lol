@@ -84,7 +84,7 @@ export function ProviderForm(props: ProviderFormProps): JSX.Element {
       <Show when={props.provider === undefined ? kind() : 'other'} keyed>
         {(chosen) =>
           chosen === 'router' ? (
-            <RouterSignIn relay={props.relay} onDone={props.onDone} />
+            <RouterSignIn relay={props.relay} onDone={props.onDone} onCancel={props.onCancel} />
           ) : (
             <KeyForm
               relay={props.relay}

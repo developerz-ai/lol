@@ -69,7 +69,7 @@ export const indexOf = (names: readonly string[]): Index => {
  */
 export const readAsked = (typed: string, dir: string): Asked => {
   const bare = typed.trim().replace(/^["'`(<[]+|["'`)>\],;]+$/g, '');
-  const [, path = bare, line] = /^(.+?)(?::|\(|#L)(\d*)(?:[:,.-].*|\).*)?$/s.exec(bare) ?? [];
+  const [, path = bare, line] = /^(.*?)(?::|\(|#L)(\d*)(?:[:,.-].*|\).*)?$/s.exec(bare) ?? [];
   const root = `${dir === '/' ? '' : dir}/`;
   const isWhole = path.startsWith(root);
   const text = isWhole ? path.slice(root.length) : path.replace(/^(?:\.\/)+/, '');
@@ -83,7 +83,7 @@ export const readAsked = (typed: string, dir: string): Asked => {
   }
   // As git writes it.
   if (/^[ab]\/./.test(text)) texts.push(text.slice(2));
-  // `name:` is on its way to a line.
+  // `name:` is on its way to a line, and `:42` has no name.
   return { texts, ...(isWhole && { isWhole }), ...(line && { line: Number(line) }) };
 };
 

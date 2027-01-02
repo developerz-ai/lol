@@ -5,8 +5,9 @@
 
   inline-size: min(t.rem(600px), 100vw - t.space(8));
   max-inline-size: none;
-  max-block-size: min(t.rem(520px), 100dvh - t.space(16));
-  margin: 12dvh auto auto;
+  max-block-size: min(#{t.rem(520px)}, #{t.seen()} - #{t.space(16)});
+  inset-block-start: var(--seen-from, 0rem);
+  margin: t.seen(0.12) auto auto;
   padding: 0;
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(xl);
@@ -23,7 +24,7 @@
   // The keyboard takes the lower half: the field stays on top, the list between them.
   @include t.respond-down(md) {
     inline-size: 100%;
-    block-size: 100dvh;
+    block-size: t.seen();
     max-block-size: none;
     margin: 0;
     border: 0;

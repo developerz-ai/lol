@@ -5,6 +5,7 @@
   "changes": "Changes",
   "count": "{added} lines added, {removed} removed",
   "difference": "Show the difference",
+  "discard": "Discard",
   "end": "Go to the end",
   "find": {
     "at": "{at} of {all}",

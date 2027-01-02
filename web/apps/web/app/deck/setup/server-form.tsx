@@ -2,10 +2,11 @@
 
 import type { JSX } from '@solidjs/web';
 import type { Problem } from '@web/protocol';
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import { Button } from '../parts/button';
 import { Choice, type Option, TextField } from '../parts/field';
 import { useT } from '../parts/text';
+import { useToast } from '../parts/toast';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
@@ -36,6 +37,11 @@ export function ServerForm(props: {
   const [checked, setChecked] = createSignal(false);
   const [problems, setProblems] = createSignal<readonly Problem[]>([]);
   const [busy, setBusy] = createSignal(false);
+  const toast = useToast();
+  let gone = false;
+  onCleanup(() => {
+    gone = true;
+  });
 
   const brought = (): boolean => props.relay.key()?.source === 'brought';
   const ways = createMemo((): readonly Option<How>[] => [
@@ -85,29 +91,37 @@ export function ServerForm(props: {
     setBusy(true);
     const servers = fresh();
     const secret = how() === 'password' ? password() : undefined;
+    const relay = props.relay.id;
     const added: DeckId[] = [];
-    const failed: Problem[] = [];
+    const failed: unknown[] = [];
     try {
       if (how() === 'own') {
-        await deck.call(props.relay.id, 'key.set', own.input());
+        await deck.call(relay, 'key.set', own.input());
       }
       for (const server of servers) {
         try {
           const box = await deck.call(
-            props.relay.id,
+            relay,
             'box.add',
             secret === undefined ? server : { ...server, password: secret },
           );
           added.push(box.id);
         } catch (error) {
-          failed.push(problemOf(error));
+          failed.push(error);
         }
       }
     } catch (error) {
-      failed.push(problemOf(error));
+      failed.push(error);
+    }
+    if (gone) {
+      // Whoever went on meanwhile stays where they are, and hears of it there.
+      for (const error of failed) toast.fail(error);
+      const names = added.map((id) => deck.box(id)?.name ?? id).join(', ');
+      if (added.length > 0) toast.say(t('setup.server.added', { names }));
+      return;
     }
     setBusy(false);
-    setProblems(failed);
+    setProblems(failed.map(problemOf));
     if (added.length === 0) return;
     setChecked(false);
     setPassword('');

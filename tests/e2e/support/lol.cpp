@@ -80,8 +80,10 @@ std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& 
     return Captured{.exit = *exit, .out = child->out(), .err = child->err()};
 }
 
-std::expected<Child, std::string>
-LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args, bool pty) const {
+std::expected<Child, std::string> LolWorld::start(const std::filesystem::path& cwd,
+                                                  std::vector<std::string> args,
+                                                  bool pty,
+                                                  int cols) const {
     args.insert(args.begin(), exe_.string());
     // Wide enough for a line that names the repo, however long the TMPDIR it is in: a wrapped line
     // hides the text a case waits for.
@@ -90,7 +92,7 @@ LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args,
                                      .env = env(pty),
                                      .stdin_data = {},
                                      .pty = pty,
-                                     .pty_cols = kTerminalCols,
+                                     .pty_cols = cols,
                                      .pty_rows = kTerminalRows});
 }
 

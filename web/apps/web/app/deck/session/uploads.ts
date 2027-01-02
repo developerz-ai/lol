@@ -1,8 +1,10 @@
-// Files on their way to the server. Each ends as an `@path` in the text, or says why not.
+// Files on their way to the server of a task. They go on when its page is left: each ends as an
+// `@path` in what is written to lol there, or says why not.
 import type { Problem } from '@web/protocol';
-import { type Accessor, createSignal, onCleanup } from 'solid-js';
-import { problemOf } from '../store/error';
+import { type Accessor, createSignal } from 'solid-js';
+import { problemOf, relayError } from '../store/error';
 import type { Deck, DeckId } from '../store/types';
+import { readDraft, withPath, writeDraft } from './compose';
 
 export interface Upload {
   readonly id: number;
@@ -20,19 +22,32 @@ export interface Uploads {
   add(files: readonly File[]): void;
   /** Gives it up, or takes a failed one off the list. */
   drop(id: number): void;
+  /** The field of that task is in view and takes the paths itself. Returns how to stop. */
+  into(field: (path: string) => void): () => void;
 }
 
-export const createUploads = (
-  deck: Pick<Deck, 'upload'>,
+const tasks = new Map<DeckId, Uploads>();
+
+/** Those of one task, whoever has its page open. `fail` tells it where that is not in view. */
+export const uploadsOf = (
+  deck: Pick<Deck, 'upload' | 'session'>,
   session: DeckId,
-  done: (path: string) => void,
+  fail: (error: unknown) => void,
 ): Uploads => {
+  const known = tasks.get(session);
+  if (known !== undefined) return known;
+  const store = (): Storage => localStorage;
+  let field: ((path: string) => void) | undefined;
+  const done = (path: string): void => {
+    if (field !== undefined) field(path);
+    else {
+      const kept = readDraft(store, session);
+      writeDraft(store, session, { ...kept, text: withPath(kept.text, path) });
+    }
+  };
   const [all, setAll] = createSignal<readonly Upload[]>([]);
   const running = new Map<number, AbortController>();
   let last = 0;
-  onCleanup(() => {
-    for (const each of running.values()) each.abort();
-  });
 
   const patch = (id: number, next: Partial<Upload>): void => {
     setAll((list) => list.map((each) => (each.id === id ? { ...each, ...next } : each)));
@@ -56,13 +71,20 @@ export const createUploads = (
       remove(id);
     } catch (error) {
       if (stop.signal.aborted) remove(id);
-      else patch(id, { why: problemOf(error) });
+      else {
+        const why = problemOf(error);
+        patch(id, { why });
+        // Who closed the task has no use for it.
+        if (field === undefined && deck.session(session) !== undefined) {
+          fail(relayError({ ...why, message: `${file.name}: ${why.message}` }));
+        }
+      }
     } finally {
       running.delete(id);
     }
   };
 
-  return {
+  const uploads: Uploads = {
     all,
     busy: () => all().some((each) => each.why === undefined),
     add: (files) => {
@@ -72,5 +94,13 @@ export const createUploads = (
       running.get(id)?.abort();
       remove(id);
     },
+    into: (next) => {
+      field = next;
+      return () => {
+        if (field === next) field = undefined;
+      };
+    },
   };
+  tasks.set(session, uploads);
+  return uploads;
 };

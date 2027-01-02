@@ -69,7 +69,10 @@
     @include t.transition(background-color);
   }
 
-  &:hover::after,
+  @include t.hover('::after') {
+    background: t.role('fg-muted');
+  }
+
   &:active::after {
     background: t.role('fg-muted');
   }

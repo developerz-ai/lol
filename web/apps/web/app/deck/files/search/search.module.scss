@@ -54,7 +54,7 @@
   color: t.role('fg-muted');
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 
@@ -150,7 +150,7 @@
   text-align: start;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.05);
   }
 

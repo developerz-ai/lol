@@ -4,10 +4,10 @@
 // It stands on a grid of 14 by 11. In a tab of 16 px one step is one pixel, and in every multiple
 // of it the edges stay sharp: a height of 22, 44 or 55 px is a good one, 20 is not.
 
-/** The same on a dark ground and on a light one: this yellow holds its edge on white without a ring. */
+/** Two colours and no third. This yellow holds its edge on white without a ring. */
 export const SMILE = '#ffcc00';
-export const INK = '#18181d';
-export const PAPER = '#fafafc';
+/** The ground of the app: its icon stands on the screen it opens with and has no edge there. */
+export const INK = '#0e0f12';
 
 export const MARK_BOX = '0 0 14 11';
 /** The two bars: x, and what they share. */
@@ -28,7 +28,7 @@ export interface MarkColours {
 }
 
 /** On a dark ground, as the pages have it, and on a light one: the README on GitHub has both. */
-export const ON_DARK: MarkColours = { bars: PAPER, face: SMILE, mouth: INK };
+export const ON_DARK: MarkColours = { bars: SMILE, face: SMILE, mouth: INK };
 export const ON_LIGHT: MarkColours = { bars: INK, face: SMILE, mouth: INK };
 
 /** The mark's own shapes, for a picture outside a page. */

@@ -265,7 +265,7 @@ export abstract class ScriptedSessions {
   async terminal(id: string, cols: number, rows: number, sink: TermSink) {
     this.ready();
     const { lol, session } = this.find(id);
-    if (session.state === 'queued') throw refuse('invalid', 'It waits for its turn.');
+    if (session.state === 'queued') throw refuse('not_started', 'It waits for its turn.');
     if (lol !== null) return lolTerminal(lol, sink);
     return shellTerminal(sink, {
       ...{ host: this.hostname, home: HOME, dir: session.dir, cols, rows },

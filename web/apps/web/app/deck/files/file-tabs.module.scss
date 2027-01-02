@@ -100,7 +100,7 @@
     block-size: t.rem(14px);
   }
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.11);
     color: t.role('fg-strong');
   }

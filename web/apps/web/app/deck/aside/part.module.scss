@@ -44,10 +44,8 @@
   text-align: start;
   cursor: pointer;
 
-  @media (hover: hover) {
-    &:hover {
-      color: t.role('fg-strong');
-    }
+  @include t.hover {
+    color: t.role('fg-strong');
   }
 
   @media (pointer: coarse) {

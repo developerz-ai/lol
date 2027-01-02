@@ -75,15 +75,22 @@ struct Endpoint {
 [[nodiscard]] std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                                         const Endpoint& endpoint);
 
-// Refuses to send the key in clear text: https, or http to a loopback host (a local model).
+// Whether a key may go there, whatever `endpoint` holds: https, or http to this machine. Never in
+// clear text over a network.
 [[nodiscard]] std::expected<void, Error> check_endpoint(const Endpoint& endpoint);
+
+// Whether a request may go out to it as it is: where a key may go, and without one also in clear
+// text over one's own network. That is a literal private or link-local address, but for those that
+// clouds keep a machine's credentials at, `host.docker.internal`, and a name that ends in `.local`.
+[[nodiscard]] std::expected<void, Error> check_request(const Endpoint& endpoint);
 
 // Anthropic dialect: x-api-key + anthropic-version, or Bearer + anthropic-version for a token;
 // OpenAI dialects: Bearer.
 [[nodiscard]] std::vector<net::Header>
 auth_headers(Dialect dialect, std::string_view key, bool bearer = false);
 
-// A GET without a body: model lists, key status, pool status.
+// A GET without a body: model lists, key status, pool status. A server in clear text on one's own
+// network cannot send it on: that would reach hosts which check_request() refuses.
 [[nodiscard]] net::Request http_get(std::string url, std::vector<net::Header> headers);
 
 } // namespace lol::provider

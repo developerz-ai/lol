@@ -82,7 +82,6 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
     std::vector<ui::ModelChoice> out;
     const auto current = config::listed_id(facts.current); // whatever its hosts
     for (const auto& p : listing.providers) {
-        const auto paid = provider::billing_at(p.url);
         const SourceNames names{listing, facts, p};
         for (const auto& m : p.models) {
             const auto info = facts.info(p.name, m.id).value_or(provider::ModelInfo{});
@@ -96,25 +95,29 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                 .model = m.id,
                 .source = source.empty() ? own_name(p.name) : source,
                 .name = source.empty() ? shown_name(p.name) : names.of(source),
-                .billing = info.billing,
                 .family = agent::model_family(meant),
                 .context = static_cast<std::uint64_t>(std::max<std::int64_t>(info.context, 0)),
-                .price_in = info.pricing ? std::optional{info.pricing->in} : std::nullopt,
-                .price_out = info.pricing ? std::optional{info.pricing->out} : std::nullopt,
                 .intel = score ? std::optional{score->value} : std::nullopt,
                 .current = current == p.name + "/" + m.id};
-            if (choice.billing.empty()) {
-                choice.billing = paid == "metered" && costs_nothing(info) ? "free" : paid;
-            }
-            // A router bills by the account: a free model of a metered one costs nothing all the
-            // same.
-            if (choice.billing == "metered" && named_free(m.id)) {
-                choice.billing = "free";
-            }
+            set_price(choice, info, p.url);
             out.push_back(std::move(choice));
         }
     }
     return out;
+}
+
+void set_price(ui::ModelChoice& choice, const provider::ModelInfo& info, const std::string& url) {
+    choice.price_in = info.pricing ? std::optional{info.pricing->in} : std::nullopt;
+    choice.price_out = info.pricing ? std::optional{info.pricing->out} : std::nullopt;
+    choice.billing = info.billing;
+    if (choice.billing.empty()) {
+        const auto paid = provider::billing_at(url);
+        choice.billing = paid == "metered" && costs_nothing(info) ? "free" : paid;
+    }
+    // A router bills by the account: a free model of a metered one costs nothing all the same.
+    if (choice.billing == "metered" && named_free(choice.model)) {
+        choice.billing = "free";
+    }
 }
 
 std::vector<ui::Source>

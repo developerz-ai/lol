@@ -64,10 +64,8 @@
   text-decoration-color: t.role('fg-muted');
   text-underline-offset: 0.2em;
 
-  @media (hover: hover) {
-    &:hover {
-      text-decoration-color: currentcolor;
-    }
+  @include t.hover {
+    text-decoration-color: currentcolor;
   }
 }
 

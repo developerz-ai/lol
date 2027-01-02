@@ -158,7 +158,7 @@ std::string probe_cache_key(std::string_view name, std::string_view base_url) {
 
 boost::asio::awaitable<std::expected<Capabilities, Error>>
 probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
+    if (auto safe = check_request(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
     const auto key = probe_cache_key(endpoint.name, endpoint.base_url);

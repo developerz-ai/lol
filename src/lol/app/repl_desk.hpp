@@ -241,7 +241,7 @@ private:
     // The rows under the prompt. `running`: `view` is of the run at work; `held`: how many of the
     // first rows are a question's.
     [[nodiscard]] std::vector<std::string>
-    frame_locked(const ui::RunView& view, bool running, std::size_t& held) const;
+    frame_locked(const ui::RunView& view, bool running, std::size_t& held);
     [[nodiscard]] std::filesystem::path attach_root() const;
 
     [[nodiscard]] std::size_t width() const { return screen_.size().cols; }
@@ -250,7 +250,7 @@ private:
     // and then no keys, for a code inside a key would hide it. Before any cut: half a key is no
     // longer one the scrubber knows.
     [[nodiscard]] std::string clean(std::string_view text) const;
-    // The first line of it.
+    // The first line of it, and `…` when there is more.
     [[nodiscard]] std::string brief(std::string_view text) const;
 
     // Plain text only: a styled line goes to out_ with its parts cleaned.

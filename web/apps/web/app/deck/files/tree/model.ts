@@ -1,10 +1,13 @@
 // The tree without its markup: its rows, the one that has the keys, the field for a name, and what
 // is done with a row. What is on the server is read as folders are opened, and kept true.
+import { EMPTY_STAMP } from '@web/protocol';
 import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
 import type { Repos } from '../../git/repos';
 import type { Deck, DeckId } from '../../store/types';
+import { type Draft, keepDraft } from '../drafts';
 import type { Names } from '../names';
 import { above, between, inFolder, isIn, isUnder, nameOf } from '../paths';
+import { texts } from '../places';
 import type { ReposHere } from '../repos-here';
 import type { FilesState } from '../window-state';
 import { createArrivals } from './arrivals';
@@ -160,11 +163,21 @@ export const createTreeModel = (of: TreeModelOf) => {
     leave: (): void => {
       setField(undefined);
     },
-    /** Does what the field was for; it rejects with why not, and the field stays. */
-    name: async ({ kind, path: was }: Naming, path: string): Promise<void> => {
-      if (was === undefined) await deeds.make(path, kind);
-      else if (was !== path) await deeds.move(was, path);
+    /**
+     * Does what the field was for; it rejects with why not, and the field stays. `early`: what is
+     * typed by then for a new file, which stands open as soon as it is there.
+     */
+    name: async ({ kind, path: was }: Naming, path: string, early = () => ''): Promise<void> => {
       const isNew = was === undefined;
+      const write = (): void => {
+        const made: Draft = { text: '', ends: '\n', stamp: EMPTY_STAMP };
+        const text = early();
+        texts.keep(box, path, made);
+        if (text !== '') keepDraft(box, path, { ...made, text });
+        state.show(path, { isKept: true, keys: 'file', isNew: true });
+      };
+      if (isNew) await deeds.make(path, kind, kind === 'file' ? write : undefined);
+      else if (was !== path) await deeds.move(was, path);
       const own = isNew && kind === 'dir' ? [path] : [];
       const way = [...between(untrack(state.dir), path), ...own];
       state.unfold(way);
@@ -172,7 +185,6 @@ export const createTreeModel = (of: TreeModelOf) => {
       await folders.open(way);
       setActive(path);
       setField(undefined);
-      if (isNew && kind === 'file') state.show(path, { isKept: true, keys: 'file' });
     },
     /** Where the row is once it is dropped here; `undefined`: nowhere else than it is, or in itself. */
     landing: (item: Item, dir: string): string | undefined =>

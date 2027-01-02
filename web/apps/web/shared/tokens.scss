@@ -50,6 +50,22 @@
   }
 }
 
+/// How much of the window's height can be seen: all of it, or what a phone's keyboard leaves
+/// (`app/deck/term/keyboard.ts`). Where that begins is `var(--seen-from, 0rem)`.
+@function seen($share: 1) {
+  @return calc(var(--seen, 100dvh) * #{$share});
+}
+
+/// Under a mouse, and under nothing else: a finger leaves what it pressed last as if it were still on
+/// it. `$which`: of them only these, as `:not(:disabled)`.
+@mixin hover($which: '') {
+  @media (hover: hover) {
+    &:hover#{$which} {
+      @content;
+    }
+  }
+}
+
 /// What a machine says: a path, a branch, a host, a command.
 @mixin machine {
   font-family: var(--font-mono);

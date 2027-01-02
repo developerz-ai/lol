@@ -33,6 +33,10 @@ struct ModelChoice {
     bool current = false;          // in use now
 };
 
+// What a million tokens in and out cost: `$3 / $15`, `sub ($1.25 / $10)`, `free`; empty: nobody
+// says.
+[[nodiscard]] std::string price_text(const ModelChoice& m);
+
 // How one source stands, for its row and the heading of its block.
 struct Source {
     std::string profile{};

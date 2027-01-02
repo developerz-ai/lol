@@ -49,8 +49,10 @@ public:
         std::chrono::milliseconds timeout = std::chrono::seconds{90}) const;
 
     // `lol args...` left running (pipe or pty), for REPL and kill tests.
-    [[nodiscard]] std::expected<Child, std::string>
-    start(const std::filesystem::path& cwd, std::vector<std::string> args, bool pty) const;
+    [[nodiscard]] std::expected<Child, std::string> start(const std::filesystem::path& cwd,
+                                                          std::vector<std::string> args,
+                                                          bool pty,
+                                                          int cols = kTerminalCols) const;
 
 private:
     TempDir home_;

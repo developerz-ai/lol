@@ -29,6 +29,19 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kMaxConfigBytes = std::size_t{1024} * 1024;
 
+// Around what the relay of lol on the web wrote, which finds it by the same two lines
+// (web/packages/relay/src/box/config.ts).
+constexpr std::string_view kWebOpen = "# >>> lol on the web >>>";
+constexpr std::string_view kWebClose = "# <<< lol on the web <<<";
+
+// That part of `text`, its marks included. Empty: there is none, or a hand has cut it.
+std::string_view web_block(std::string_view text) {
+    const auto open = text.find(kWebOpen);
+    const auto close = open == std::string_view::npos ? open : text.find(kWebClose, open);
+    return close == std::string_view::npos ? std::string_view{}
+                                           : text.substr(open, close + kWebClose.size() - open);
+}
+
 std::string errno_text(int err) {
     return std::generic_category().message(err);
 }
@@ -292,7 +305,15 @@ std::pair<std::uint32_t, std::uint32_t> position(const toml::node& node) {
     return {node.source().begin.line, node.source().begin.column};
 }
 
-std::expected<Config, Error> parse_root(std::string_view source, const toml::table& root) {
+std::expected<Config, Error>
+parse_root(std::string_view source, std::string_view text, const toml::table& root) {
+    const auto block = web_block(text);
+    const auto from_web = [&](const toml::table& table) {
+        const auto lines = [](std::string_view part) { return std::ranges::count(part, '\n'); };
+        const auto before = lines(block.empty() ? text : text.substr(0, text.find(block)));
+        const auto line = static_cast<std::ptrdiff_t>(table.source().begin.line) - 1;
+        return line > before && line < before + lines(block);
+    };
     Config config;
     std::vector<ProviderTable> tables;
     // toml::table iterates in key order; errors are reported in file order.
@@ -392,6 +413,7 @@ std::expected<Config, Error> parse_root(std::string_view source, const toml::tab
             !added) {
             return std::unexpected(std::move(added.error()));
         }
+        config.providers.back().from_web = from_web(*found.table);
     }
     return config;
 }
@@ -488,17 +510,61 @@ std::string quoted(const std::string& value) {
     return std::move(out).str();
 }
 
-// Provider tables in vector order (their priority), then [fallback], then [search].
-std::string serialize(const Config& config) {
-    std::string out = "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or "
-                      "\"!command\" (none: keyless)\n";
-    for (const auto& provider : config.providers) {
-        out += std::format("\n[{}]\nurl = {}\n", provider.name, quoted(provider.url));
-        if (!provider.key.empty()) { // keyless: no key line
-            out += std::format("key = {}\n", quoted(provider.key));
+// The fields of a provider's table, in the order they are written.
+constexpr std::array<std::pair<std::string_view, std::string Provider::*>, 3> kFields{
+    {{"url", &Provider::url}, {"key", &Provider::key}, {"sort", &Provider::sort}}};
+
+// `url = "…"`, and so on; an empty one (keyless) has none.
+std::vector<std::string> fields_of(const Provider& provider) {
+    std::vector<std::string> out;
+    for (const auto& [name, value] : kFields) {
+        if (!(provider.*value).empty()) {
+            out.push_back(std::format("{} = {}", name, quoted(provider.*value)));
         }
-        if (!provider.sort.empty()) {
-            out += std::format("sort = {}\n", quoted(provider.sort));
+    }
+    return out;
+}
+
+std::string table_of(const Provider& provider) {
+    auto out = std::format("[{}]\n", provider.name);
+    for (const auto& field : fields_of(provider)) {
+        out += field + "\n";
+    }
+    return out;
+}
+
+constexpr std::string_view kHead =
+    "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\" (none: "
+    "keyless)";
+
+// The comments of `text` that have a line of their own, but for lol's and what is in `block`.
+std::string comments_of(std::string_view text, std::string_view block) {
+    std::string out;
+    std::size_t next = 0;
+    for (std::size_t at = 0; at < text.size(); at = next) {
+        next = std::min(text.find('\n', at), text.size() - 1) + 1;
+        const auto line = text.substr(at, next - at);
+        const auto first = line.find_first_not_of(" \t");
+        const bool in_block =
+            !block.empty() && at >= text.find(block) && at < text.find(block) + block.size();
+        if (first != std::string_view::npos && line[first] == '#' && !in_block &&
+            !line.starts_with(kHead)) {
+            out += line;
+        }
+    }
+    return out;
+}
+
+// The whole file anew: provider tables in vector order (their priority), then [fallback], then
+// [search]. Of `old`, the file it replaces, the lines of lol on the web and the comments stay.
+std::string serialize(const Config& config, std::string_view old) {
+    auto block = web_block(old);
+    auto out = std::format("{}\n{}", kHead, comments_of(old, block));
+    for (const auto& provider : config.providers) {
+        if (!provider.from_web) {
+            out += "\n" + table_of(provider);
+        } else if (!block.empty()) { // all of them, in one piece
+            out += std::format("\n{}\n", std::exchange(block, {}));
         }
     }
     if (!config.fallbacks.empty()) {
@@ -521,6 +587,179 @@ std::string serialize(const Config& config) {
         }
     }
     return out;
+}
+
+// The places toml++ gives in a text: a line, and a code point in it, both from 1.
+class Places {
+public:
+    explicit Places(std::string_view text) : text_{text} {
+        for (auto at = text.find('\n'); at != std::string_view::npos;
+             at = text.find('\n', at + 1)) {
+            lines_.push_back(at + 1);
+        }
+    }
+
+    // Where a line starts; the end of the text for one past the last.
+    [[nodiscard]] std::size_t line(std::size_t number) const {
+        return number <= lines_.size() ? lines_.at(number - 1) : text_.size();
+    }
+
+    [[nodiscard]] std::size_t at(const toml::source_position& place) const {
+        auto out = line(place.line);
+        for (auto left = place.column; left > 1 && out < text_.size(); --left) {
+            do {
+                ++out;
+            } while (out < text_.size() &&
+                     (static_cast<unsigned char>(text_[out]) & 0xC0U) == 0x80U);
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool blank(std::size_t number) const {
+        return text_.substr(line(number), line(number + 1) - line(number))
+                   .find_first_not_of(" \t\r\n") == std::string_view::npos;
+    }
+
+private:
+    std::string_view text_;
+    std::vector<std::size_t> lines_{0};
+};
+
+// `length` bytes from `at` on become `with`.
+struct Edit {
+    std::size_t at = 0;
+    std::size_t length = 0;
+    std::string with{};
+};
+
+// The whole lines from `first` to `last`.
+Edit cut(const Places& places, std::size_t first, std::size_t last) {
+    return {.at = places.line(first), .length = places.line(last + 1) - places.line(first)};
+}
+
+Edit cut_table(const Places& places, const toml::table& table) {
+    std::size_t first = table.source().begin.line;
+    std::size_t last = table.source().end.line; // of its head alone
+    for (auto&& [key, node] : table) {
+        first = std::min<std::size_t>(first, key.source().begin.line);
+        last = std::max<std::size_t>(last, node.source().end.line);
+    }
+    // Of the blank lines around it one stays.
+    const bool apart = first == 1 || places.blank(first - 1);
+    return cut(places, first, last + (apart && places.blank(last + 1) ? 1 : 0));
+}
+
+void change_table(std::string_view text,
+                  const Places& places,
+                  const toml::table& table,
+                  const Provider& provider,
+                  std::vector<Edit>& edits) {
+    const auto replace = [&](const toml::node& node, std::string with) {
+        const auto at = places.at(node.source().begin);
+        edits.push_back(
+            {.at = at, .length = places.at(node.source().end) - at, .with = std::move(with)});
+    };
+    if (table.is_inline()) { // { url = "…", key = "…" }
+        std::string all;
+        for (const auto& field : fields_of(provider)) {
+            all += (all.empty() ? "" : ", ") + field;
+        }
+        replace(table, std::format("{{ {} }}", all));
+        return;
+    }
+    Edit more; // what it does not have yet goes below its url, written as that is (`router.url`)
+    std::string_view as;
+    for (auto&& [key, node] : table) {
+        if (key.str() == "url") {
+            const auto line = places.line(key.source().begin.line);
+            as = text.substr(line, places.at(key.source().begin) - line);
+            more.at = places.line(node.source().end.line + 1);
+        }
+    }
+    for (const auto& [name, value] : kFields) {
+        const auto& wanted = provider.*value;
+        const auto* node = table.get(name);
+        if (node == nullptr && !wanted.empty()) {
+            more.with += std::format("{}{} = {}\n", as, name, quoted(wanted));
+        } else if (node != nullptr && wanted.empty()) {
+            edits.push_back(cut(places, node->source().begin.line, node->source().end.line));
+        } else if (node != nullptr && node->value_or(std::string{}) != wanted) {
+            replace(*node, quoted(wanted));
+        }
+    }
+    if (!more.with.empty()) {
+        edits.push_back(std::move(more));
+    }
+}
+
+// `text`, which reads as `was`, with only the tables changed that differ in `now`. nullopt: it
+// takes more than that. The caller reads the result back: a table can be written in ways this does
+// not know.
+std::optional<std::string> edited(std::string text, const Config& was, const Config& now) {
+    if (was.search != now.search || was.fallbacks != now.fallbacks) {
+        return std::nullopt;
+    }
+    if (!text.ends_with('\n')) {
+        text += '\n';
+    }
+    const toml::table root = toml::parse(text);
+    const Places places{text};
+    std::vector<Edit> edits;
+    for (const auto& provider : was.providers) {
+        const auto dot = provider.name.find('.');
+        const auto* table = root.get_as<toml::table>(provider.name.substr(0, dot));
+        if (table != nullptr && dot != std::string::npos) {
+            table = table->get_as<toml::table>(provider.name.substr(dot + 1));
+        }
+        if (table == nullptr) {
+            return std::nullopt;
+        }
+        const auto then = std::ranges::find(now.providers, provider.name, &Provider::name);
+        if (then == now.providers.end()) {
+            edits.push_back(cut_table(places, *table));
+        } else if (*then != provider) {
+            change_table(text, places, *table, *then, edits);
+        }
+    }
+    std::ranges::stable_sort(edits, {}, &Edit::at);
+    std::string out;
+    std::size_t done = 0;
+    for (const auto& edit : edits) {
+        if (edit.at < done) {
+            return std::nullopt; // two tables in one another's lines
+        }
+        out += std::string_view{text}.substr(done, edit.at - done);
+        out += edit.with;
+        done = edit.at + edit.length;
+    }
+    out += std::string_view{text}.substr(done);
+    for (const auto& provider : now.providers) {
+        if (!std::ranges::contains(was.providers, provider.name, &Provider::name)) {
+            out += (out.ends_with("\n\n") ? "" : "\n") + table_of(provider);
+        }
+    }
+    return out;
+}
+
+// Why `text` must not take the place of the file: it would not load back as exactly this config
+// (a provider named like a profile, or a bad name).
+std::optional<Error> wrong(std::string_view text, const Config& config, const std::string& source) {
+    const auto refused = [](std::string why) {
+        return Error{.code = Code::invalid, .message = "not saved: " + std::move(why), .fix = {}};
+    };
+    if (text.size() > kMaxConfigBytes) {
+        return refused("the config would be larger than 1 MiB, which load refuses");
+    }
+    const auto reloaded = parse(text, source);
+    if (!reloaded) {
+        return refused(reloaded.error().message);
+    }
+    if (reloaded->providers != config.providers || reloaded->search != config.search ||
+        reloaded->fallbacks != config.fallbacks) {
+        return refused("the providers would not load back as written (a provider and a profile "
+                       "share a name?)");
+    }
+    return std::nullopt;
 }
 
 // The bytes of a config file, at most kMaxConfigBytes.
@@ -572,7 +811,7 @@ std::expected<Config, Error> parse(std::string_view text, std::string_view sourc
     // caught right here and never crosses into lol.
     try {
         const toml::table root = toml::parse(text, source);
-        return parse_root(source, root);
+        return parse_root(source, text, root);
     } catch (const toml::parse_error& err) {
         return std::unexpected(invalid(source, err.source(), err.description()));
     }
@@ -626,26 +865,29 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
                   .message = std::format("cannot create {}: {}", dir.string(), made.message()),
                   .fix = {}});
     }
-    // What is written must load back as exactly this config (a provider named like a profile, or
-    // a bad name, would not): check before replacing the file.
-    const auto text = serialize(config);
-    if (text.size() > kMaxConfigBytes) {
-        return std::unexpected(Error{.code = Code::invalid,
-                                     .message = "not saved: the config would be larger than 1 MiB, "
-                                                "which load refuses",
-                                     .fix = {}});
+    std::optional<std::string> old;
+    if (fs::is_regular_file(target, ec)) {
+        auto read = load_text(target);
+        if (!read) {
+            return std::unexpected(std::move(read.error()));
+        }
+        old = std::move(*read);
     }
-    auto reloaded = parse(text, target.string());
-    if (!reloaded) {
-        return std::unexpected(Error{
-            .code = Code::invalid, .message = "not saved: " + reloaded.error().message, .fix = {}});
+    std::string text;
+    if (const auto was = parse(old.value_or(std::string{}), target.string());
+        was && old && !old->empty()) {
+        for (const auto& provider : was->providers) {
+            if (provider.from_web && !std::ranges::contains(config.providers, provider)) {
+                return std::unexpected(web_owns(provider));
+            }
+        }
+        text = edited(*old, *was, config).value_or(std::string{});
     }
-    if (reloaded->providers != config.providers || reloaded->search != config.search ||
-        reloaded->fallbacks != config.fallbacks) {
-        return std::unexpected(Error{.code = Code::invalid,
-                                     .message = "not saved: the providers would not load back as "
-                                                "written (a provider and a profile share a name?)",
-                                     .fix = {}});
+    if (text.empty() || wrong(text, config, target.string())) {
+        text = serialize(config, old.value_or(std::string{}));
+    }
+    if (auto why = wrong(text, config, target.string())) {
+        return std::unexpected(std::move(*why));
     }
     auto temp = TempFile::create(dir);
     if (!temp) {
@@ -654,16 +896,10 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
     if (auto written = temp->write_all(text); !written) {
         return written;
     }
-    // The file is rewritten from what lol read: comments and layout go. The old one stays beside
-    // it as <name>.bak (0600: it may hold a key) until the next save.
-    if (fs::is_regular_file(target, ec)) {
+    if (old) { // it stays beside the new one until the next save, 0600: it may hold a key
         auto backup = TempFile::create(dir);
         if (!backup) {
             return std::unexpected(std::move(backup.error()));
-        }
-        auto old = load_text(target);
-        if (!old) {
-            return std::unexpected(std::move(old.error()));
         }
         if (auto copied = backup->write_all(*old); !copied) {
             return copied;
@@ -673,6 +909,17 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
         }
     }
     return temp->commit(target);
+}
+
+Error web_owns(const Provider& provider) {
+    return Error{
+        .code = Code::invalid,
+        .message =
+            std::format("{} comes from lol on the web: change it there, under Providers, and "
+                        "it arrives here by itself",
+                        provider.name),
+        .fix = R"(for one of your own beside it: lol connect <its url> <another profile>; where )"
+               R"(that page is gone: delete the two "lol on the web" lines in ~/.lol/config.toml)"};
 }
 
 std::expected<fs::path, Error> lol_home(const EnvLookup& env) {

@@ -53,6 +53,27 @@ TEST_CASE("e2e: the picks at the start: Enter takes them as they stand", "[e2e]"
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: the picks: a decision too long for its row ends in the sign of a cut", "[e2e]") {
+    const std::string question =
+        "Should the nightly export, which writes the archive of the whole "
+        "day to the first bucket, also write it to the second one, and keep "
+        "both for as long as the contract says that we have to?";
+    const auto model =
+        asks(R"({"questions":[{"q":")" + question + R"(","options":["no","yes"]}]})");
+    Repl repl{model};
+    repl.start();
+    repl.type("/goal a bigger goal");
+    REQUIRE(repl.shows("Before I start: 1 pick"));
+    repl.mark();
+    repl.press("\r");
+    REQUIRE(repl.done());
+    const auto cut = question.substr(150, 10) + "…";
+    CHECK(repl.rows().contains(cut)); // `decided: …`, and the report's row
+    const auto rows = repl.rows();
+    CHECK(rows.find(cut, rows.find("decided   ")) != std::string::npos);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: the picks: an arrow changes one, a typed line is an answer of one's own", "[e2e]") {
     const auto model = asks(kTwo);
     Repl repl{model};

@@ -293,6 +293,9 @@ std::string GitStop::prelude(const guards::GitStops& stops) const {
     // line's own shell also from a pipe, a subshell or `bash -c`; its EXIT trap still runs.
     // Its first words are the directory and what git goes by of the shell's exported variables; in
     // a subshell without a trace, which would print them, and with the IFS that splits their names.
+    // What cannot be written there is `__lol_w`, in the words of whoever tried: a full disk is no
+    // silence of lol's. For Bash 3.2 `cat` writes, as its `printf` fails without a word, and the
+    // parentheses are in pairs, as it counts them inside a `$(`.
     // Its own names all start with `__lol_`: a `local` hides the user's exported variable of that
     // name from the program that runs below it, and fails on a readonly one.
     constexpr std::string_view kFunctions =
@@ -301,20 +304,25 @@ std::string GitStop::prelude(const guards::GitStops& stops) const {
         R"(local __lol_at; __lol_at=$(type -P "$1") || __lol_at=; )"
         R"(if [ -z "$__lol_at" ] || declare -F "$__lol_at" >/dev/null; then command "$@"; )"
         R"(else shift; "$__lol_at" "$@"; fi; }}; )"
-        R"(__lol_run() {{ local __lol_a= __lol_d=; )"
+        R"(__lol_run() {{ local __lol_a= __lol_d= __lol_w=; )"
         R"(for __lol_a; do case $__lol_a in commit|push) break;; esac; __lol_a=; done; )"
         R"(if [ -n "$__lol_a" ]; then __lol_a=; )"
-        R"(if __lol_d=$(mktemp -d {0}/XXXXXX) && mkfifo "$__lol_d/go" && )"
+        R"(if __lol_w=$(mktemp -d {0}/XXXXXX 2>&1) && __lol_d=$__lol_w && )"
+        R"(__lol_w=$(mkfifo "$__lol_d/go" 2>&1 && )"
         R"((unset IFS; __lol_e=("$PWD"); for __lol_a in ${{!GIT_CONFIG_@}} )"
         R"(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE HOME XDG_CONFIG_HOME; do )"
-        R"(case $(declare -p $__lol_a) in declare\ -*x*\ $__lol_a=*) )"
+        R"(case $(declare -p $__lol_a) in (declare\ -*x*\ $__lol_a=*) )"
         R"(__lol_e+=("$__lol_a=${{!__lol_a}}");; esac; done; )"
-        R"(printf '%s\0' "${{__lol_e[@]}}" '' "$@" >"$__lol_d/ask") 2>/dev/null; then )"
+        R"(printf '%s\0' "${{__lol_e[@]}}" '' "$@" | cat 2>&7 >"$__lol_d/ask") 7>&1 2>/dev/null); )"
+        R"(then )"
         R"({{ echo "${{__lol_d##*/}}" >&8 && IFS= read -r -t {1} __lol_a <&9 || __lol_a=; )"
-        R"(if [ "$__lol_a" = input ]; then cat >"$__lol_d/in" && echo "${{__lol_d##*/}}" >&8 && )"
-        R"(IFS= read -r -t {1} __lol_a <&9 || __lol_a=; fi; }} 8<>{0}/ask 9<>"$__lol_d/go"; fi; )"
-        R"(if [ "$__lol_a" != go ]; then )"
-        R"([ -n "$__lol_a" ] || echo "stopped before $1: lol did not answer" >&2; )"
+        R"(if [ "$__lol_a" = input ]; then __lol_a=; __lol_w=$(cat 2>&1 >"$__lol_d/in") && )"
+        R"(echo "${{__lol_d##*/}}" >&8 && IFS= read -r -t {1} __lol_a <&9 || __lol_a=; fi; )"
+        R"(}} 8<>{0}/ask 9<>"$__lol_d/go"; fi; )"
+        R"(if [ "$__lol_a" != go ]; then [ -d {0} ] || __lol_w=; )"
+        R"(if [ -n "$__lol_w" ]; then )"
+        R"(echo "stopped before $1: lol cannot write in "{0}": ${{__lol_w##*: }}" >&2; )"
+        R"(elif [ -z "$__lol_a" ]; then echo "stopped before $1: lol did not answer" >&2; fi; )"
         R"(kill -USR1 "$__lol_sh"; exit 1; fi; )"
         R"(if [ -f "$__lol_d/in" ]; then __lol_was "$@" <"$__lol_d/in"; return; fi; fi; )"
         R"(__lol_was "$@"; }}; )";

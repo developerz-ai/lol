@@ -15,7 +15,11 @@ export function PlainNav(props: { readonly bar?: boolean | undefined }): JSX.Ele
   const t = useT();
   const item = (): string | undefined => (props.bar === true ? bar.item : side.link);
   return (
-    <nav class={props.bar === true ? bar.bar : side.sidebar} aria-label={t('deck.nav.label')}>
+    <nav
+      class={props.bar === true ? bar.bar : side.sidebar}
+      data-edge-bar={props.bar === true ? '' : undefined}
+      aria-label={t('deck.nav.label')}
+    >
       <a class={item()} href={linkOf({ at: 'fleet' })}>
         <Icon glyph={iconServer} />
         {t('deck.fleet.title')}

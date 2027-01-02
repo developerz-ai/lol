@@ -25,10 +25,8 @@
   text-align: start;
   cursor: pointer;
 
-  @media (hover: hover) {
-    &:hover {
-      color: t.role('fg');
-    }
+  @include t.hover {
+    color: t.role('fg');
   }
 
   // Room for a finger without room between the lines of text around it.

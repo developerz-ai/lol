@@ -16,6 +16,8 @@ export function Notes(props: {
   /** The text of somebody beside the one of the server is what is shown. */
   readonly isCompared: boolean;
   readonly onCompare: (isOn: boolean) => void;
+  /** What was pressed goes, and the keys with it: they are wanted in the text. */
+  readonly onPressed: () => void;
   /** The file is gone, and so is what was typed in it. */
   readonly onThrowAway: () => void;
   /** To the other end of a file that is here in part, which may take its time. */
@@ -29,7 +31,13 @@ export function Notes(props: {
     return t(`edit.part.${is}`, { shown, all });
   };
   const openTheirs = (): JSX.Element => (
-    <Button small onClick={() => void props.held.read(props.held.draft())}>
+    <Button
+      small
+      onClick={() => {
+        void props.held.read(props.held.draft());
+        props.onPressed();
+      }}
+    >
       {t('deck.files.anew')}
     </Button>
   );
@@ -51,7 +59,13 @@ export function Notes(props: {
                   fallback={
                     <>
                       <Show when={problem().code === 'not_found'}>
-                        <Button small onClick={() => props.held.saveAnew()}>
+                        <Button
+                          small
+                          onClick={() => {
+                            props.held.saveAnew();
+                            props.onPressed();
+                          }}
+                        >
                           {t('edit.saveAnew')}
                         </Button>
                       </Show>

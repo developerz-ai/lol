@@ -1,6 +1,7 @@
 #include "lol/provider/endpoint.hpp"
 
 #include "lol/net/digest.hpp"
+#include "lol/net/url.hpp"
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/json/parse.hpp>
@@ -11,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <format>
 #include <utility>
 
@@ -388,12 +390,85 @@ std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
     if (url.starts_with("http://") && loopback) {
         return {};
     }
-    return std::unexpected(
-        Error{.kind = ErrorKind::config,
-              .message = "provider \"" + endpoint.name +
-                         "\" must use https:// (plain http is only for a local model on "
-                         "localhost); the key is never sent in clear text",
-              .provider = endpoint.name});
+    Error refused{.kind = ErrorKind::config,
+                  .message =
+                      std::format("provider \"{}\" must use https:// (plain http is for this "
+                                  "machine, and without a key for an address of your own "
+                                  "network); the key is never sent in clear text",
+                                  endpoint.name),
+                  .provider = endpoint.name,
+                  .fix = "use https://"};
+    if (const auto there = net::parse_url(url); there && !there->tls) {
+        constexpr std::uint16_t kFirstFree = 1024; // below it only root listens
+        const auto path = there->target.substr(0, there->target.find('?'));
+        const auto here = there->port < kFirstFree ? std::uint16_t{8080} : there->port;
+        refused.fix += std::format(", or a tunnel: ssh -L {0}:localhost:{1} {2}, then "
+                                   "http://localhost:{0}{3} as the url",
+                                   here,
+                                   there->port,
+                                   there->host,
+                                   path == "/" ? "" : path);
+    }
+    return std::unexpected(std::move(refused));
+}
+
+namespace {
+
+// Where clouds give a machine's credentials to whoever asks from it, as far as on_own_network()
+// would let the address through. From cloud-init's data sources and the clouds' SDKs and docs.
+constexpr std::array<std::string_view, 12> kMetadata{
+    "169.254.169.254",    // AWS, Google, Azure, Oracle, OpenStack and most others
+    "169.254.170.2",      // AWS ECS
+    "169.254.170.23",     // AWS EKS
+    "169.254.0.23",       // Tencent, as is said: its docs give only a name
+    "169.254.42.42",      // Scaleway
+    "fd00:ec2::254",      // AWS
+    "fd00:ec2::23",       // AWS EKS
+    "fd00:c1::a9fe:a9fe", // Oracle
+    "fd00:a9fe:a9fe::1",  // Akamai
+    "fd00:42::42",        // Scaleway
+    "fd20:ce::254",       // Google
+    "fe80::a9fe:a9fe",    // OpenStack, Hetzner
+};
+
+// As it is written: an address spelled in another way (`0xc0a80114`, one of IPv4 inside IPv6) is a
+// name like any other, as `192.168.1.20.example.com` is.
+bool on_own_network(const std::string& host) {
+    constexpr std::string_view kMdns = ".local";
+    boost::system::error_code ec{};
+    const auto address = boost::asio::ip::make_address(host, ec);
+    if (ec) {
+        return host == "host.docker.internal" ||
+               (host.ends_with(kMdns) && host.size() > kMdns.size());
+    }
+    if (std::ranges::any_of(kMetadata, [&address](std::string_view known) {
+            return address == boost::asio::ip::make_address(known);
+        })) {
+        return false;
+    }
+    if (address.is_v4()) {
+        const auto b = address.to_v4().to_bytes();
+        return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0U) == 16) ||
+               (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
+    }
+    const auto v6 = address.to_v6();
+    return v6.is_link_local() || (v6.to_bytes()[0] & 0xFEU) == 0xFC; // fc00::/7
+}
+
+} // namespace
+
+std::expected<void, Error> check_request(const Endpoint& endpoint) {
+    auto safe = check_endpoint(endpoint);
+    if (safe) {
+        return safe;
+    }
+    // Read as the client reads it, or the two could mean different hosts. Nothing secret anywhere:
+    // not in the key, before an @, or in the query.
+    const auto there = net::parse_url(endpoint.base_url);
+    if (there && !there->tls && on_own_network(there->host) && secrets_of(endpoint).empty()) {
+        return {};
+    }
+    return safe;
 }
 
 std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key, bool bearer) {
@@ -419,6 +494,7 @@ net::Request http_get(std::string url, std::vector<net::Header> headers) {
     request.method = net::Method::get;
     request.url = std::move(url);
     request.headers = std::move(headers);
+    request.follow_redirects = check_endpoint({.base_url = request.url}).has_value();
     return request;
 }
 

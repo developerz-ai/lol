@@ -101,6 +101,9 @@ test('a line behind the name is where to go, and a colon on its way to one chang
   expect(readAsked('link.cpp(12,5): error', DIR)).toEqual({ texts: ['link.cpp'], line: 12 });
   expect(readAsked('docs/a.md#L7', DIR)).toEqual({ texts: ['docs/a.md'], line: 7 });
   expect(readAsked('link:', DIR)).toEqual({ texts: ['link'] });
+  // Without a name it is one of the file that is open.
+  expect(readAsked(':42', DIR)).toEqual({ texts: [''], line: 42 });
+  expect(readAsked(':', DIR)).toEqual({ texts: [''] });
   expect(readAsked('app/(shop)/page.tsx', DIR).texts[0]).toBe('app/(shop)/page.tsx');
 });
 

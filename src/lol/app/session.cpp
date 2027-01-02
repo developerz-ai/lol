@@ -473,6 +473,12 @@ std::expected<void, Error> Session::open_config() {
                                         wt->path.string()),
                             "start lol -w again"));
         }
+        if (wt->created && !wt->setup) {
+            say_opening(std::format("no setup command in CLAUDE.md or AGENTS.md, so nothing is "
+                                    "installed in the worktree {} (a line such as - Setup: "
+                                    "`npm ci` names one)",
+                                    launch_.run.worktree));
+        }
         cwd_ = wt->path;
         repo_root_ = wt->path;
     }
@@ -506,6 +512,13 @@ void Session::probe_repo() {
     if (tools::find_program("git").empty()) {
         warnings_.push_back("git is not installed: no branches, commits or pull requests until it "
                             "is (your package manager calls it git)");
+    } else if (const auto let_in = repo_root_.empty()
+                                       ? std::nullopt
+                                       : let_git_in(repo_root_, run_within(probe_limit()))) {
+        warnings_.push_back(std::format("git refuses {}, as another user owns it: no branches, "
+                                        "commits or pull requests until you run: {}",
+                                        repo_root_.string(),
+                                        *let_in));
     }
     const auto owner = harness_owner();
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
@@ -630,6 +643,7 @@ std::expected<void, Error> Session::open_net() {
                 .on_new_key = [this] { learn_keys(); },
                 .on_stale = [this](const std::string& provider) { refresh_list(provider); },
                 .fallbacks = config_.fallbacks});
+    std::ranges::copy(hub_->left_out(), std::back_inserter(warnings_));
     refresher_ = std::make_unique<ListRefresher>(io_.get_executor());
     models_ =
         std::make_unique<Models>(ModelsDeps{.hub = *hub_,

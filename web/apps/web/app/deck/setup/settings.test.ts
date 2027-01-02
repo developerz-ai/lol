@@ -163,8 +163,12 @@ describeStage(
     });
 
     test('a provider is added, and removed after a question', async () => {
-      await it.press('Add provider');
-      await it.press('Cancel');
+      for (const kind of ['OpenRouter', 'A router']) {
+        await it.press('Add provider');
+        await it.press(kind);
+        await it.press('Cancel');
+        expect(it.button(kind)).toBeUndefined();
+      }
       await it.press('Add provider');
       await it.press('Another address');
       it.stage().answer('provider.set', (input, at) => ({

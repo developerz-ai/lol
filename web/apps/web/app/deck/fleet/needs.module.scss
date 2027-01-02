@@ -29,7 +29,7 @@
   color: t.role('fg');
   text-decoration: none;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.05);
     color: t.role('fg');
   }

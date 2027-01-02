@@ -1,5 +1,6 @@
 // The agent as a page: what it said and did, what it asks, and the line to it.
 import type { JSX } from '@solidjs/web';
+import type { Problem } from '@web/protocol';
 import { createMemo, createSignal, Show } from 'solid-js';
 import { Empty } from '../parts/empty';
 import { goalOf, isRunning } from '../parts/state';
@@ -49,7 +50,7 @@ const Strip = (props: { readonly onOpen: () => void }): JSX.Element => {
 };
 
 export interface AgentHandle {
-  /** The cursor into the field, for a goal in this folder. */
+  /** The cursor into the field, for a goal in this folder; what stands there stays. */
   compose(): void;
   /** Says a line as if it had been typed. */
   say(line: string): Promise<void>;
@@ -80,9 +81,15 @@ export function AgentView(props: AgentViewProps): JSX.Element {
     transcript?.toEnd();
     await said;
   };
-  props.ref({ compose: () => composer?.write('', 'goal'), say });
+  props.ref({ compose: () => composer?.compose(), say });
 
   const failed = useFeed(feed, (each) => each.why());
+  /** Why nothing moves here, and a line to lol is refused. */
+  const away = createMemo((): Problem | undefined => {
+    const box = deck.box(session().box);
+    if (box?.state !== 'offline') return undefined;
+    return box.why ?? { code: 'offline', message: t('deck.box.noAnswer') };
+  });
   /** The last thing in the transcript is a report, and says itself why it stopped. */
   const reported = useFeed(feed, (each) => {
     const { order, block } = each.transcript();
@@ -97,7 +104,7 @@ export function AgentView(props: AgentViewProps): JSX.Element {
   const listen = (el: HTMLElement): void => {
     el.addEventListener('keydown', (event) => {
       const runs = ['working', 'asking', 'parked'].includes(session().state);
-      if (event.key !== 'Escape' || event.defaultPrevented || !runs) return;
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || !runs) return;
       // A sheet over the page closes itself with the same key.
       if ((event.target as Element).closest('dialog') === null) actions.stop();
     });
@@ -134,7 +141,7 @@ export function AgentView(props: AgentViewProps): JSX.Element {
               </Show>
             }
           >
-            <Show when={failed()}>{(why) => <Trouble problem={why()} />}</Show>
+            <Show when={failed() ?? away()}>{(why) => <Trouble problem={why()} />}</Show>
             <Show when={session().state === 'starting'}>
               <Starting />
             </Show>

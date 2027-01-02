@@ -7,6 +7,7 @@
 #include "lol/config/env.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/index_git.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -28,6 +29,7 @@
 #include <expected>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -152,6 +154,22 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
     return true;
 }
 
+std::optional<std::string> let_git_in(const fs::path& root, const RunCommand& run, uid_t me) {
+    const auto of_another = [me](const fs::path& path) {
+        struct stat st{};
+        return ::stat(path.c_str(), &st) == 0 && st.st_uid != me;
+    };
+    if (!of_another(root) && !of_another(root / ".git")) {
+        return std::nullopt;
+    }
+    const auto asked = git(run, root, {"rev-parse", "--git-dir"});
+    if (!asked) { // the probe of the first request says it of the same git
+        log::warn("git in {}: {}", root.string(), asked.error().message);
+        return std::nullopt;
+    }
+    return tools::gitq::safe_directory_command(asked->err.shown());
+}
+
 namespace {
 
 // Makes `name` ignored in the worktree `tree` before a secret is copied there: a `.env`
@@ -241,6 +259,38 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
     return copied;
 }
 
+bool begins_with_one(std::string_view text, std::initializer_list<std::string_view> words) {
+    const auto said = lower(text);
+    return std::ranges::any_of(words, [&](auto word) { return said.starts_with(word); });
+}
+
+// Where only a word beside it says that `command` is the setup: a prompt (`$ npm ci`), a
+// placeholder (`<url>`) and a clone of the project are examples for a person.
+bool can_run(std::string_view command) {
+    return !command.empty() && command.find_first_of("$<") == std::string_view::npos &&
+           !command.starts_with("git clone");
+}
+
+// The command of a list line such as "- **Setup**: `npm ci` (once)"; empty when it is none. With a
+// second pair of backticks it is a sentence. "Install" alone is mostly the program itself.
+std::string_view listed_setup(std::string_view line) {
+    const auto colon = line.find(':');
+    const auto open = line.find('`');
+    const auto close = open == std::string_view::npos ? open : line.find('`', open + 1);
+    if (!(line.starts_with("- ") || line.starts_with("* ")) || close == std::string_view::npos ||
+        colon > open || line.find('`', close + 1) != std::string_view::npos ||
+        line.substr(colon + 1, open - colon - 1).find_first_not_of(" *_") !=
+            std::string_view::npos) {
+        return {};
+    }
+    auto label = line.substr(2, colon - 2);
+    label.remove_prefix(std::min(label.find_first_not_of(" *_"), label.size()));
+    const auto command = trim(line.substr(open + 1, close - open - 1));
+    return begins_with_one(label, {"setup", "bootstrap", "install dep"}) && can_run(command)
+               ? command
+               : std::string_view{};
+}
+
 bool is_setup_line(std::string_view command, std::string_view comment) {
     const auto cmd = lower(command);
     const auto first = cmd.substr(0, cmd.find(' '));
@@ -261,9 +311,7 @@ bool is_setup_line(std::string_view command, std::string_view comment) {
     }
     // The comment says so when it begins with it (`# install deps`, `# setup: toolchain`); a
     // word further in (`# wipes the db; run setup first`) is no claim about this line.
-    const auto note = lower(trim(comment));
-    return std::ranges::any_of(std::array<std::string_view, 3>{"setup", "install", "bootstrap"},
-                               [&](std::string_view word) { return note.starts_with(word); });
+    return begins_with_one(trim(comment), {"setup", "install", "bootstrap"});
 }
 
 } // namespace
@@ -300,23 +348,38 @@ std::expected<void, Error> check_worktree_name(std::string_view name,
     return {};
 }
 
-std::optional<SetupCommand> setup_command(std::string_view claude_md) {
-    bool bash = false;
-    bool in_commands = false;
+std::optional<SetupCommand> setup_command(std::string_view rules) {
+    std::string heading;
     bool in_fence = false;
-    std::istringstream lines{std::string{claude_md}};
+    std::string shell;
+    std::vector<std::string> block; // the commands in this fence so far
+    std::istringstream lines{std::string{rules}};
     for (std::string raw; std::getline(lines, raw);) {
         const auto line = trim(raw);
         if (line.starts_with("```")) {
+            if (in_fence && heading == "setup" && block.size() == 1 && can_run(block.front())) {
+                return SetupCommand{.line = std::move(block.front()), .shell = std::move(shell)};
+            }
             in_fence = !in_fence;
-            bash = lower(trim(line.substr(3))).starts_with("bash");
+            shell = begins_with_one(trim(line.substr(3)), {"bash"}) ? "bash" : "sh";
+            block.clear();
             continue;
         }
-        if (!in_fence && line.starts_with('#')) {
-            in_commands = lower(line).contains("command");
+        if (line.empty() || (in_fence && line.starts_with('#'))) {
             continue;
         }
-        if (!in_commands || !in_fence || line.empty() || line.starts_with('#')) {
+        if (line.starts_with('#')) {
+            heading = lower(trim(line.substr(std::min(line.find_first_not_of('#'), line.size()))));
+            continue;
+        }
+        if (!in_fence) {
+            if (const auto command = listed_setup(line); !command.empty()) {
+                return SetupCommand{.line = std::string{command}, .shell = "sh"};
+            }
+            continue;
+        }
+        if (!heading.contains("command") && !heading.contains("setup") &&
+            !heading.contains("install")) {
             continue;
         }
         const auto hash = line.find(" #");
@@ -325,8 +388,9 @@ std::optional<SetupCommand> setup_command(std::string_view claude_md) {
             hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
         if (!command.empty() && is_setup_line(command, comment)) {
             // As written: the shell reads its quotes and its comment itself.
-            return SetupCommand{.line = std::string{line}, .shell = bash ? "bash" : "sh"};
+            return SetupCommand{.line = std::string{line}, .shell = std::move(shell)};
         }
+        block.emplace_back(line);
     }
     return std::nullopt;
 }
@@ -1035,15 +1099,16 @@ std::expected<Prepared, Error> prepare_worktree(const fs::path& start,
     if (fs::exists(*git_dir / kSetupDone)) {
         return out;
     }
-    const auto claude_md = out.wt.path / "CLAUDE.md";
-    if (!fs::exists(claude_md)) {
-        return out;
+    for (const auto* rules : {"CLAUDE.md", "AGENTS.md"}) {
+        if (out.setup || !fs::exists(out.wt.path / rules)) {
+            continue;
+        }
+        const auto text = read_file(out.wt.path / rules);
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        out.setup = setup_command(*text);
     }
-    auto text = read_file(claude_md);
-    if (!text) {
-        return std::unexpected(text.error());
-    }
-    out.setup = setup_command(*text);
     if (out.setup) {
         out.wt.setup = out.setup->line;
         out.shared = !out.wt.created;

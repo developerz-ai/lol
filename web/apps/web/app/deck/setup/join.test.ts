@@ -45,6 +45,27 @@ describeStage(
       await it.arrives({ at: 'fleet' });
     });
 
+    test('who has gone on by the time of the answer stays there, and is told', async () => {
+      const { deck, nav } = it.stage();
+      const { join } = deck;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      Object.assign(deck, {
+        join: async (input: Parameters<typeof join>[0]) => {
+          await promise;
+          return join(input);
+        },
+      });
+      nav.go({ at: 'join', address: 'fourth.example.net', password: 'four' });
+      await it.until(() => main().includes('fourth.example.net'));
+      await it.press('Join');
+      nav.go({ at: 'settings' });
+      await it.arrives({ at: 'settings' });
+      resolve();
+      await it.until(() => it.text().includes('You are on fourth.example.net now.'));
+      expect(nav.place()).toEqual({ at: 'settings' });
+      Object.assign(deck, { join });
+    });
+
     test('a relay one is on already is not joined twice', async () => {
       const before = joined().length;
       it.stage().nav.go({ at: 'join', address: 'https://relay.example.com', password: 'word' });
@@ -94,6 +115,40 @@ describeStage(
       expect(it.asked('box.add')).toHaveLength(before + 1);
       resolve();
       await it.until(() => it.stage().nav.sheet() === undefined);
+      it.stage().answer('box.add', usual);
+    });
+
+    test('who has gone on by the time of the answer stays there, and hears of it', async () => {
+      const usual = it.stage().usual('box.add');
+      const asks = async (host: string): Promise<void> => {
+        it.stage().nav.open({ name: 'add-box' });
+        await it.until(() => it.text('dialog').includes('Add a server'));
+        await it.fill('Servers', `root@${host}`);
+        await it.fill('Password of the server', 'once');
+        await it.key('dialog input[type="password"]', 'Enter');
+        it.stage().nav.go({ at: 'settings' });
+        await it.arrives({ at: 'settings' });
+      };
+      const later = (answer: typeof usual) => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        it.stage().answer('box.add', async (input, relay) => {
+          await promise;
+          return answer(input, relay);
+        });
+        return resolve;
+      };
+      const comes = later(usual);
+      await asks('203.0.113.79');
+      comes();
+      await it.until(() => it.text().includes('Added: 203.0.113.79'));
+      expect(it.stage().nav.place()).toEqual({ at: 'settings' });
+
+      const fails = later(() => {
+        throw it.stage().refuse({ code: 'invalid', message: 'This name is taken.' });
+      });
+      await asks('203.0.113.80');
+      fails();
+      await it.until(() => it.text().includes('This name is taken.'));
       it.stage().answer('box.add', usual);
     });
 

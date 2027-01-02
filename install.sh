@@ -353,6 +353,7 @@ case ":$PATH:" in
         todo="your shell still starts $first, as it comes before $target on PATH; fix: remove that one, or put $target first"
     ;;
 *)
+    reads='new shells' also=''
     case ${SHELL:-} in
     */zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
     */bash)
@@ -364,7 +365,11 @@ case ":$PATH:" in
         line="export PATH=\"$target:\$PATH\""
         ;;
     */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$target\"" ;;
-    *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
+    *)
+        rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" reads='new login shells'
+        # No SHELL, as in a container: the bash that is started there reads ~/.bashrc alone.
+        [ -n "${SHELL:-}" ] || [ ! -e "$HOME/.bashrc" ] || reads='new shells' also="$HOME/.bashrc"
+        ;;
     esac
     case $target in
     *[:\$\`\"\'\\]* | *"
@@ -374,13 +379,16 @@ case ":$PATH:" in
         todo="add $target to your PATH yourself: its name has a character a shell would expand"
         ;;
     *)
-        # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
-        if grep -qsF "$line" "$rc" ||
-            { mkdir -p "$(dirname "$rc")" && printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
-            todo="new shells find lol ($rc); for this one, run: $line"
-        else
-            todo="cannot write $rc: add this line to your shell's startup file yourself: $line"
-        fi
+        for rc in "$rc" ${also:+"$also"}; do
+            # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
+            if grep -qsF "$line" "$rc" ||
+                { mkdir -p "$(dirname "$rc")" && printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
+                todo="$reads find lol ($rc); for this one, run: $line"
+            else
+                todo="cannot write $rc: add this line to your shell's startup file yourself: $line"
+                break
+            fi
+        done
         ;;
     esac
     ;;

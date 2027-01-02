@@ -19,7 +19,7 @@ lol --width <n>             at most n subagents at once (default: sized to the m
 lol -- <prompt…>            everything after -- is the prompt, also words that start with -
 lol connect <url> [profile] sign in to a router, as that profile: one link to approve, nothing else asked (§ Install)
 lol init [url]              set up lol: add providers (url + key), checks each, pick the default model; with a url: the one there, asking for its name and the default model (§ Install)
-lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr)
+lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr; on a terminal with prices, into a pipe the names alone)
 lol use [profile]           new sessions start on this profile, in every repo; alone: the profiles, the one in use marked (02 § Profiles)
 lol update [--pre]          self-update from GitHub Releases (signed SHA256SUMS checked, atomic rename; --pre: pre-releases too)
 lol bug [text]              write a bug report and print the link to a new issue; sends nothing (§ Bug reports)
@@ -57,7 +57,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, those of earlier sessions in this repository too, ↓ in the last one back to your draft, and Esc goes there at once. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
 | Ctrl-R | search the lines you entered |
 | Esc | with text typed: clears it. Else stops the current step. A plain line ends there, and your next one is the next message. A run (`/goal`, `/feature`, …) is **paused**: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent is told that you interrupted it, and your line. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
-| Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
+| Ctrl-C | with text typed: clears it, as Esc does (Ctrl-Z brings it back). On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
 | Ctrl-D | on an empty prompt: quit |
 | Ctrl-O, Ctrl-T, Ctrl-S | the last tool calls, all agents, a progress pulse ([10](10-ui.md)) |
 | `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word. A binary file (a NUL in its first 8 KiB) is named with its size and not included: `read` shows a picture as one |
@@ -119,7 +119,12 @@ lol connect router.example.com work
 - It asks only what it cannot know: the key where there is no sign-in, and which provider when several are at that address and no profile is given.
 
 **`lol init <url>`** does the same and asks more ([decision 026](../decisions/026-init-url.md)): the name of a new provider and the default model. For both:
-- A bare host is https, on this machine http. `http://` to any other host is refused, as everywhere in lol: the key would go out in clear text.
+- A bare host is https; on this machine and at an address of one's own network it is http, as a server there has no certificate.
+- `http://` to another machine is taken only without a key and only on one's own network: a literal private or link-local address (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10), `host.docker.internal`, or a name that ends in `.local`. A model server at home has neither a certificate nor a key, and nobody outside reads along. With a key, one that is set later too, a login or a value in the URL, or to any other host it is refused, as everywhere in lol: the key, or the conversation, would go out in clear text.
+  - An address counts only as it is usually written. `192.168.1.20.example.com`, `0xc0a80114`, `::ffff:192.168.1.20` and a name with a dot at its end are names like any other. The addresses at which clouds hand out a machine's credentials (169.254.169.254 and the like) are refused.
+  - Such a server cannot send lol elsewhere: a redirect of its model list is not followed, and one of a request with a body to another origin never is. No sign-in is looked for there, as the key it gives would come and go in clear text.
+  - The refusal says what helps: https, or a tunnel (`ssh -L 11434:localhost:11434 <host>`, then `http://localhost:11434` as the URL).
+- **What lol on the web wrote is changed on its page.** The lines between its two marks in `config.toml` are written anew by the relay with every change there ([19](19-web.md)), so a key changed here would be lost with the next one, and a provider deleted here would come back. `lol connect`, `lol init <url>` and the menu of `lol init` say so, before any sign-in, and name the way to one of your own beside it: another profile. The file says the same (`change it there, not here`).
 - A provider that is configured at the same scheme, host and port keeps its name and its URL and gets the new key in place of the old one; nothing else is asked. With several there, the one whose URL is the typed one is meant, else lol asks which.
 - Where there is no sign-in, the key is asked for, as by `lol init`.
 - lol asks again at the pace the router sets; a dropped connection or a router that is down does not end the wait, the code's time does. Denied, expired or Ctrl-C: one line says which, nothing is saved, exit 1. Exit 2 when the router's answers cannot be used (`app/connect.cpp`).
@@ -130,7 +135,7 @@ No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol
 
 **A key that is slow to come** (a `!command` that waits for a fingerprint, or hangs) holds up the start, also that of a provider nobody uses now: a file the agent reads can hold any of the keys, and lol takes only those it knows out of what it shows and keeps. The commands run side by side. After 2 s lol says whom it waits for, on stderr before the screen opens: `waiting for the key of work.zai: its command in ~/.lol/config.toml has 30 s`. One that took longer is an error to whoever asks for that key, and is not run again within a minute, so a start waits for it once.
 
-**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
+**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable (one from lol on the web: its page, as it is not changed here), a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
 
 A repo with no instruction files works as-is; the banner suggests `/init` once.
 

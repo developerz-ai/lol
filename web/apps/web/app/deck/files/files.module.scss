@@ -179,7 +179,11 @@
   inset-block-start: var(--above);
   inset-inline-start: t.space(3);
   inline-size: min(#{t.rem(640px)}, 100cqi - #{t.space(6)});
-  max-block-size: min(#{t.rem(420px)}, 80dvh - var(--above) - var(--covered, 0px));
+  // Over the field are the rim and the title, and a keyboard may leave little under it.
+  max-block-size: min(
+    #{t.rem(420px)},
+    var(--seen, 100dvh) - var(--above) - #{t.space(16)} - #{t.space(4)}
+  );
   padding: t.space(1);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -218,7 +222,7 @@
     cursor: default;
   }
 
-  &:hover:not(:disabled) {
+  @include t.hover(':not(:disabled)') {
     background: t.role('fg', 0.05);
   }
 

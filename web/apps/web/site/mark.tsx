@@ -18,6 +18,7 @@ export function Mark(props: MarkProps) {
     <svg
       class={cx(styles.mark, props.mood === 'laughs' && styles.laughs, props.class)}
       viewBox={MARK_BOX}
+      fill={SMILE}
       role="img"
       aria-label={t('hub.home.logo')}
       width="56"
@@ -25,7 +26,7 @@ export function Mark(props: MarkProps) {
     >
       <rect x={BARS[0]} width={BAR.width} height={BAR.height} rx={BAR.rx} />
       <rect x={BARS[1]} width={BAR.width} height={BAR.height} rx={BAR.rx} />
-      <circle cx={FACE.cx} cy={FACE.cy} r={FACE.r} fill={SMILE} />
+      <circle cx={FACE.cx} cy={FACE.cy} r={FACE.r} />
       <path class={styles.mouth} fill={INK} d={props.mood === 'shut' ? MOUTH_SHUT : MOUTH} />
     </svg>
   );

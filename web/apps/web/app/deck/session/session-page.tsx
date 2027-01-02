@@ -3,12 +3,13 @@
 import type { JSX } from '@solidjs/web';
 import { iconX } from '@ultimat3/ui/icons/x';
 import type { Session, SessionState } from '@web/protocol';
-import { createMemo, createSignal, onCleanup, onSettled, Show } from 'solid-js';
+import { createMemo, createSignal, onCleanup, onSettled, Show, untrack } from 'solid-js';
 import { AboutButton } from '../aside/about-button';
 import { Beside, useIsBeside } from '../aside/beside';
 import { useNav } from '../nav/nav';
 import type { SessionTab } from '../nav/place';
 import { linkOf } from '../nav/place';
+import { stays } from '../nav/stays';
 import { IconButton, LinkButton } from '../parts/button';
 import { Empty } from '../parts/empty';
 import { PageHeader } from '../parts/header';
@@ -111,16 +112,26 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
       setBusy(false);
     }
   };
+  /** The task of the address, at whatever tab. */
+  const inPlace = (): DeckId | undefined => {
+    const place = untrack(nav.place);
+    return place.at === 'session' ? place.session : undefined;
+  };
   const end = async (): Promise<void> => {
     // Read now: with the answer the task is gone from the list.
     const box = session()?.box;
+    const before = inPlace();
     await deck.call(id, 'session.close', { session: id });
+    // At its page there is nothing any more, whatever lies over it. Who went on stays there.
+    if (inPlace() !== before) return;
     nav.go(box === undefined ? { at: 'fleet' } : { at: 'box', box }, { replace: true });
   };
   const actions: Actions = {
     again: () => {
       void act(async () => {
+        const isHere = stays(nav);
         await deck.call(id, 'session.reset', { session: id });
+        if (!isHere()) return;
         nav.go({ at: 'session', session: id }, { replace: true });
         agent?.compose();
       });

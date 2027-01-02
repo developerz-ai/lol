@@ -21,6 +21,9 @@ vcpkg_from_github(
         search.patch # Ctrl-R starts empty, and takes no line that does not match
         modified-keys.patch # Shift-Enter as xterm's modifyOtherKeys sends it
         no-locale.patch # setlocale() and a fork() on another thread deadlock on macOS
+        unbound-keys.patch # Ctrl-V, Ctrl-Q, … are no text; Ctrl-U and Ctrl-L in the history search
+        esc-esc.patch # Esc pressed twice, or with Alt, is Esc at once
+        clear.patch # a text that Ctrl-C cleared comes back with Ctrl-Z
 )
 
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/lol-port")

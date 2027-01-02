@@ -1,6 +1,8 @@
 #include "lol/ui/format.hpp"
 #include "lol/ui/style.hpp"
 
+#include "support/process_state.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
@@ -139,4 +141,38 @@ TEST_CASE("ui format: facts that do not fit go whole, from the end", "[ui]") {
     CHECK(show::whole_facts("2 of 2 ready · 5h 38% used", 11).empty());
     CHECK(show::whole_facts("", 5).empty());
     CHECK(show::one_line("a\nb\x1b[2Jc") == "a bc");
+}
+
+TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks change", "[ui]") {
+    struct Retzset {
+        Retzset() = default;
+        Retzset(const Retzset&) = delete;
+        Retzset& operator=(const Retzset&) = delete;
+        Retzset(Retzset&&) = delete;
+        Retzset& operator=(Retzset&&) = delete;
+
+        ~Retzset() { ::tzset(); }
+    } const retzset; // declared before the guards: re-reads TZ after them
+
+    using std::chrono::sys_days;
+    using std::chrono::year;
+    {
+        const lol::test::ScopedEnv new_york{{"TZ", "EST5EDT,M3.2.0,M11.1.0"}};
+        ::tzset();
+        // Ten in the evening there is the next day's 02:00 in UTC.
+        CHECK(show::day_start(sys_days{year{2026} / 7 / 1} + 2h) ==
+              sys_days{year{2026} / 6 / 30} + 4h);
+        // Noon of a day that began an hour closer to it, and of one an hour further away.
+        CHECK(show::day_start(sys_days{year{2026} / 3 / 8} + 16h) ==
+              sys_days{year{2026} / 3 / 8} + 5h);
+        CHECK(show::day_start(sys_days{year{2026} / 11 / 1} + 17h) ==
+              sys_days{year{2026} / 11 / 1} + 4h);
+    }
+    {
+        // In Cairo the clocks go from 24:00 to 01:00: that day has no midnight.
+        const lol::test::ScopedEnv cairo{{"TZ", "EET-2EEST,M4.5.5/0,M10.5.4/24"}};
+        ::tzset();
+        CHECK(show::day_start(sys_days{year{2026} / 4 / 24} + 10h) ==
+              sys_days{year{2026} / 4 / 23} + 22h);
+    }
 }

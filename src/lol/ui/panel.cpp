@@ -293,6 +293,10 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
             live.push_back(&r);
         }
     }
+    // Who works is never behind `+N more` for one that is over.
+    std::ranges::stable_sort(live, {}, [](const AgentRow* r) {
+        return r->state == AgentState::done ? 2 : r->state == AgentState::failed ? 1 : 0;
+    });
     const auto shown = live.size() > kPanelMaxRows ? kPanelMaxRows : live.size();
     const auto rows_shown = std::span{live}.first(shown);
     const auto cols = columns_for(rows_shown, width);

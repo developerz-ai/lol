@@ -55,7 +55,8 @@ inline constexpr std::chrono::seconds kDoneLinger{30};
 // True when a done row has lingered past 30 s and leaves the panel.
 [[nodiscard]] bool folded(const AgentRow& row, std::chrono::steady_clock::time_point now) noexcept;
 
-// One line per live agent (≤ 8), then `+N more` when there are more.
+// One line per live agent (≤ 8): those at work or waiting, then the failed, then the done, each in
+// the order of `rows`; then `+N more` when there are more.
 [[nodiscard]] std::vector<std::string> panel(std::span<const AgentRow> rows,
                                              std::chrono::steady_clock::time_point now,
                                              std::size_t width,

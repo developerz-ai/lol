@@ -49,14 +49,7 @@ void sort_unique(std::vector<std::string>& v) {
     v.erase(dup.begin(), dup.end());
 }
 
-// The command git suggests for a repo it refuses as owned by another user, else the usual one.
-std::string safe_directory_command(std::string_view err, const std::filesystem::path& dir) {
-    constexpr std::string_view kCall = "git config --global --add safe.directory ";
-    if (const auto at = err.find(kCall); at != std::string_view::npos) {
-        return std::string(first_line(err.substr(at)));
-    }
-    return std::format("{}{}", kCall, dir.string());
-}
+constexpr std::string_view kLetIn = "git config --global --add safe.directory ";
 
 // Outside a repo, or with no git at all: nullopt, and the caller uses the walk's own rules. Any
 // other failure (a timeout, a list past kListCap, a broken repo) is an error the caller reports:
@@ -89,14 +82,16 @@ git(std::vector<std::string> args,
     if (run->exit_code == 128 && run->err.contains("not a git repository")) {
         co_return std::nullopt;
     }
-    if (run->exit_code == 128 && run->err.contains("dubious ownership")) {
+    // Its words are looked for as they came: a key may be a part of them, and then of the command.
+    if (const auto let_in = safe_directory_command(run->err.shown());
+        run->exit_code == 128 && (let_in || run->err.contains("dubious ownership"))) {
         // A checkout another user owns (a mount in a container): git refuses it, the walk still
         // honours .gitignore. Said, with git's own fix, never an error that stops the search.
         ctx.agent.reminders->push(std::format(
             "git refuses {} (\"dubious ownership\": another user owns it), so it was searched "
             "without git; .gitignore still applied. To let git in: {}",
             dir.string(),
-            safe_directory_command(run->err.shown(), dir)));
+            let_in.value_or(std::format("{}{}", kLetIn, dir.string()))));
         co_return std::nullopt;
     }
     if (run->exit_code != 0) {
@@ -111,6 +106,12 @@ git(std::vector<std::string> args,
 }
 
 } // namespace
+
+std::optional<std::string> safe_directory_command(std::string_view said) {
+    const auto at = said.find(kLetIn);
+    return at == std::string_view::npos ? std::nullopt
+                                        : std::optional<std::string>{first_line(said.substr(at))};
+}
 
 search::Tracked parse_tracked(std::string_view ls_files_z) {
     search::Tracked out;

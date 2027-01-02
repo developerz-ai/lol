@@ -6,6 +6,7 @@ import type { Deck, DeckId } from '../store/types';
 import { createEarly, type Early } from '../term/early';
 import type { Nav } from './nav';
 import { linkOf, type Place } from './place';
+import { stays } from './stays';
 
 export type NewShell = Input<'session.start'>;
 
@@ -79,19 +80,16 @@ export const createOpener = (deck: Deck, nav: Nav, toast: Pick<Toasts, 'fail'>):
     // The picker has its answer: from now on the letters are the terminal's.
     nav.close();
     setOpening(input.box);
-    const from = linkOf(untrack(nav.place));
-    /** Somebody who went on, or opened a sheet to write in, is not called back. */
-    const stays = (): boolean =>
-      linkOf(untrack(nav.place)) === from && untrack(nav.sheet) === undefined;
+    const isHere = stays(nav, linkOf(untrack(nav.place)));
     try {
       const shell = await deck.call(input.box, 'session.start', input);
-      if (stays()) {
+      if (isHere()) {
         early.moved(COMING, shell.id);
         nav.go(placeOfShell(shell));
       }
     } catch (error) {
       toast.fail(error);
-      if (stays()) before?.focus?.();
+      if (isHere()) before?.focus?.();
     } finally {
       // Not kept for later: it would run when nobody thinks of it any more.
       early.drop(COMING);

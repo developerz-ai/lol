@@ -155,6 +155,14 @@ std::string clock_hm(std::chrono::system_clock::time_point t) {
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
 }
 
+std::chrono::system_clock::time_point day_start(std::chrono::system_clock::time_point t) {
+    const auto day = date_of(local_tm(t));
+    const auto midnight = [day](std::chrono::system_clock::time_point like) {
+        return day - std::chrono::seconds{local_tm(like).tm_gmtoff};
+    };
+    return midnight(midnight(t)); // by its own offset: the clocks may have changed since
+}
+
 std::string day_hm(std::chrono::system_clock::time_point t,
                    std::chrono::system_clock::time_point now) {
     auto at = clock_hm(t);

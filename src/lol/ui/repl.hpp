@@ -180,13 +180,13 @@ public:
 
     // Reads lines on this thread until Ctrl-D on an empty prompt, Ctrl-C twice within the quit
     // window, `/exit`, or a handler that is leaving(). Keys: Esc on an empty prompt interrupts a
-    // running turn (on text it clears it, on an older line it goes back to the draft); Ctrl-C
-    // clears text, else interrupts and arms quit; Enter on an empty prompt does nothing; ↑ on an
-    // empty prompt recalls the last queued message, else ↑ in the first row walks to the older
-    // lines entered and ↓ in the last one back, each line as it was left on this prompt; Ctrl-O,
-    // Ctrl-T, Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are its
-    // list's.
-    // A line that is sent() goes through between two keys: the prompt keeps its text and cursor.
+    // running turn (on text it clears it, on an older line it goes back to the draft); Ctrl-C does
+    // the same with text, else interrupts and arms quit; Enter on an empty prompt does nothing; ↑
+    // on an empty prompt recalls the last queued message, else ↑ in the first row walks to the
+    // older lines entered and ↓ in the last one back, each line as it was left on this prompt;
+    // Ctrl-O, Ctrl-T, Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are
+    // its list's. A line that is sent() goes through between two keys: the prompt keeps its text
+    // and cursor.
     [[nodiscard]] std::expected<void, Error> run();
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does

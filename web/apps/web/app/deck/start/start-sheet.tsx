@@ -4,6 +4,8 @@ import type { JSX } from '@solidjs/web';
 import type { Dir, Problem } from '@web/protocol';
 import { createEffect, createMemo, createSignal, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
+import type { Place } from '../nav/place';
+import { stays } from '../nav/stays';
 import { Button } from '../parts/button';
 import { Empty } from '../parts/empty';
 import { Choice, SelectField } from '../parts/field';
@@ -136,9 +138,13 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     void readDirs(box);
   });
 
+  const keep = (next: string, as: How): void => {
+    if (props.text !== undefined || as === 'shell') return;
+    writeDraft(() => localStorage, DRAFT, { text: next, as: next === '' ? undefined : as });
+  };
   const type = (next: string): void => {
     setText(next);
-    if (props.text === undefined) writeDraft(() => localStorage, DRAFT, { text: next });
+    keep(next, how());
   };
   const isShell = (): boolean => how() === 'shell';
   /** A terminal needs no folder: without one it opens at home. */
@@ -149,12 +155,11 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   const ready = (): boolean =>
     online() && targets().length > 0 && (isShell() || text().trim() !== '');
 
-  const startIn = async (box: DeckId, target: Target): Promise<DeckId> => {
+  const startIn = async (box: DeckId, target: Target, line: string): Promise<DeckId> => {
     const dir =
       target.is === 'dir'
         ? target.dir
         : await deck.call(box, 'box.clone', { box, repo: target.repo });
-    const line = isShell() ? '' : lineOf(text(), how() as As, 'free');
     const made = await deck.call(box, 'session.start', {
       box,
       dir: dir.path,
@@ -170,17 +175,21 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     if (box === undefined || !ready() || busy()) return;
     setBusy(true);
     setTrouble(undefined);
+    const isHere = stays(nav);
     const wanted = targets();
+    const words = text();
+    const line = isShell() ? '' : lineOf(words, how() as As, 'free');
     const done: DeckId[] = [];
     try {
       // One after the other: the queue then stands in the order they were chosen.
       for (const target of wanted) {
-        done.push(await startIn(box, target));
+        done.push(await startIn(box, target, line));
         setChosen((all) => (all.length > 1 ? all.filter((each) => each !== target) : all));
       }
     } catch (error) {
-      setTrouble(problemOf(error));
       setBusy(false);
+      if (isHere()) setTrouble(problemOf(error));
+      else toast.fail(error);
       return;
     }
     const [target] = wanted;
@@ -191,15 +200,26 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
         model: model() === '' ? undefined : model(),
       });
     }
-    type('');
+    // Those that were started; what was written since, here or in this sheet opened again, stays.
+    if (readDraft(() => localStorage, DRAFT).text === words) keep('', 'goal');
     setBusy(false);
-    const [only] = done;
-    if (done.length === 1 && only !== undefined) {
-      nav.go({ at: 'session', session: only });
-      return;
+    const [only, more] = done;
+    const isOne = only !== undefined && more === undefined;
+    const place: Place = isOne ? { at: 'session', session: only } : { at: 'box', box };
+    const there = isHere();
+    const said = (): string => {
+      const name = target === undefined ? '' : nameOf(target);
+      if (!isOne) return t('start.started', { count: done.length });
+      if (isShell()) return t('start.isOpen', { name });
+      return deck.session(only)?.state === 'queued'
+        ? t('start.waits', { box: deck.box(box)?.name ?? '' })
+        : t('start.isStarted', { name });
+    };
+    if (!there) toast.say(said(), { label: t('start.openIt'), run: () => nav.go(place) });
+    else {
+      if (!isOne) toast.say(said());
+      nav.go(place);
     }
-    toast.say(t('start.started', { count: done.length }));
-    nav.go({ at: 'box', box });
   };
 
   /** How busy it is, for the choice between them. */
@@ -298,7 +318,10 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
               },
               { value: 'shell', label: t('deck.terminal'), hint: t('start.as.shellHint') },
             ]}
-            onChange={setHow}
+            onChange={(next) => {
+              setHow(next);
+              keep(text(), next);
+            }}
           />
           <div class={styles.where}>
             <SelectField

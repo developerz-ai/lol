@@ -16,6 +16,7 @@ A bare container lacks some tools, and a script has no terminal: both have [thei
 |---|---|
 | a key of Anthropic, OpenAI, OpenRouter or z.ai | set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY` in your shell. That is all |
 | a Claude or ChatGPT plan, or several plans and keys | put them behind [a router of your own](providers.md#pool-your-subscriptions-and-keys), then `lol connect router.example.com` and approve in the browser |
+| a company's gateway for Claude or GPT | set its address too: `ANTHROPIC_BASE_URL` beside `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_BASE_URL` beside `OPENAI_API_KEY` |
 | another provider, or a model on your own machine | `lol init`: any URL that speaks the OpenAI or the Anthropic API works ([recipes](providers.md)) |
 
 With none of these set up, `lol` in a terminal asks for a provider first, then starts. It begins on a strong model of that provider and names it in its first line. `/model` changes it ([which model](models-and-cost.md#which-model)).
@@ -120,6 +121,10 @@ Install what is missing first, as root:
 | Alpine | `apk add curl openssl git` |
 | Fedora | `dnf install -y openssl git` |
 
+Then install lol where `docker run` and every shell find it. The `PATH` line that the script writes otherwise is read by your own shells only:
+```bash
+curl -fsSL https://developerz-ai.github.io/lol/install.sh | LOL_INSTALL_DIR=/usr/local/bin sh
+```
 The signature check needs OpenSSL 3 or `ssh-keygen` (every Mac has it). Without either nothing is installed, and the script prints the command that installs OpenSSL.
 
 lol may be the container's first process (`docker run … lol -p "…"`): it waits for what commands leave behind itself, so `--init` is not needed. With a limit of processes (`--pids-limit`), leave room for lol's own threads beside what your build starts.

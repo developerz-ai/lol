@@ -46,6 +46,10 @@ export interface Goto {
   readonly line?: number | undefined;
   /** But the keys stay where they are: somebody walks a list of such lines. */
   readonly isQuiet?: true | undefined;
+  /** It was made a moment ago: it is typed in at once, behind what was typed for it before. */
+  readonly isNew?: true | undefined;
+  /** To its last change, and not the first: they come from the file after it. */
+  readonly isBack?: true | undefined;
 }
 
 export interface FileViewProps {
@@ -111,6 +115,7 @@ export function FileView(props: TextProps): JSX.Element {
       props.onNoText(why);
       return true;
     },
+    replace: (next) => replace(next),
     tooLarge: () => ({
       code: 'too_big',
       message: t('edit.tooLarge', { most: MAX_FILE_BYTES / 1024 }),
@@ -121,7 +126,9 @@ export function FileView(props: TextProps): JSX.Element {
   /** What git said when it was saved last: that it is gone is over then. */
   const [made, setMade] = createSignal<ChangedFile | undefined>();
   /** Almost always a file is only looked at. What was typed before is gone on with. */
-  const [writes, setWrites] = createSignal(untrack(() => draftOf(box, path)) !== undefined);
+  const [writes, setWrites] = createSignal(
+    untrack(() => draftOf(box, path) !== undefined || props.to?.isNew === true),
+  );
   const before = createBefore(deck, {
     ...{ box, path },
     change: () => props.change,
@@ -269,6 +276,19 @@ export function FileView(props: TextProps): JSX.Element {
     flush();
     hand?.focus();
   };
+  /** What is thrown away goes so that one undo has it back, in the text, where that is seen. */
+  const replace = (next: string): void => {
+    const on = document.activeElement as HTMLElement | null;
+    begin();
+    hand?.replace(next);
+    // The answer took its time, and they have gone on elsewhere.
+    if (on !== document.body && root?.contains(on) === false) on?.focus();
+  };
+  /** Of a file that is another one by now, or gone, the notes over its text say how. */
+  const canDiscard = (): boolean =>
+    held.known() !== undefined &&
+    !held.isBehind() &&
+    !['changed', 'not_found'].includes(held.why()?.code ?? '');
   const turn = (): void => {
     if (!writes()) {
       begin();
@@ -382,6 +402,11 @@ export function FileView(props: TextProps): JSX.Element {
             {t(writes() ? 'deck.files.look' : 'deck.files.edit')}
           </Button>
         </Show>
+        <Show when={draft() !== undefined && canDiscard()}>
+          <Button small kind="quiet" onClick={() => replace(held.known()?.text ?? '')}>
+            {t('edit.discard')}
+          </Button>
+        </Show>
         <Show when={draft()}>
           <Button
             small
@@ -412,6 +437,7 @@ export function FileView(props: TextProps): JSX.Element {
           held={held}
           isCompared={view() === 'mine'}
           onCompare={(isOn) => void compare(isOn)}
+          onPressed={focus}
           jumping={place.jumping()}
           onJump={jump}
           onThrowAway={throwAway}
@@ -431,45 +457,43 @@ export function FileView(props: TextProps): JSX.Element {
           />
         )}
       </Show>
-      <Show
-        when={view() === 'text'}
-        fallback={
-          <Show when={sides()}>
-            {(both) => (
-              <DiffView
-                ref={(element) => {
-                  changes = element;
-                }}
-                was={both().was}
-                now={both().now}
-                language={language()}
-                label={both().label}
-                onLine={isGone() ? undefined : goLine}
-                onEnd={(way) => props.onNextFile?.(way)}
-              />
-            )}
-          </Show>
-        }
-      >
-        <Show when={held.isThere()}>
-          <Code
-            ref={(own) => {
-              hand = own;
+      <Show when={view() !== 'text' && sides()}>
+        {(both) => (
+          <DiffView
+            ref={(element) => {
+              changes = element;
             }}
-            text={text()}
-            name={name}
+            was={both().was}
+            now={both().now}
             language={language()}
-            label={path}
-            first={place.first()}
-            line={lineHere()}
-            onScroll={place.scroll}
-            isEdited={writes() && ends() !== null}
-            onType={type}
-            onEdit={ends() === null ? undefined : begin}
-            was={was()}
-            hunks={hunks()}
+            label={both().label}
+            isBack={props.to?.isBack}
+            onLine={isGone() ? undefined : goLine}
+            onEnd={(way) => props.onNextFile?.(way)}
           />
-        </Show>
+        )}
+      </Show>
+      {/* Under its changes it stays where somebody types: what undo knows goes with the field. */}
+      <Show when={held.isThere() && (view() === 'text' || writes() || draft() !== undefined)}>
+        <Code
+          ref={(own) => {
+            hand = own;
+          }}
+          text={text()}
+          name={name}
+          language={language()}
+          label={path}
+          first={place.first()}
+          line={lineHere()}
+          onScroll={place.scroll}
+          isHidden={view() !== 'text'}
+          isNew={props.to?.isNew}
+          isEdited={writes() && ends() !== null}
+          onType={type}
+          onEdit={ends() === null ? undefined : begin}
+          was={was()}
+          hunks={hunks()}
+        />
       </Show>
     </section>
   );

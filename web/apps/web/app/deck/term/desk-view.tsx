@@ -8,7 +8,7 @@ import { iconFolder } from '@ultimat3/ui/icons/folder';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createEffect, createMemo, onCleanup, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from 'solid-js';
 import { useCloser } from '../nav/closer';
 import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
@@ -142,9 +142,24 @@ export function Desk(props: DeskProps): JSX.Element {
     const tab = desk.tab();
     return (roomy() && tab !== undefined ? panesOf(tab)[0] : desk.front()) ?? '';
   };
-  const choose = (value: PaneId): void => {
+  /** Where the arrows are on their way along the tabs: its terminal leaves them the keys. */
+  const [walked, setWalked] = createSignal<PaneId | undefined>();
+  createEffect(desk.front, (pane) => {
+    if (pane !== untrack(walked)) setWalked(undefined);
+  });
+  const enter = (value: PaneId): PaneId => {
     const tab = desk.tabs().find((each) => panesOf(each)[0] === value);
-    desk.enter(roomy() && tab !== undefined ? desk.lastIn(tab) : value);
+    const pane = roomy() && tab !== undefined ? desk.lastIn(tab) : value;
+    desk.enter(pane);
+    return pane;
+  };
+  const walk = (value: PaneId): void => void setWalked(enter(value));
+  const choose = (value: PaneId): void => {
+    const pane = enter(value);
+    setWalked(undefined);
+    // One that was in front already is not given them by itself. The agent's page has shortcuts of
+    // one letter, and on a phone the keyboard would come up.
+    if (pane !== 'agent' && !matchMedia('(pointer: coarse)').matches) keys.get(pane)?.();
   };
 
   const shellOf = (pane: DeckId) => ({
@@ -288,6 +303,7 @@ export function Desk(props: DeskProps): JSX.Element {
           value={chosen()}
           items={items()}
           onChange={choose}
+          onWalk={walk}
           onClose={closeTab}
         />
         <IconButton
@@ -333,15 +349,16 @@ export function Desk(props: DeskProps): JSX.Element {
         label={items().find((item) => item.value === chosen())?.label ?? ''}
         name={name}
       >
-        {(pane, is) =>
-          pane === 'agent' ? (
+        {(pane, is) => {
+          const takesKeys = (): boolean => is.focused() && walked() !== pane;
+          return pane === 'agent' ? (
             untrack(() => props.agent?.({ enter: desk.enter }))
           ) : (
             <Show
               when={!desk.isComing(pane)}
               fallback={
                 <div class={styles.coming}>
-                  <Show when={is.focused()}>
+                  <Show when={takesKeys()}>
                     <EarlyKeys
                       early={opener.early}
                       place={pane}
@@ -355,14 +372,14 @@ export function Desk(props: DeskProps): JSX.Element {
               <Terminal
                 session={sessionOf(pane)}
                 shown={is.shown()}
-                focused={is.focused()}
+                focused={takesKeys()}
                 early={opener.early}
                 onKeys={(focus) => keys.set(pane, focus)}
                 shell={pane === 'term' ? undefined : shellOf(pane)}
               />
             </Show>
-          )
-        }
+          );
+        }}
       </Panes>
     </div>
   );

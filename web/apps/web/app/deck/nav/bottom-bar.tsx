@@ -39,7 +39,7 @@ export function BottomBar(): JSX.Element {
   const nav = useNav();
   const opener = useOpener();
   return (
-    <nav class={styles.bar} aria-label={t('deck.nav.label')}>
+    <nav class={styles.bar} data-edge-bar aria-label={t('deck.nav.label')}>
       <a
         class={styles.item}
         href={linkOf({ at: 'fleet' })}

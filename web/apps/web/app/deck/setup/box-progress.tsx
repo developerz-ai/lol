@@ -58,7 +58,18 @@ function Progress(props: { readonly box: Box }): JSX.Element {
         <Match when={(props.box.state === 'offline' || disowned()) && props.box.why}>
           {(why) => (
             <>
-              <Trouble problem={why()} action={disowned() ? undefined : again('box.reconnect')} />
+              <Trouble
+                problem={why()}
+                action={
+                  disowned() ? (
+                    <Button onClick={() => setDisowned(false)}>
+                      {t('setup.box.strangerAgain')}
+                    </Button>
+                  ) : (
+                    again('box.reconnect')
+                  )
+                }
+              />
               <div>
                 <Button small kind="quiet" onClick={() => ask('box.remove')}>
                   {t('setup.box.remove')}

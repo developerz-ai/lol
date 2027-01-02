@@ -5,13 +5,19 @@
   inset-inline: 0;
   inset-block-end: calc(100% + #{t.space(1)});
   z-index: t.z(dropdown);
-  max-block-size: 50dvh;
+  // Between the tabs and the line: what is higher is cut off by them, with the first command in it.
+  max-block-size: min(#{t.seen(0.5)}, #{t.seen()} - #{t.rem(208px)});
   padding: t.space(1);
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(lg);
   background: t.role('surface-raised');
   box-shadow: t.shadow(md);
   overflow-y: auto;
+
+  // No tabs over it there.
+  @include t.low {
+    max-block-size: min(#{t.seen(0.5)}, #{t.seen()} - #{t.rem(112px)});
+  }
 }
 
 .offer {
@@ -32,11 +38,9 @@
   text-align: start;
   cursor: pointer;
 
-  @media (hover: hover) {
-    &:hover {
-      background: t.role('fg', 0.05);
-      color: t.role('fg-strong');
-    }
+  @include t.hover {
+    background: t.role('fg', 0.05);
+    color: t.role('fg-strong');
   }
 
   &.marked {

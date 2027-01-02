@@ -98,6 +98,33 @@ TEST_CASE("ui panel: at most 8 rows, then +N more", "[ui]") {
     CHECK(lines.back() == "   +3 more");
 }
 
+TEST_CASE("ui panel: who works stands over who failed, and that over who is done", "[ui]") {
+    // main, then seven that failed or are done, then three at work: none of these is cut.
+    std::vector<AgentRow> rows(11);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows[i].name = i == 0 ? "main" : std::format("worker{}", i);
+        rows[i].state = i == 0 || i > 7 ? AgentState::working
+                        : i % 2 == 0    ? AgentState::failed
+                                        : AgentState::done;
+    }
+    rows[9].state = AgentState::waiting;
+    std::vector<std::string> names;
+    for (const auto& line : panel(rows, kNow, 80, Style{})) {
+        const auto cells =
+            line.substr(line.starts_with("   ") ? 3 : std::string_view{" ● "}.size());
+        names.push_back(cells.substr(0, cells.find(' ')));
+    }
+    CHECK(names == std::vector<std::string>{"main",
+                                            "worker8",
+                                            "worker9",
+                                            "worker10",
+                                            "worker2",
+                                            "worker4",
+                                            "worker6",
+                                            "worker1",
+                                            "+3"});
+}
+
 TEST_CASE("ui panel: golden rows and table at 200/100/60/30, plain and coloured", "[ui]") {
     const auto rows = sample_rows();
     std::string plain;

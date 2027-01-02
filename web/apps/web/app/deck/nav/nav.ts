@@ -20,6 +20,8 @@ export interface NavHost {
 export interface Nav {
   place(): Place;
   sheet(): Sheet | undefined;
+  /** Which page of the history this is: a new one wherever one goes, the same one on the way back. */
+  visit(): string | undefined;
   /**
    * From inside a sheet it takes the sheet's place: back does not open it again. With `replace` it
    * is the page that moves on, and a sheet over it stays.
@@ -59,7 +61,11 @@ interface Entry {
    * from here. Good until somebody has been there.
    */
   readonly below?: string | undefined;
+  readonly visit?: string | undefined;
 }
+
+/** Not `randomUUID`, which a page without TLS has not, as on a phone that tries a hub in the making. */
+const newVisit = (): string => Math.random().toString(36).slice(2);
 
 const entryOf = (state: unknown): Entry => {
   const deck = (state as { deck?: Entry } | null)?.deck;
@@ -82,9 +88,12 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
   const [sheet, setSheet] = createSignal<Sheet | undefined>(entryOf(host.history.state).sheet);
 
   // Marked as the first of ours, or on the way back it would look like an address that was typed.
-  if (host.history.state === null) host.history.replaceState({ deck: { depth: 0 } }, '');
+  if (host.history.state === null) {
+    host.history.replaceState({ deck: { depth: 0, visit: newVisit() } }, '');
+  }
   const here = () => ({ ...entryOf(host.history.state), hash: host.location.hash });
   let at = here();
+  const [visit, setVisit] = createSignal<string | undefined>(at.visit);
   /** For the arrow on the page, until it has led somewhere. The browser's own Back has none. */
   let passes: ((place: Place) => boolean) | undefined;
   /** The browser was asked for a step back: until it is there, what comes next would be lost. */
@@ -106,11 +115,13 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     // An address that was typed made an entry of its own, and it does not know what lies before it.
     if (host.history.state === null) {
       const { hash: was, ...entry } = at;
-      host.history.replaceState({ deck: hash === was ? entry : { depth: at.depth + 1 } }, '');
+      const typed = { depth: at.depth + 1, visit: newVisit() };
+      host.history.replaceState({ deck: hash === was ? entry : typed }, '');
     }
     const { depth, below } = here();
     if (at.below !== undefined && depth === at.depth - 1) {
-      host.history.replaceState(host.history.state, '', at.below);
+      const entry = { ...entryOf(host.history.state), visit: at.visit };
+      host.history.replaceState({ deck: entry }, '', at.below);
     } else if (below !== undefined && depth > at.depth) {
       // One comes from there: it has been told, and may have gone on by itself since.
       const entry = entryOf(host.history.state);
@@ -119,6 +130,7 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     at = here();
     setPlace(placeOf(at.hash));
     setSheet(at.sheet);
+    setVisit(at.visit);
   };
   const moved = (): void => {
     const under = at.spare === true ? at.depth - 1 : undefined;
@@ -152,7 +164,8 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     // The step before that of a sheet has the page it lay over, and is no step of its own: Back
     // would show the same page twice.
     const under = over && isSame ? { spare: true, below: url } : { spare: false };
-    write({ ...next, ...under, depth: stays ? at.depth : at.depth + 1 }, stays, url);
+    const visit = next.sheet !== undefined || isHere ? at.visit : newVisit();
+    write({ ...next, ...under, visit, depth: stays ? at.depth : at.depth + 1 }, stays, url);
   };
 
   const goBack = (): void => {
@@ -178,15 +191,17 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
   return {
     place,
     sheet,
+    visit,
     go: (next, how) => {
       const url = linkOf(next);
       if (how?.replace === true) {
-        const entry = entryOf(host.history.state);
+        const entry = { ...entryOf(host.history.state), visit: newVisit() };
         // Not read again: the history gives a copy, and drawn anew it would lose what is typed in it.
         const deck = takes(entry) ? { ...entry, below: url } : entry;
         host.history.replaceState({ deck }, '', url);
         at = here();
         setPlace(placeOf(at.hash));
+        setVisit(at.visit);
         return;
       }
       inTurn(() => step({}, url));
@@ -202,7 +217,8 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       at = here();
     },
     close: () => {
-      if (at.sheet !== undefined) write({ depth: at.depth, spare: true }, true);
+      const { depth, visit } = at;
+      if (at.sheet !== undefined) write({ depth, visit, spare: true }, true);
     },
     back: (over) =>
       inTurn(() => {

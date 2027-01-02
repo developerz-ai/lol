@@ -2,7 +2,7 @@
 
 What each version of lol changes for you, one file per version. How to update, and what never breaks in a 1.x: [Upgrading](docs/guide/upgrading.md).
 
-- [Unreleased](docs/changelog/next.md) · On the web you type on in the terminal after a press with the mouse.
+- [1.20.0](docs/changelog/1.20.0.md) · 2027-01-02 · While your model is down lol goes straight to its fallback, what you typed on the web stays, and the logo is black and yellow.
 - [1.19.0](docs/changelog/1.19.0.md) · 2027-01-02 · Logs of up to 4 GB open on the web, a new server's key is shown before anything is sent to it, and a line you type gets you past a usage limit.
 - [1.18.0](docs/changelog/1.18.0.md) · 2027-01-01 · The installed web app updates itself, the files window takes files you drop, and failing tests of 22 more runners count as failing.
 - [1.17.1](docs/changelog/1.17.1.md) · 2027-01-01 · lol is 1.8 MiB smaller on Linux, and its daily upkeep runs last in line.

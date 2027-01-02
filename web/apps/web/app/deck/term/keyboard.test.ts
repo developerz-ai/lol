@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { covered, onCovered, onKeyboard, type Seen } from './keyboard';
+import { keepInSight, onKeyboard, type Seen, tellStyles } from './keyboard';
 
 const view = (height: number) => {
   const listeners = new Set<() => void>();
@@ -19,49 +19,53 @@ const view = (height: number) => {
     },
   };
 };
-const el = { getBoundingClientRect: () => ({ bottom: 800 }) } as HTMLElement;
 const page = new EventTarget();
 
-test('a browser without a visual viewport covers nothing it could tell', () => {
-  const told: number[] = [];
-  onCovered(el, null, page, (pixels) => void told.push(pixels))();
+test('a browser without a visual viewport tells of no keyboard', () => {
+  const told: unknown[] = [];
+  onKeyboard(
+    null,
+    page,
+    () => 800,
+    (seen) => void told.push(seen),
+  )();
   expect(told).toEqual([]);
 });
 
-test('the keyboard opens and closes', () => {
-  const told: number[] = [];
-  const it = view(800);
-  const stop = onCovered(el, it.asView, page, (pixels) => void told.push(pixels));
-  expect(told).toEqual([]);
-  it.state.height = 460;
-  it.turn();
-  it.turn();
-  expect(told).toEqual([340]);
-  it.state.height = 800;
-  it.turn();
-  expect(told).toEqual([340, 0]);
-  stop();
-  expect(it.listeners.size).toBe(0);
+test('a page enlarged by the browser has parts of pixels, and no keyboard', () => {
+  const told: (Seen | null)[] = [];
+  const it = view(500.4);
+  onKeyboard(
+    it.asView,
+    page,
+    () => 501,
+    (seen) => void told.push(seen),
+  );
+  expect(told).toEqual([null]);
 });
 
-test('a list on a page that the phone makes smaller after it said so is not covered', () => {
-  const told: number[] = [];
-  const it = view(460);
-  let bottom = 800;
-  const list = { getBoundingClientRect: () => ({ bottom }) } as HTMLElement;
-  onCovered(list, it.asView, page, (pixels) => void told.push(pixels));
-  bottom = 460;
-  page.dispatchEvent(new Event('resize'));
-  expect(told).toEqual([340, 0]);
+test('the field one types in is brought back, and nothing else is', () => {
+  let brought = 0;
+  const focused = (isField: boolean) =>
+    ({ matches: () => isField, scrollIntoView: () => void brought++ }) as unknown as Element;
+  keepInSight(null);
+  keepInSight(focused(false));
+  expect(brought).toBe(0);
+  keepInSight(focused(true));
+  expect(brought).toBe(1);
 });
 
-test('zoomed in by hand nothing is covered', () => {
-  const told: number[] = [];
-  const it = view(400);
-  it.state.scale = 2;
-  onCovered(el, it.asView, page, (pixels) => void told.push(pixels));
-  expect(told).toEqual([]);
-  expect(covered(300, { offsetTop: 100, height: 400 })).toBe(0);
+test('the styles hear of a keyboard, and that it is gone', () => {
+  const told: unknown[] = [];
+  const root = { setProperty: (...one: unknown[]) => void told.push(one) };
+  tellStyles(root, { offsetTop: 280, height: 360 });
+  tellStyles(root, null);
+  expect(told).toEqual([
+    ['--seen', '360px'],
+    ['--seen-from', '280px'],
+    ['--seen', null],
+    ['--seen-from', null],
+  ]);
 });
 
 test('a page that the phone makes smaller, after it said how much is to be seen, has all it has', () => {

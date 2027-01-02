@@ -30,6 +30,10 @@
   font-variant-ligatures: none;
   tab-size: 2;
 
+  &[hidden] {
+    display: none;
+  }
+
   // iOS zooms the page into any field below 16 px.
   @media (pointer: coarse) {
     font-size: 1rem;
@@ -117,7 +121,8 @@
   margin: 0;
   font: inherit;
 
-  .field ~ & {
+  // While the field is there: under text that is read it only waits.
+  .field:not([hidden]) ~ & {
     pointer-events: none;
   }
 }
@@ -167,7 +172,7 @@
 
   // There every letter has the one colour that was chosen, also the ones of the field.
   @media (forced-colors: active) {
-    .field ~ .all & {
+    .field:not([hidden]) ~ .all & {
       visibility: hidden;
     }
   }

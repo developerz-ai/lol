@@ -199,6 +199,9 @@ public:
             output_started_ = true;
         }
         if (const auto* e = std::get_if<ProviderError>(&event)) {
+            if (e->status == 0 && assembler_.stopped()) {
+                return; // broken behind the end of the reply: a count is lost, no word of it
+            }
             // An error event may echo the key: the caller only ever sees it redacted.
             auto body = redact(std::string{e->body}, endpoint_);
             const StreamEvent safe = ProviderError{.status = e->status, .body = body};
@@ -496,7 +499,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
     for (int attempt = 1;; ++attempt) {
         const Endpoint endpoint = endpoint_for(request.model, request.stands_for);
         Error base{.provider = name_, .model = request.model};
-        if (auto safe = check_endpoint(endpoint); !safe) {
+        if (auto safe = check_request(endpoint); !safe) {
             co_return std::unexpected(std::move(safe.error()));
         }
 
@@ -509,6 +512,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         bool silent = false;
         std::optional<std::string> parse_error{};
         bool any_event = false;
+        bool began = false; // one of them was whole
         std::string head{}; // the body's start while no event came: what a 200 that is no SSE said
 
         const auto drain = [&](auto&& pull) {
@@ -523,6 +527,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 }
                 any_event = true;
                 decoder->on_event((*next)->event, (*next)->data, turn);
+                began = began || !turn.error();
                 if (turn.error() || turn.over_budget() || decoder->done()) {
                     // An error event or a runaway turn ends it; after the dialect's last event
                     // nothing more is decoded, so what follows cannot cost a whole reply.
@@ -685,6 +690,14 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.status = e->first;
             base.message = e->first == 0 ? "malformed stream event" : "error event in stream";
             base.body = e->second; // redacted when the event arrived
+            if (e->first == 0 && began) {
+                // Something on the way broke an event of a good reply: lost like one that was cut
+                // off, and asked for again like one. A server that has sent nothing else gets no
+                // second try: it would send the same.
+                base.kind = ErrorKind::truncated;
+                note_output(true);
+                base.output_started = true;
+            }
             co_return std::unexpected(std::move(base));
         }
         if (!any_event && !head.empty()) {

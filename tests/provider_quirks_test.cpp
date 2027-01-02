@@ -7,6 +7,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <format>
+
 using namespace lol::provider;
 
 namespace {
@@ -377,6 +379,130 @@ TEST_CASE("endpoint: plain http is refused except to a local model", "[provider]
     CHECK(at("http://[::1]:8000/v1").has_value());
     CHECK_FALSE(at("http://127.0.0.1.example.test/v1").has_value()); // a name, not an address
     CHECK_FALSE(at("http://127.evil.example.test/v1").has_value());
+}
+
+TEST_CASE("endpoint: without a key plain http goes to one's own network, and no further",
+          "[provider][endpoint]") {
+    const auto sent = [](std::string base, std::string key = {}) {
+        return check_request(
+                   Endpoint{.name = "p", .base_url = std::move(base), .key = std::move(key)})
+            .has_value();
+    };
+    for (const auto* near : {"192.168.1.20",
+                             "10.0.0.1",
+                             "172.16.0.1",
+                             "172.31.255.254",
+                             "169.254.7.7",
+                             "[fc00::1]",
+                             "[fd12:3456::1]",
+                             "[fe80::1]",
+                             "host.docker.internal",
+                             "HOST.Docker.Internal",
+                             "nas.local",
+                             "NAS.LOCAL"}) {
+        CAPTURE(near);
+        const auto url = std::format("http://{}:11434/v1", near);
+        CHECK(sent(url));
+        CHECK_FALSE(sent(url, "k")); // a key that is set later brings the refusal back
+        CHECK_FALSE(sent(url, "$KEY"));
+        CHECK_FALSE(check_endpoint({.base_url = url}).has_value()); // it is no place for one
+        // Nor for a secret in another part of the url.
+        CHECK_FALSE(sent(std::format("http://me:pass@{}:11434/v1", near)));
+        CHECK_FALSE(sent(std::format("http://token@{}:11434/v1", near)));
+        CHECK_FALSE(sent(std::format("http://{}:11434/v1?api_key=abc", near)));
+        CHECK_FALSE(sent(std::format("http://{}:11434/v1?x=0123456789", near)));
+        CHECK_FALSE(sent(std::format("ftp://{}:11434/v1", near)));
+    }
+    for (const auto* far : {"llm.example.test",
+                            "8.8.8.8",
+                            "172.15.0.1",
+                            "172.32.0.1",
+                            "192.169.1.1",
+                            "11.0.0.1",
+                            "100.64.0.1",
+                            "0.0.0.0",
+                            // Where clouds keep a machine's credentials.
+                            "169.254.169.254",
+                            "169.254.170.2",
+                            "169.254.170.23",
+                            "169.254.0.23",
+                            "169.254.42.42",
+                            "100.100.100.200",
+                            "168.63.129.16",
+                            "[fd00:ec2::254]",
+                            "[FD00:EC2:0:0::254]",
+                            "[fd00:ec2::23]",
+                            "[fd00:c1::a9fe:a9fe]",
+                            "[fd00:a9fe:a9fe::1]",
+                            "[fd00:42::42]",
+                            "[fd20:ce::254]",
+                            "[fe80::a9fe:a9fe]",
+                            "[fe80::a9fe:a9fe%25eth0]",
+                            "[fe80::a9fe:a9fe%252]",
+                            "[fe80::a9fe:a9fe%2]",
+                            "metadata.google.internal",
+                            // Names and spellings that only look like one of those above.
+                            "192.168.1.20.evil.example",
+                            "192.168.1.20.",
+                            "3232235796",
+                            "0xc0a80114",
+                            "0300.0250.01.024",
+                            "192.168.276",
+                            "192.168.1.020",
+                            "[::ffff:192.168.1.20]",
+                            "[::ffff:169.254.169.254]",
+                            "[::ffff:8.8.8.8]",
+                            "[::192.168.1.20]",
+                            "[2001:db8::1]",
+                            "192.168.1.20@evil.example",
+                            "nas.local.evil.example",
+                            "nas.local.",
+                            "evil-local",
+                            ".local",
+                            "local",
+                            "host.docker.internal.evil.example",
+                            "host.docker.internal.",
+                            "evil.example#.local",
+                            "evil.example?.local",
+                            "evil.example/.local",
+                            "evil.example\\@192.168.1.20"}) {
+        CAPTURE(far);
+        CHECK_FALSE(sent(std::format("http://{}", far)));
+        CHECK_FALSE(sent(std::format("http://{}:11434/v1", far)));
+    }
+    // What was good stays so, with a key and without.
+    for (const auto* url :
+         {"https://llm.example.test/v1", "http://localhost:8000", "http://[::1]:8000"}) {
+        CHECK(sent(url));
+        CHECK(sent(url, "k"));
+    }
+}
+
+TEST_CASE("endpoint: a refusal of plain http says what helps", "[provider][endpoint]") {
+    const auto fix = [](std::string base) {
+        const auto refused = check_request({.name = "p", .base_url = std::move(base), .key = "k"});
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().kind == ErrorKind::config);
+        CHECK(refused.error().message.contains("the key is never sent in clear text"));
+        return refused.error().fix;
+    };
+    CHECK(fix("http://192.168.1.20:11434/v1") ==
+          "use https://, or a tunnel: ssh -L 11434:localhost:11434 192.168.1.20, then "
+          "http://localhost:11434/v1 as the url");
+    // Nobody but root listens at 80; a login in the url stays out of it.
+    CHECK(fix("http://me:hunter2@llm.example.test/?code=hunter3") ==
+          "use https://, or a tunnel: ssh -L 8080:localhost:80 llm.example.test, then "
+          "http://localhost:8080 as the url");
+    CHECK(fix("ftp://llm.example.test") == "use https://");
+}
+
+TEST_CASE("endpoint: a server in clear text on one's own network sends lol nowhere else",
+          "[provider][endpoint]") {
+    // The list is a GET, which goes along with a redirect: to any host, a cloud's metadata too.
+    CHECK_FALSE(http_get("http://192.168.1.20:11434/v1/models", {}).follow_redirects);
+    CHECK_FALSE(http_get("http://nas.local/v1/models", {}).follow_redirects);
+    CHECK(http_get("http://localhost:11434/v1/models", {}).follow_redirects);
+    CHECK(http_get("https://llm.example.test/v1/models", {}).follow_redirects);
 }
 
 TEST_CASE("endpoint: API paths keep the base query; cache identities drop credentials",

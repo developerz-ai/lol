@@ -74,7 +74,7 @@
     opacity: 1;
   }
 
-  &:hover:not(:disabled) {
+  @include t.hover(':not(:disabled)') {
     border-color: t.role('fg-muted', 0.7);
   }
 
@@ -99,7 +99,7 @@
   padding-block: t.space(2);
   resize: vertical;
   field-sizing: content;
-  max-block-size: 40dvh;
+  max-block-size: t.seen(0.4);
 }
 
 .switch {

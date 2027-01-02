@@ -152,7 +152,7 @@ const app = (version: string) => ({
 // docs/assets/logo-dark.svg in the page: its bars take the colour of the text. The face has the same
 // colours on every ground, and a class to laugh by.
 export function inlineLogo(svg: string): string {
-  const out = svg.trim().replace(/<title>.*?<\/title>/, "").replace(' role="img" aria-label="lol"', ' class="logo" aria-hidden="true"').replace('fill="#fafafc"', 'fill="currentColor"').replace("<g><circle", '<g class="smile"><circle');
+  const out = svg.trim().replace(/<title>.*?<\/title>/, "").replace(' role="img" aria-label="lol"', ' class="logo" aria-hidden="true"').replace('<g fill="#ffcc00"', '<g fill="currentColor"').replace("<g><circle", '<g class="smile"><circle');
   for (const part of ['class="logo"', "currentColor", 'class="smile"']) if (!out.includes(part)) throw new Error(`docs/assets/logo-dark.svg is not drawn as the site expects: no ${part}`);
   return out;
 }

@@ -105,6 +105,34 @@ TEST_CASE("app: setup_command reads the Commands block of CLAUDE.md", "[app]") {
         setup_command("## Commands\n```\nmake\n```\n## Other\n```\nbin/setup\n```\n").has_value());
 }
 
+TEST_CASE("app: setup_command reads a section on the setup, and a list line that names it",
+          "[app]") {
+    // Failure first: all of these were passed over without a word.
+    CHECK(line_of("## Setup\n```bash\nmake setup\n```\n") == "make setup");
+    CHECK(line_of("# shop\n\n### Installation\n```\nnpm ci   # install deps\n```\n") ==
+          "npm ci   # install deps");
+    CHECK(line_of("- Setup: `make setup`\n- Test: `make test`\n") == "make setup");
+    CHECK(line_of("## Commands\n* **Install dependencies**: `npm ci` (once)\n") == "npm ci");
+    // Under "Setup" the one command there is needs no word of its own.
+    CHECK(line_of("## Setup\n```bash\n# Node 24\nnpm ci\n```\n") == "npm ci");
+    CHECK(setup_command("## Setup\n```bash\nnpm ci\n```\n").value_or(SetupCommand{}).shell ==
+          "bash");
+
+    // Nothing that is not plainly the setup: one of several, a program that installs itself, a
+    // sentence, a list line inside a block, or two commands in one line.
+    CHECK_FALSE(setup_command("## Setup\n```\ncp .env.example .env\nnpm ci\n```\n").has_value());
+    CHECK_FALSE(setup_command("## Setup and run\n```\nmake dev\n```\n").has_value());
+    CHECK_FALSE(setup_command("## Install\n```\nmake install\n```\n").has_value());
+    CHECK_FALSE(setup_command("- Install: `make install`\n").has_value());
+    CHECK_FALSE(setup_command("## Setup\nRun `npm ci` first.\n").has_value());
+    CHECK_FALSE(setup_command("- Setup is done by hand\n- Set up: later\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: see `docs/setup.md` or run `npm ci`\n").has_value());
+    CHECK_FALSE(setup_command("```\n- Setup: `npm ci`\n```\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: `npm ci`, then `make db`\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: `npm ci\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: ` `\n").has_value());
+}
+
 TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};
@@ -151,6 +179,31 @@ TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then re
     const auto exclude =
         slurp(std::filesystem::path{common.substr(0, common.size() - 1)} / "info" / "exclude");
     CHECK(exclude.find(".claude/worktrees/") == exclude.rfind(".claude/worktrees/"));
+}
+
+TEST_CASE("app: the setup is read from AGENTS.md where CLAUDE.md names none", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "AGENTS.md", "- Setup: `echo agents > setups`\n");
+    git.git(root, {"add", "AGENTS.md"});
+    git.git(root, {"commit", "-q", "-m", "rules"});
+    const auto alone = ensure_worktree(root, "alone", git.runner(), git.runner());
+    REQUIRE(alone.has_value());
+    CHECK(slurp(alone->path / "setups") == "agents\n");
+
+    write_file(root / "CLAUDE.md", "# no command here\n");
+    git.git(root, {"add", "CLAUDE.md"});
+    git.git(root, {"commit", "-q", "-m", "more rules"});
+    const auto silent = ensure_worktree(root, "silent", git.runner(), git.runner());
+    REQUIRE(silent.has_value());
+    CHECK(slurp(silent->path / "setups") == "agents\n");
+
+    write_file(root / "CLAUDE.md", "- Setup: `echo claude > setups`\n");
+    git.git(root, {"commit", "-qam", "its own"});
+    const auto both = ensure_worktree(root, "both", git.runner(), git.runner());
+    REQUIRE(both.has_value());
+    CHECK(slurp(both->path / "setups") == "claude\n");
 }
 
 TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
@@ -469,6 +522,24 @@ TEST_CASE("app: lol state is excluded from git only inside a repo", "[app]") {
     REQUIRE(outside.has_value());
     CHECK_FALSE(*outside);
     CHECK_FALSE(std::filesystem::exists(plain / ".git"));
+}
+
+TEST_CASE("app: a checkout that git refuses as another user's comes with git's way in", "[app]") {
+    // Failure first: a project mounted into a container was worked on as if it had no repository.
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto asked = [&] { return git.calls.size(); };
+    const auto before = asked();
+    const auto somebody = ::geteuid() + 1;
+    CHECK_FALSE(let_git_in(root, git.runner()).has_value());
+    CHECK(asked() == before); // one's own: no git is started for it
+    CHECK_FALSE(let_git_in(root, git.runner(), somebody).has_value()); // git lets this one in
+    CHECK(asked() == before + 1);
+
+    const lol::test::ScopedEnv others{{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"}};
+    CHECK(let_git_in(root, git.runner(), somebody) ==
+          "git config --global --add safe.directory " + root.string());
 }
 
 TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, once", "[app]") {

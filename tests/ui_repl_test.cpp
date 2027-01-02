@@ -162,7 +162,9 @@ TEST_CASE("ui repl: nobody writes between the editor's last redraw and the end o
         Case{13, pass, "hi", "hi", true},
         Case{13, pass, "hi\\", "hi\n", false}, // Enter as a line break
         Case{13, enter, "/fe", "/fe", true},
-        Case{3, pass, "hi", "", true}, // Ctrl-C clears it
+        Case{3, pass, "hi", "", false}, // Ctrl-C clears it and stays, as Esc does
+        Case{7, pass, "hi", "", false}, // so does Ctrl-G
+        Case{7, pass, "", "", true},
         Case{3, quit, "", "", true},
         Case{4, pass, "", "", true}, // Ctrl-D
         Case{4, pass, "hi", "hi", false},

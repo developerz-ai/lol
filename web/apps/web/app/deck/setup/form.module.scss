@@ -5,6 +5,11 @@
   @include t.column(t.space(4));
 
   min-inline-size: 0;
+
+  // Clear of the button that stands over the lower end of a sheet.
+  dialog & :is(input, textarea) {
+    scroll-margin-block-end: t.rem(80px);
+  }
 }
 
 .words {
@@ -26,6 +31,17 @@
   @include t.row(t.space(2), center, flex-start);
 
   flex-wrap: wrap;
+
+  // In a sheet it stays in reach while the form goes by, as the foot of one does.
+  dialog & {
+    position: sticky;
+    // Over what the sheet leaves free below, too.
+    inset-block-end: calc(-1 * var(--sheet-end));
+    z-index: t.z(raised);
+    margin-block-end: calc(-1 * var(--sheet-end));
+    padding-block: t.space(3) var(--sheet-end);
+    background: t.role('surface-raised');
+  }
 }
 
 // A quiet button has no edge: its words stand where the field's edge is.

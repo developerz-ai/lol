@@ -64,8 +64,10 @@ export const createDeeds = (of: DeedsOf) => {
   return {
     /** What was typed in it, or somewhere in this folder, and not saved. */
     drafts,
-    make: async (path: string, kind: 'dir' | 'file'): Promise<void> => {
+    /** `onMade`: it is there, and the folder it is in is still to be read again. */
+    make: async (path: string, kind: 'dir' | 'file', onMade?: () => void): Promise<void> => {
       await deck.call(box, 'files.make', { box, path, kind });
+      onMade?.();
       await after([path]);
     },
     /**

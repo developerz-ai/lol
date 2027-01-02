@@ -26,6 +26,7 @@ interface Waiting extends Asked {
 export function RouterSignIn(props: {
   readonly relay: RelayLink;
   readonly onDone: (provider: Provider) => void;
+  readonly onCancel?: (() => void) | undefined;
 }): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -103,6 +104,13 @@ export function RouterSignIn(props: {
             >
               {t('setup.provider.connect')}
             </Button>
+            <Show when={props.onCancel}>
+              {(cancel) => (
+                <Button kind="quiet" onClick={() => cancel()()}>
+                  {t('deck.cancel')}
+                </Button>
+              )}
+            </Show>
           </div>
         </>
       }

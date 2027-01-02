@@ -1,7 +1,8 @@
 // Each kind of file in a real browser, over a relay with made-up servers: what no test without one
 // can see. What is drawn is looked at, and that nothing in a file has run or loaded something.
-import { allowHost, e2eTest, expect } from '@ultimat3/testing';
+import { e2eTest, expect } from '@ultimat3/testing';
 import { startFake } from '../../../../../../packages/relay/dev/fake-relay';
+import { join, signIn } from '../../../../test/visit';
 
 type Page = Parameters<Parameters<typeof e2eTest>[1]>[0]['page'];
 
@@ -16,7 +17,8 @@ const cellOf = (text: string): string =>
   `[...${LOOK}.querySelectorAll('td')].some((one) => one.textContent === ${JSON.stringify(text)})`;
 
 /** The files window with the folder of samples open, and a hand on it. */
-const opened = async (page: Page, address: string) => {
+const opened = async (page: Page, port: number) => {
+  const address = `http://127.0.0.1:${port}`;
   const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
   const until = async (what: string): Promise<void> => {
     const end = performance.now() + 8_000;
@@ -31,8 +33,7 @@ const opened = async (page: Page, address: string) => {
   };
   const press = (words: string) =>
     run(`${PRESSED}.findLast((one) => one.textContent.trim().endsWith('${words}')).click()`);
-  await page.goto('/auth/sso/github');
-  await until(`location.pathname === '/deck'`);
+  await signIn(page, { run, until });
   // As in production, where what the policy forbids is not only noted: a viewer can work without a
   // fault here and draw nothing there. The scripted relay has no TLS, so that alone is let in.
   await run(`fetch(location.href).then(({ headers }) => {
@@ -51,14 +52,9 @@ const opened = async (page: Page, address: string) => {
   await run(`window.refused.length = 0`);
   // Whether a kind was read as text is kept in the tab, which these tests share.
   await run(`sessionStorage.removeItem('lol.files.source')`);
-  // Another test in this browser had a relay of its own, which is gone but still in the list.
-  const links = `[...document.querySelectorAll('a[href$="/demo2.3"]')].map((one) => one.hash)`;
-  await run(`location.hash = '#/join/${encodeURIComponent(address)}~x'`);
-  await until(`document.querySelector('h2 ~ div button')`);
-  const old = JSON.stringify(await run<readonly string[]>(links));
-  await run(`document.querySelector('h2 ~ div button').click()`);
-  await until(`${links}.some((one) => !${old}.includes(one))`);
-  await run(`location.hash = ${links}.find((one) => !${old}.includes(one))`);
+  await join({ run, until }, port);
+  await until(`document.querySelector('a[href$="/demo2.3"]')`);
+  await run(`document.querySelector('a[href$="/demo2.3"]').click()`);
   await until(FILES);
   await run(`${FILES}.click()`);
   await until(`document.querySelector('dialog nav [aria-expanded]')`);
@@ -118,9 +114,8 @@ const withFiles = async (
   look: (it: Awaited<ReturnType<typeof opened>>) => Promise<void>,
 ): Promise<void> => {
   const relay = startFake({ port: 0, scenario: 'busy', join: false, pace: 0 });
-  allowHost(`127.0.0.1:${relay.port}`);
   try {
-    await look(await opened(page, `http://127.0.0.1:${relay.port}`));
+    await look(await opened(page, relay.port));
   } finally {
     await relay.stop();
   }

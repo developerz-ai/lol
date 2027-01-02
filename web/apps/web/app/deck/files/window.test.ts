@@ -271,6 +271,22 @@ const windows = (it: Driver): void => {
     expect(it.text('dialog [role="listbox"]')).toBe('No file is called that');
   });
 
+  test('a line alone is one of the file that is open', async () => {
+    await open({ at: at('src/app/long.ts') });
+    await it.until(() => shows('src/app/long.ts'));
+    await look(':100');
+    expect(hits()).toEqual(['src/app/long.ts']);
+    await it.key('dialog input', 'Enter');
+    await it.until(() => it.page().all('dialog pre [data-marked]').length === 1);
+    expect(code()?.scrollTop).toBe(99 * 20);
+    await close();
+    // With none open there is nothing it could be of.
+    tab.clear();
+    await open();
+    await look(':100');
+    expect(hits()).toEqual([]);
+  });
+
   test('a file that is gone hides none that fit less well', async () => {
     const dir = '/home/me/store';
     await open({ dir });

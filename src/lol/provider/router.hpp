@@ -7,9 +7,9 @@
 // all its accounts, and the outage wait takes it from there, as it does a retry-after of a minute
 // or more; one that sent only keep-alives (Error::silent) is not asked twice while another may
 // answer, nor for a while after that; then the next model in the list (also after 401, 403, 404 and
-// 402, and after refused content, in mid-reply too); then the error. One that fails_for_good() ends
-// nothing while another may be back. Never across profiles: a work key never spends a personal
-// account.
+// 402, and after refused content, in mid-reply too), and one that was down rests, so the next calls
+// go to that one at once; then the error. One that fails_for_good() ends nothing while another may
+// be back. Never across profiles: a work key never spends a personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
 // Every target broke on the request with a 5xx, and each answers another one → the request's fault
 // (Error::only_this), for a caller that asks (Answers).
@@ -89,11 +89,16 @@ public:
 
     // `spent` was not asked: it is known to be out of fuel until `until`, or, with `silent`, was
     // silent for so long that it is left alone until then. So `next` is, in its place. Every call
-    // that does so says it; to tell the user once is the listener's.
+    // that does so says it; to tell the user once is the listener's. Not said of a model that rests
+    // as it was down: on_failover was, once an outage for each `next`.
     virtual void on_skip(const Target& /*spent*/,
                          SystemTime /*until*/,
                          const Target& /*next*/,
                          const Error* /*silent*/) {}
+
+    // `target` answers: before the first output of its reply reaches the sink, or at the end of one
+    // without any. Once a try. Not said of an error inside a stream, nor of answers_at_all().
+    virtual void on_answer(const Target& /*target*/) {}
 
     // Its server sent only keep-alives (Error::silent), nobody else can be asked, and it is asked
     // once more: that may take as long again, and longer.
@@ -213,14 +218,32 @@ private:
     // `reply`: what came of the call made at `started`, nullptr for an error.
     void call_ended(std::string_view agent, SystemTime started, const Message* reply);
 
-    // Its last reply was only keep-alives, and it is left alone for now.
+    // It is left alone for now: its last reply was only keep-alives, or it was down.
     struct Rest {
         SystemTime until{};
         Error why{};
+        bool over = false;     // and it is this call's to ask
+        std::size_t asked = 0; // of one that is down: how often after a rest, in vain
+        // Who stands in for one that is down, as far as the listener knows.
+        std::set<std::string, std::less<>> told{};
+
+        [[nodiscard]] bool silent() const { return why.silent.count() > 0; }
     };
 
-    [[nodiscard]] std::optional<Rest> rest_of(const Target& target) const;
+    // After the rest of one that was down one call asks it (Rest::over), and for as long again the
+    // others leave it alone.
+    [[nodiscard]] std::optional<Rest> rest_of(const Target& target);
     void note_silence(const Target& target, const Error& error);
+    // `since`: when this call began to ask it; `after_rest`: it did so as the rest was over.
+    void note_down(const Target& target, const Error& error, SystemTime since, bool after_rest);
+    void note_answer(const Target& target);
+    void end_rest(const Target& target);
+    // The listener has heard in this outage that `next` stands in for who failed so; if not, it is
+    // about to.
+    [[nodiscard]] bool is_told(const Error& down, const Target& next);
+    // The pause of an outage wait before try `n` (from 0), or what the server says, if longer.
+    [[nodiscard]] std::chrono::milliseconds
+    down_rest(std::size_t n, std::optional<std::chrono::milliseconds> told = {}) const;
     // This conversation still holds what `target` refused: it would refuse again, and bill for it.
     [[nodiscard]] bool still_refuses(const Target& target, const Request& request) const;
     void note_refusal(const Target& target, const Request& request);
@@ -255,7 +278,8 @@ private:
         std::mutex mutex;
         std::map<std::string, Agent, std::less<>> by_agent; // per session and agent (agent_key)
         std::set<std::string, std::less<>> no_help;       // who fails_for_good(), by provider/model
-        std::map<std::string, Rest, std::less<>> resting; // the same, of who was silent
+        std::map<std::string, Rest, std::less<>> resting; // the same, of who was silent or down
+        std::map<std::string, SystemTime, std::less<>> answered; // and when each did last
         bool short_only = false; // the first target refused Request::longest_reply, not max_tokens
     };
 

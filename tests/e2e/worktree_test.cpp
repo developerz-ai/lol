@@ -59,6 +59,7 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     INFO(model.misses_text());
     CHECK(first->exit.code == 0);
     CHECK(show(*first).contains("making the worktree wt1"));
+    CHECK(show(*first).contains("no setup command in CLAUDE.md or AGENTS.md"));
     const auto wt = repo->root() / ".claude" / "worktrees" / "wt1";
     CHECK(std::filesystem::is_directory(wt));
     CHECK(std::filesystem::exists(wt / ".env"));
@@ -88,6 +89,7 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     INFO(model.misses_text());
     CHECK(second->exit.code == 0);
     CHECK_FALSE(show(*second).contains("making the worktree")); // it is there
+    CHECK_FALSE(show(*second).contains("no setup command"));    // said once
 }
 
 TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provider", "[e2e]") {

@@ -166,6 +166,17 @@ const pick =
     if (picked !== undefined) props.onChange(picked.value);
   };
 
+/**
+ * A press that opens the list selects what stands there, as Tab does: what is typed then looks for
+ * another one. The element itself listens, for the kit opens the list at the document.
+ */
+const writeAnew = (el: HTMLElement): void => {
+  el.addEventListener('click', ({ target }) => {
+    const field = target as HTMLInputElement;
+    if (field.getAttribute('aria-expanded') === 'false') field.select();
+  });
+};
+
 /** One of many, found by typing a part of it. */
 export function SelectField<V extends string>(props: SelectFieldProps<V>): JSX.Element {
   const id = createUniqueId();
@@ -176,7 +187,7 @@ export function SelectField<V extends string>(props: SelectFieldProps<V>): JSX.E
       : [{ value: props.value, label: props.value }, ...props.options];
   return (
     <Frame id={id} label={props.label} bare={props.bare} hint={props.hint} error={props.error}>
-      <div class={styles.select}>
+      <div class={styles.select} ref={writeAnew}>
         <SearchableSelect
           id={id}
           name={id}

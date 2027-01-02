@@ -137,6 +137,17 @@ TEST_CASE("environment: git summary from the shell, or why there is none", "[age
     none.on("git", 128, "fatal: not a git repository");
     CHECK(probe(none).git == "not a git repository");
 
+    // A checkout that is mounted into a container: no git command works there, and the model was
+    // told that there is no repository.
+    FakeShell others;
+    others.on("git",
+              128,
+              "fatal: detected dubious ownership in repository at '/w'\n"
+              "To add an exception for this directory, call:\n\n"
+              "\tgit config --global --add safe.directory /w\n");
+    CHECK(probe(others).git == "refused: another user owns this repository, so no git command "
+                               "works in it before: git config --global --add safe.directory /w");
+
     FakeShell git;
     git.on("git status --porcelain=v2 --branch",
            0,

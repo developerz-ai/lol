@@ -160,6 +160,14 @@ const anywhere = (it: Driver): void => {
     await it.until(() => field() === null);
     expect(await ctrlS(find('dialog [role="treeitem"]'))).toBe(true);
     await it.until(() => server.files.get('d.md') === 'mine\n');
+    expect(isIn(find('dialog [data-file]'))).toBe(false);
+    // Saved from there the keys stay with it: what they were on is gone.
+    await it.type('dialog textarea', 'mine, too\n');
+    await it.press('Rendered');
+    await it.until(() => field() === null);
+    expect(await ctrlS(find('dialog [data-file]'))).toBe(true);
+    await it.until(() => server.files.get('d.md') === 'mine, too\n');
+    expect(isIn(find('dialog textarea')?.parentNode)).toBe(true);
   });
 
   const isIn = (one: unknown): boolean => {
@@ -230,6 +238,11 @@ const anywhere = (it: Driver): void => {
       if (back.at(-1) !== front()) back.push(front());
     }
     expect(back).toEqual(CHANGED.toReversed());
+    // It comes from below, and begins at the last of its changes.
+    const at = () => all('dialog [data-file] [role="status"]').map((one) => one.textContent);
+    expect(at()).toContain('2 of 2');
+    await walks(-1, find('dialog [data-file]'));
+    expect([front(), at().includes('1 of 2')]).toEqual(['a.ts', true]);
   });
 
   test('from the text it goes on to the next file after the last change, and back', async () => {

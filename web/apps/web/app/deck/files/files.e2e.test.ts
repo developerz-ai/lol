@@ -1,8 +1,6 @@
 // The files window in a real browser, over a relay with made-up servers: what depends on how a
 // browser lays out lines, which no test without one can see.
 import {
-  afterAll,
-  allowHost,
   consoleMessages,
   e2eTest,
   expect,
@@ -10,7 +8,7 @@ import {
   pressKey,
   setViewport,
 } from '@ultimat3/testing';
-import { startFake } from '../../../../../packages/relay/dev/fake-relay';
+import { overFake } from '../../../test/visit';
 
 const FILES = `[...document.querySelectorAll('main button')].find((one) => one.innerText.trim() === 'Files')`;
 const ROWS = `[...document.querySelectorAll('dialog [role="treeitem"]')]`;
@@ -20,38 +18,15 @@ const row = (name: string): string =>
 const LINES = 3000;
 const WIDE = 400;
 
-let relay: ReturnType<typeof startFake> | undefined;
-afterAll(() => relay?.stop());
+const visit = overFake(0);
 
 /** The page over the relay of this file, at a task with a terminal. */
 const start = async (page: PageLike) => {
-  /** What a test knows is in the script: the page takes a function as it is written. */
-  const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
-  const until = async (what: string): Promise<void> => {
-    // `Date` stands still in a test.
-    const end = performance.now() + 4_000;
-    while (!(await run<boolean>(`Boolean(${what})`).catch(() => false))) {
-      if (performance.now() > end) expect.unreachable(`never: ${what}`);
-      await Bun.sleep(50);
-    }
-  };
+  const { run, until } = await visit(page);
   const press = (words: string) =>
     run(
       `[...document.querySelectorAll('dialog button, dialog [role="treeitem"]')].find((one) => one.textContent.trim().endsWith('${words}')).click()`,
     );
-  if (relay === undefined) {
-    relay = startFake({ port: 0, scenario: 'busy', join: false, pace: 0 });
-    allowHost(`127.0.0.1:${relay.port}`);
-    await page.goto('/auth/sso/github');
-    await until(`location.pathname === '/deck'`);
-    await run(`location.hash = '#/join/${encodeURIComponent(`http://127.0.0.1:${relay.port}`)}~x'`);
-    await until(`document.body.innerText.includes(':${relay.port}')`);
-    await run(`document.querySelector('h2 ~ div button').click()`);
-  } else {
-    // Each case has a window nobody was in before: it would open where the last one left it.
-    await page.goto('/deck');
-    await run(`sessionStorage.removeItem('lol.files')`);
-  }
   await until(`document.querySelector('a[href$="/demo2.3"]')`);
   await run(`document.querySelector('a[href$="/demo2.3"]').click()`);
   await until(FILES);
@@ -100,7 +75,7 @@ e2eTest('a long file keeps its place between Read and Edit, and is all there', a
     run<number>(`document.querySelector('dialog section ${tag}').scrollHeight`);
   expect(Math.abs((await height('textarea')) - (await height('pre')))).toBeLessThan(20);
   await press('Read');
-  await until(`document.querySelector('dialog textarea') === null`);
+  await until(`!document.querySelector('dialog textarea').checkVisibility()`);
   expect(await top()).toBe(before);
 
   // To the end of the widest line: its last word is in sight, and so are the numbers.

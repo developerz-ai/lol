@@ -196,7 +196,8 @@ test('what comes of a sheet takes its step, and no step back is asked for', () =
   expect(seen()).toEqual(['#/', undefined]);
   nav.go({ at: 'session', session: 'r/s' });
   expect(seen()).toEqual(['#/session/r/s', undefined]);
-  expect([entries(), host.history.state]).toEqual([2, { deck: { depth: 1, spare: false } }]);
+  expect(entries()).toBe(2);
+  expect(host.history.state).toMatchObject({ deck: { depth: 1, spare: false } });
 });
 
 test('where one is already, chosen in a sheet, is no step: Back leads on from there', () => {
@@ -325,5 +326,60 @@ test('a new task begins where one is', () => {
   expect(startHere(deck, { at: 'session', session: 'r/s' }, 'r/b2')).toEqual({
     name: 'start',
     box: 'r/b2',
+  });
+});
+
+describe('a visit', () => {
+  const visited = (at: ReturnType<typeof open>) => {
+    at.seen();
+    return at.nav.visit();
+  };
+
+  test('is a new one each time one goes somewhere, and the same on the way back to it', () => {
+    const at = open();
+    const list = visited(at);
+    at.nav.go({ at: 'box', box: 'r/b' });
+    const box = visited(at);
+    at.nav.go({ at: 'fleet' });
+    const again = visited(at);
+    expect(new Set([list, box, again, undefined]).size).toBe(4);
+    at.nav.back();
+    expect(visited(at)).toBe(box);
+    at.nav.back();
+    expect(visited(at)).toBe(list);
+    at.forward();
+    expect(visited(at)).toBe(box);
+    at.type('#/settings');
+    expect([list, box, again]).not.toContain(visited(at));
+    // To where one is already.
+    const settings = visited(at);
+    at.nav.go({ at: 'settings' });
+    expect(visited(at)).toBe(settings);
+  });
+
+  test('goes on under a sheet, and while that is closed', () => {
+    const at = open();
+    const list = visited(at);
+    at.nav.open({ name: 'switch' });
+    expect(visited(at)).toBe(list);
+    at.nav.close();
+    expect(visited(at)).toBe(list);
+    at.nav.open({ name: 'start' });
+    at.host.history.back();
+    expect(visited(at)).toBe(list);
+  });
+
+  test('ends where the page is replaced by another, also under a sheet', () => {
+    const at = open('#/session/r/s1');
+    const first = visited(at);
+    at.nav.go({ at: 'box', box: 'r/b' }, { replace: true });
+    const second = visited(at);
+    expect(second).not.toBe(first);
+    at.nav.open({ name: 'start' });
+    at.nav.go({ at: 'box', box: 'r/c' }, { replace: true });
+    const third = visited(at);
+    expect(third).not.toBe(second);
+    at.host.history.back();
+    expect([at.host.location.hash, visited(at)]).toEqual(['#/box/r/c', third]);
   });
 });

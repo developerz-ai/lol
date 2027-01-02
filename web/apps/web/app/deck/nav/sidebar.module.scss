@@ -34,6 +34,15 @@
   padding-inline: t.space(4) t.space(2);
 }
 
+@mixin below {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-auto-flow: row;
+
+  > :first-child > * {
+    grid-column: 1 / -1;
+  }
+}
+
 // The two things one comes for, one press each.
 .start {
   flex: none;
@@ -51,11 +60,15 @@
 
   // One below the other where two would lose their words.
   @container side (inline-size < #{t.rem(260px)}) {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-auto-flow: row;
+    @include below;
+  }
 
-    > :first-child > * {
-      grid-column: 1 / -1;
+  // The arrow is wider under a finger.
+  @media (pointer: coarse) {
+    @container side (inline-size < #{t.rem(288px)}) {
+      &:has(button[aria-label]) {
+        @include below;
+      }
     }
   }
 }
@@ -89,7 +102,7 @@
   font-family: inherit;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     border-color: t.role('fg-muted');
   }
 
@@ -147,7 +160,7 @@
   color: t.role('fg');
   text-decoration: none;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.05);
     color: t.role('fg');
   }
@@ -221,7 +234,7 @@
   display: flex;
   align-items: center;
 
-  &:hover {
+  @include t.hover {
     --lit: #{t.role('fg', 0.05)};
   }
 
@@ -311,7 +324,7 @@
   display: flex;
   align-items: center;
 
-  &:hover {
+  @include t.hover {
     --lit: #{t.role('fg', 0.05)};
   }
 

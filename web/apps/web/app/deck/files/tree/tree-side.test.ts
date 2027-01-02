@@ -1,6 +1,8 @@
 // The tree under a hand and under the keys: how one walks it, and what is made, moved and opened
 // in it.
-import { afterEach, expect, test } from '@ultimat3/testing';
+import { afterAll, afterEach, beforeAll, expect, test } from '@ultimat3/testing';
+import { EMPTY_STAMP } from '@web/protocol';
+import { fakeField } from '../../../../test/fake-field';
 import { type Driver, describeStage } from '../../../../test/stage';
 import { ID, treeGlobals, treePage } from '../../../../test/tree-page';
 
@@ -33,6 +35,11 @@ const tree = (it: Driver): void => {
     leave,
   } = treePage(it);
   afterEach(leave);
+  let takeAway = (): void => {};
+  beforeAll(() => {
+    takeAway = fakeField(it, () => true);
+  });
+  afterAll(() => takeAway());
   /** To the whole window, as the browser has it first. */
   const hold = async (press: string, more: object = {}): Promise<void> => {
     const none = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, code: '' };
@@ -223,6 +230,79 @@ const tree = (it: Driver): void => {
     await enter();
     expect(field()).toBeNull();
     expect(it.asked('files.move')).toHaveLength(moves);
+  });
+
+  test('what is typed for a new file before it is there arrives in it, in order and once', async () => {
+    await open();
+    const { promise: made, resolve: make } = Promise.withResolvers<void>();
+    const { promise: listed, resolve: list } = Promise.withResolvers<void>();
+    await it.press('New file');
+    await it.until(() => field() !== null);
+    await type('n.md');
+    it.stage().answer('files.make', async () => {
+      await made;
+      server.files.set('n.md', '');
+      return null;
+    });
+    it.stage().answer('files.list', async ({ dir }) => {
+      await listed;
+      return { dir, entries: [{ name: 'n.md', kind: 'file', size: 0 }], more: false };
+    });
+    /** Where the next letter goes. */
+    const own = () => document.activeElement as unknown as HTMLTextAreaElement & Element;
+    const letter = async (key: string): Promise<void> => {
+      own().value += key;
+      await fire(own() as never, 'input');
+    };
+    await enter();
+    expect([own().nodeName, field() !== null]).toEqual(['TEXTAREA', true]);
+    for (const key of '# H') await letter(key);
+    make();
+    await it.until(() => it.page().find('dialog [data-file] textarea') !== null);
+    // Its folder is still to be read, and nobody waits for that.
+    expect(field()).not.toBeNull();
+    const text = it.page().find('dialog [data-file] textarea') as unknown as HTMLTextAreaElement;
+    expect([own() === (text as never), text.value, text.selectionStart]).toEqual([true, '# H', 3]);
+    for (const key of 'i!') await letter(key);
+    list();
+    await it.until(() => field() === null);
+    expect([own() === (text as never), text.value]).toEqual([true, '# Hi!']);
+    it.stage().answer('files.write', ({ text: kept, stamp }) => {
+      if (stamp === EMPTY_STAMP) server.files.set('n.md', kept);
+      return { stamp: 'next' };
+    });
+    await it.press('Save');
+    await it.until(() => server.files.get('n.md') === '# Hi!');
+  });
+
+  test('refused, what was typed for the new file waits for the name that is taken for it', async () => {
+    await open();
+    await it.press('New file');
+    await it.until(() => field() !== null);
+    const { promise: refused, resolve: refuse } = Promise.withResolvers<void>();
+    it.stage().answer('files.make', async () => {
+      await refused;
+      throw it.stage().refuse({ code: 'not_allowed', message: 'Not here.' });
+    });
+    await type('n.ts');
+    await enter();
+    const early = document.activeElement as unknown as HTMLTextAreaElement & Element;
+    early.value = 'mine';
+    await fire(early as never, 'input');
+    refuse();
+    await it.until(() => fault() === 'Not here.');
+    expect(document.activeElement === (field() as never)).toBe(true);
+    it.stage().answer('files.make', () => {
+      server.files.set('m.ts', '');
+      return null;
+    });
+    it.stage().answer('files.read', () => ({ text: '', stamp: EMPTY_STAMP }));
+    await type('m.ts');
+    await enter();
+    await it.until(() => it.page().find('dialog [data-file] textarea') !== null);
+    const text = it.page().find('dialog [data-file] textarea') as unknown as HTMLTextAreaElement;
+    expect([openTab(), text.value]).toEqual([`${path('m.ts')}\nNot saved`, 'mine']);
+    await it.press('Discard');
   });
 
   test('what the server refuses stands under the name, and an older relay is told as that', async () => {

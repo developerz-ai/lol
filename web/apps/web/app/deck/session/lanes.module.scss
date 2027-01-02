@@ -32,10 +32,8 @@
   text-align: start;
   cursor: pointer;
 
-  @media (hover: hover) {
-    &:hover {
-      color: t.role('fg');
-    }
+  @include t.hover {
+    color: t.role('fg');
   }
 
   @media (pointer: coarse) {

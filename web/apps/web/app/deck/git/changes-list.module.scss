@@ -24,7 +24,7 @@
   text-align: start;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.05);
   }
 

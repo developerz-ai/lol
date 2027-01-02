@@ -254,6 +254,11 @@ export function Terminal(props: TerminalProps): JSX.Element {
     el.className = [styles.screen, away && styles.away].filter(Boolean).join(' ');
   });
   createEffect(online, (way) => live?.attached.way(way));
+  // The relay refuses it for a task that waits for its turn. When that has come there is one.
+  const isQueued = createMemo(() => deck.session(session)?.state === 'queued');
+  createEffect(isQueued, (queued, before) => {
+    if (before === true && !queued && state().at === 'ended') live?.attached.again();
+  });
   onCleanup(() => {
     gone = true;
     unsay();

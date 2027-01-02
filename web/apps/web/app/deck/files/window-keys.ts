@@ -3,7 +3,7 @@
 import type { KeyPress } from '../nav/shortcut-of';
 
 export type WindowKey =
-  ('file' | 'side' | 'search' | 'tree' | 'changes') | ('new' | 'keys' | 'close' | 'save');
+  ('file' | 'side' | 'search' | 'tree' | 'changes') | ('new' | 'keys' | 'close' | 'save' | 'all');
 
 /** `isTyping`: in a field, where a key that writes something writes it. */
 export const windowKey = (press: KeyPress, isTyping = false): WindowKey | undefined => {
@@ -18,6 +18,8 @@ export const windowKey = (press: KeyPress, isTyping = false): WindowKey | undefi
   }
   if (!mod) return key === '?' && !isTyping ? 'keys' : undefined;
   if (shiftKey) return ({ f: 'search', e: 'tree', g: 'changes' } as const)[key];
+  // All of the file that is read, and in a field all that is typed there.
+  if (key === 'a') return isTyping ? undefined : 'all';
   return ({ p: 'file', b: 'side', s: 'save' } as const)[key];
 };
 

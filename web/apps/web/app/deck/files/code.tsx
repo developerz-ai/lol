@@ -37,6 +37,8 @@ export interface TextHand {
   /** What scrolls. */
   readonly view: HTMLElement;
   readonly focus: () => void;
+  /** Where somebody types: all of it by this text, and one undo has back what was there. */
+  readonly replace: (text: string) => void;
   /** Runs this, which may bring another text: what is in sight stays there, and what is marked. */
   readonly still: (run: () => void) => void;
   /** Opens the search, with what is marked. */
@@ -61,6 +63,10 @@ export interface CodeProps {
   readonly onScroll?: ((event: { readonly currentTarget: HTMLElement }) => void) | undefined;
   /** Somebody types in it. */
   readonly isEdited: boolean;
+  /** Something else is shown in its place for now. */
+  readonly isHidden?: boolean | undefined;
+  /** It was made a moment ago: one goes on behind what was typed for it before it was there. */
+  readonly isNew?: true | undefined;
   readonly onType: (text: string) => void;
   /** Begins to edit. Unset for one that can only be read. */
   readonly onEdit?: (() => void) | undefined;
@@ -140,22 +146,30 @@ export function Code(props: CodeProps): JSX.Element {
 
   const sight = createSight(() => ({ view, all, ruler, painted: untrack(painted) }));
   const [caret, setCaret] = createSignal<Marked | undefined>();
-  /** Where somebody is: at the caret, at what is marked, else at the first line in sight. */
-  const place = (): Marked => {
-    if (field !== undefined) return field.marked();
+  const isEdited = createMemo(() => props.isEdited);
+  const wasEdited = createMemo((before?: boolean) => before === true || isEdited());
+  /** While somebody types in it. */
+  const typed = (): FieldHand | undefined => (untrack(isEdited) ? field : undefined);
+  /** Where somebody reads: at what is marked, else at the first line in sight. */
+  const reading = (): Marked => {
     const at = sight.marked();
     if (at !== undefined && sight.isIn(at.from)) return at;
     const top = sight.top();
     return { from: top, to: top };
   };
+  const place = (): Marked => typed()?.marked() ?? reading();
+  let isNew = untrack(() => props.isNew === true);
+  const begin = (): Marked => {
+    if (!isNew) return reading();
+    isNew = false;
+    return { from: props.text.length, to: props.text.length };
+  };
   const focus = (): void => {
+    const field = typed();
     if (field === undefined) view?.focus({ preventScroll: true });
     else field.focus();
   };
-  const mark = (span: Span): void => {
-    if (field === undefined) sight.mark(span);
-    else field.mark(span);
-  };
+  const mark = (span: Span): void => (typed() ?? sight).mark(span);
 
   const finding = createFinding(
     () => props.text,
@@ -303,6 +317,7 @@ export function Code(props: CodeProps): JSX.Element {
   return (
     <div
       class={styles.view}
+      hidden={props.isHidden === true}
       style={{
         '--across': `${room().across}px`,
         '--down': `${room().down}px`,
@@ -320,6 +335,7 @@ export function Code(props: CodeProps): JSX.Element {
           });
           props.ref({
             ...{ view: element, focus, find, toChange, still: sight.still },
+            replace: (text) => field?.replace(text),
             findNext: (way) => {
               if (finding.isOpen()) finding.step(way);
               else find();
@@ -337,22 +353,23 @@ export function Code(props: CodeProps): JSX.Element {
         }}
       >
         <div class={styles.sheet}>
-          <Show when={props.isEdited}>
-            <Show when={caret()}>
-              {(now) => (
-                <div
-                  class={styles.here}
-                  style={{ '--at': `${lineAt(painted().starts, now().to)}` }}
-                />
-              )}
-            </Show>
+          <Show when={isEdited() && caret()}>
+            {(now) => (
+              <div
+                class={styles.here}
+                style={{ '--at': `${lineAt(painted().starts, now().to)}` }}
+              />
+            )}
+          </Show>
+          <Show when={wasEdited()}>
             <Field
+              isHidden={!isEdited()}
               text={props.text}
               name={props.name}
               label={props.label}
               language={props.language}
               total={total()}
-              begin={place()}
+              begin={begin}
               ref={(hand) => {
                 field = hand;
               }}
@@ -380,6 +397,7 @@ export function Code(props: CodeProps): JSX.Element {
               all = element;
             }}
             class={styles.all}
+            data-text
             aria-hidden={props.isEdited ? 'true' : undefined}
           >
             <For each={parts()} keyed={(part) => part.key}>

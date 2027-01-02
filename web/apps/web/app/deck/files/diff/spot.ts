@@ -15,8 +15,11 @@ export interface Spot {
   at(hunk: Hunk, element: HTMLElement | undefined): void;
   /** To the next one, or the one before. False when there is none. */
   step(way: Way): boolean;
-  /** For each layout once: brings the one that somebody was at, or the first one, into sight. */
-  begin(layout: boolean | undefined): void;
+  /**
+   * For each layout once: brings the one that somebody was at into sight, or else the first one.
+   * `isBack`: the last one, as they come from what is after it.
+   */
+  begin(layout: boolean | undefined, isBack?: boolean): void;
   /** Somebody has scrolled. */
   look(): void;
   /** Before other lines are drawn: what is on top stays there when the returned function is called. */
@@ -78,11 +81,13 @@ export const createSpot = (hunks: () => readonly Hunk[]): Spot => {
       if (way === 1) return goTo(hunks()[from + 1]);
       return goTo(hunks()[current() === undefined ? from : from - 1]);
     },
-    begin: (layout) => {
+    begin: (layout, isBack = false) => {
       if (layout === begun) return;
       begun = layout;
       // Once: what changes later moves nobody.
-      if (layout !== undefined) goTo(untrack(() => hunks()[Math.max(0, last())]));
+      if (layout === undefined) return;
+      const [all, was] = untrack(() => [hunks(), last()] as const);
+      goTo(was >= 0 ? all[was] : isBack ? all.at(-1) : all[0]);
     },
     look: () => {
       if (view === undefined || view.scrollTop === placed) return;

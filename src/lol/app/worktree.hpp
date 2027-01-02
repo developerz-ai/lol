@@ -9,6 +9,9 @@
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
 
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <boost/asio/any_io_executor.hpp>
 
 #include <array>
@@ -54,31 +57,41 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
 [[nodiscard]] std::expected<bool, Error> exclude_lol_state(const std::filesystem::path& root,
                                                            const RunCommand& run);
 
+// git's own command to let it work in the checkout at `root`, when it refuses that one as another
+// user's (a checkout mounted into a container). It is asked only where `root` or its .git is not
+// `me`'s: this runs on every start, before the first request.
+[[nodiscard]] std::optional<std::string>
+let_git_in(const std::filesystem::path& root, const RunCommand& run, uid_t me = ::geteuid());
+
 struct SetupCommand {
     std::string line;
     std::string shell; // "bash" in a ```bash fence, else "sh"
 };
 
-// The setup command named in a CLAUDE.md "Commands" block: the first command line whose
-// command is a setup script (`bin/setup`, `./setup`, `script/setup`, `make setup`, …) or whose
-// trailing `# comment` begins with setup, install or bootstrap. nullopt when none.
-[[nodiscard]] std::optional<SetupCommand> setup_command(std::string_view claude_md);
+// The setup command that a CLAUDE.md or AGENTS.md names, the first that is plainly one; nullopt
+// when none is. docs/guide/sessions.md § The setup command has the forms:
+//   - a list line that begins with the word, then one command: "- Setup: `npm ci`";
+//   - in a block under a heading with "command", "setup" or "install" a line whose command is a
+//     setup script (`bin/setup`, `make setup`, …) or whose trailing `# comment` begins with setup,
+//     install or bootstrap;
+//   - the only line of the block under the heading "Setup".
+[[nodiscard]] std::optional<SetupCommand> setup_command(std::string_view rules);
 
 // Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add
 // .claude/worktrees/<name> -b lol/<name>` (or onto the existing lol/<name> branch), keeps
 // `.claude/worktrees/` out of `git status` via .git/info/exclude, copies the main checkout's
 // gitignored top-level `.env*` files that the worktree lacks (each made ignored in the
 // worktree first, never copied where git would show it), then runs the setup command when
-// CLAUDE.md names one, until it has succeeded once. A failed setup is an error: a worktree
-// without its deps fails its first gate for the wrong reason; so is a submodule that could not be
-// checked out, and the next open gets what is missing. An existing checkout is reused only when it
-// is a worktree of this repo on lol/<name>. One that git was killed in the middle of checking out,
-// or a submodule in it, is made anew when all in it is in its commit too, else refused. `run` is
-// git's;
-// `setup` runs only the project's setup line: an install or a first build, so the caller gives it
-// kSetupTimeout and a heavy slot, never git's short limit. `known`: the keys that stay out of what
-// is told of one that failed; null: the key shapes alone. `checkout` runs the one git that writes
-// all the files: minutes in a large repository, so it gets kSetupTimeout too. Empty: `run` does.
+// CLAUDE.md, or else AGENTS.md, names one, until it has succeeded once. A failed setup is an error:
+// a worktree without its deps fails its first gate for the wrong reason; so is a submodule that
+// could not be checked out, and the next open gets what is missing. An existing checkout is reused
+// only when it is a worktree of this repo on lol/<name>. One that git was killed in the middle of
+// checking out, or a submodule in it, is made anew when all in it is in its commit too, else
+// refused. `run` is git's; `setup` runs only the project's setup line: an install or a first build,
+// so the caller gives it kSetupTimeout and a heavy slot, never git's short limit. `known`: the keys
+// that stay out of what is told of one that failed; null: the key shapes alone. `checkout` runs the
+// one git that writes all the files: minutes in a large repository, so it gets kSetupTimeout too.
+// Empty: `run` does.
 [[nodiscard]] std::expected<Worktree, Error>
 ensure_worktree(const std::filesystem::path& repo_root,
                 std::string_view name,

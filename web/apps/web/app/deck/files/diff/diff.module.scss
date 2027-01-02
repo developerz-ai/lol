@@ -212,6 +212,8 @@
 
 .tools {
   display: flex;
+  // No line of the file: who copies all of it does not want these.
+  user-select: none;
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(md);
   background: t.role('surface-raised');
@@ -245,6 +247,7 @@
   font-family: var(--font-mono);
   text-align: start;
   cursor: pointer;
+  user-select: none;
 
   > :first-child {
     justify-self: end;
@@ -256,7 +259,7 @@
     font-family: var(--font-sans);
   }
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.08);
     color: t.role('fg-strong');
   }
