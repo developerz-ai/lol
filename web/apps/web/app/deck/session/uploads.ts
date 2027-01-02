@@ -1,8 +1,10 @@
-// Files on their way to the server. Each ends as an `@path` in the text, or says why not.
+// Files on their way to the server of a task. They go on when its page is left: each ends as an
+// `@path` in what is written to lol there, or says why not.
 import type { Problem } from '@web/protocol';
-import { type Accessor, createSignal, onCleanup } from 'solid-js';
-import { problemOf } from '../store/error';
+import { type Accessor, createSignal } from 'solid-js';
+import { problemOf, relayError } from '../store/error';
 import type { Deck, DeckId } from '../store/types';
+import { readDraft, withPath, writeDraft } from './compose';
 
 export interface Upload {
   readonly id: number;
@@ -20,33 +22,61 @@ export interface Uploads {
   add(files: readonly File[]): void;
   /** Gives it up, or takes a failed one off the list. */
   drop(id: number): void;
+  /** The field of that task is in view and takes the paths itself. Returns how to stop. */
+  into(field: (path: string) => void): () => void;
 }
 
-export const createUploads = (
-  deck: Pick<Deck, 'upload'>,
-  session: DeckId,
-  done: (path: string) => void,
-): Uploads => {
-  const [all, setAll] = createSignal<readonly Upload[]>([]);
-  const running = new Map<number, AbortController>();
-  let last = 0;
-  onCleanup(() => {
-    for (const each of running.values()) each.abort();
-  });
+interface Sending extends Upload {
+  readonly stop: AbortController;
+}
 
-  const patch = (id: number, next: Partial<Upload>): void => {
-    setAll((list) => list.map((each) => (each.id === id ? { ...each, ...next } : each)));
+interface Task {
+  readonly uploads: Uploads;
+  readonly isNeeded: () => boolean;
+}
+
+const tasks = new Map<DeckId, Task>();
+
+/** Each page of a task makes one. With nothing on its way and nothing to be read it goes again. */
+const sweep = (): void => {
+  for (const [id, { isNeeded }] of tasks) if (!isNeeded()) tasks.delete(id);
+};
+
+/** Those of one task, whoever has its page open. `fail` tells it where that is not in view. */
+export const uploadsOf = (
+  deck: Pick<Deck, 'upload' | 'session'>,
+  session: DeckId,
+  fail: (error: unknown) => void,
+): Uploads => {
+  const known = tasks.get(session);
+  if (known !== undefined) return known.uploads;
+  const store = (): Storage => localStorage;
+  let field: ((path: string) => void) | undefined;
+  const done = (path: string): void => {
+    if (field !== undefined) field(path);
+    else {
+      const kept = readDraft(store, session);
+      writeDraft(store, session, { ...kept, text: withPath(kept.text, path) });
+    }
   };
-  const remove = (id: number): void => {
-    setAll((list) => list.filter((each) => each.id !== id));
+  const [all, setAll] = createSignal<readonly Upload[]>([]);
+  let last = 0;
+  // Beside the signal, which is written later.
+  let list: readonly Sending[] = [];
+  const write = (next: readonly Sending[]): void => {
+    list = next;
+    setAll(next);
   };
+
+  const patch = (id: number, next: Partial<Upload>): void =>
+    write(list.map((each) => (each.id === id ? { ...each, ...next } : each)));
+  const remove = (id: number): void => write(list.filter((each) => each.id !== id));
 
   const send = async (file: File): Promise<void> => {
     last += 1;
     const id = last;
     const stop = new AbortController();
-    running.set(id, stop);
-    setAll((list) => [...list, { id, name: file.name, size: file.size, sent: 0 }]);
+    write([...list, { id, name: file.name, size: file.size, sent: 0, stop }]);
     try {
       const path = await deck.upload(session, file, {
         signal: stop.signal,
@@ -55,22 +85,42 @@ export const createUploads = (
       if (!stop.signal.aborted) done(path);
       remove(id);
     } catch (error) {
-      if (stop.signal.aborted) remove(id);
-      else patch(id, { why: problemOf(error) });
-    } finally {
-      running.delete(id);
+      // Given up, it is off the list.
+      if (!stop.signal.aborted) {
+        const why = problemOf(error);
+        patch(id, { why });
+        // Who closed the task has no use for it.
+        if (field === undefined && deck.session(session) !== undefined) {
+          fail(relayError({ ...why, message: `${file.name}: ${why.message}` }));
+        }
+      }
     }
+    sweep();
   };
 
-  return {
+  const uploads: Uploads = {
     all,
     busy: () => all().some((each) => each.why === undefined),
     add: (files) => {
       for (const file of files) void send(file);
     },
     drop: (id) => {
-      running.get(id)?.abort();
+      list.find((each) => each.id === id)?.stop.abort();
       remove(id);
     },
+    into: (next) => {
+      field = next;
+      return () => {
+        if (field === next) field = undefined;
+        sweep();
+      };
+    },
   };
+  tasks.set(session, {
+    uploads,
+    isNeeded: () =>
+      field !== undefined ||
+      list.some(({ why }) => why === undefined || deck.session(session) !== undefined),
+  });
+  return uploads;
 };

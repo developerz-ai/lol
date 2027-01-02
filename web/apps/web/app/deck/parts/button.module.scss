@@ -4,8 +4,13 @@
 // and heights, room for a finger, and grey words where a button stands in a list. Under the mouse and
 // when pressed it is lighter than its ground, whichever that is: the kit has one shade for all, which
 // on what lies on top is a hole.
-@mixin lit {
-  --tone-soft: #{t.role('fg', 0.08)};
+@mixin lit($shade: t.role('fg', 0.08)) {
+  --tone-soft: #{$shade};
+
+  // The kit's shade is for a mouse, and a finger leaves it behind (`t.hover`).
+  @media (hover: none) {
+    --tone-soft: transparent;
+  }
 
   &:active:not(:disabled, [aria-disabled='true']) {
     background: t.role('fg', 0.14);
@@ -55,7 +60,7 @@
 // The whole edge in ink would call for the one press; it is a little nearer, no more.
 .plain {
   @include t.on-kit {
-    &:hover:not(:disabled, [aria-disabled='true']) {
+    @include t.hover(":not(:disabled, [aria-disabled='true'])") {
       border-color: t.role('fg-muted', 0.7);
     }
   }
@@ -67,7 +72,7 @@
 
     color: t.role('fg-muted');
 
-    &:hover:not(:disabled) {
+    @include t.hover(':not(:disabled)') {
       color: t.role('fg-strong');
     }
   }
@@ -75,7 +80,7 @@
 
 .danger {
   @include t.on-kit {
-    --tone-soft: #{t.role('danger', 0.12)};
+    @include lit(t.role('danger', 0.12));
 
     border-color: t.role('danger', 0.45);
     color: t.role('danger');

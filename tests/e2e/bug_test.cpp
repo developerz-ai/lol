@@ -384,6 +384,27 @@ TEST_CASE("e2e: /bug writes a report while a run works and asks no model", "[e2e
     CHECK_FALSE(report.contains("gift"));
 }
 
+TEST_CASE("e2e: what /bug says wraps between two words", "[e2e]") {
+    const auto provider = FakeProvider::start(ScriptedModel{"claude-e2e-1"}.responder());
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    constexpr int kCols = 90; // the last column is inside `commands`
+    auto lol = world.start(repo->root(), {}, /*pty=*/true, kCols);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    REQUIRE(lol->write("/bug the pane flickers\r"));
+    const bool told = lol->wait_for_output("lol sends nothing itself", 60s);
+    const auto exit = quit(*lol);
+    INFO(lol->out());
+    REQUIRE(told);
+    REQUIRE(exit.has_value());
+    ui::test::Vt terminal{static_cast<std::size_t>(kTerminalRows), kCols};
+    terminal.feed(lol->out());
+    CHECK(terminal.seen().contains("commands or names. Look through it first"));
+}
+
 TEST_CASE("e2e: after a crash the REPL offers /bug once, and the report has that run", "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
     Repl repl{model};

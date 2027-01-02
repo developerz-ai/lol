@@ -26,7 +26,7 @@ export function sources(): { file: string; width: number; height: number; html: 
         `${read("../docs/assets/logo-dark.svg")}<h1>${line.replace(". ", ".<br>")}</h1><p>${command}</p>`,
       ),
     },
-    { file: join(import.meta.dir, "apple-touch-icon.png"), width: 180, height: 180, html: page("background:#18181d;height:180px;display:grid;place-items:center}svg{width:126px}", read("../docs/assets/logo-dark.svg")) },
+    { file: join(import.meta.dir, "apple-touch-icon.png"), width: 180, height: 180, html: page("background:#0e0f12;height:180px;display:grid;place-items:center}svg{width:126px}", read("../docs/assets/logo-dark.svg")) },
   ];
 }
 

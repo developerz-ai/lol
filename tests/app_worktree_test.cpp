@@ -105,6 +105,137 @@ TEST_CASE("app: setup_command reads the Commands block of CLAUDE.md", "[app]") {
         setup_command("## Commands\n```\nmake\n```\n## Other\n```\nbin/setup\n```\n").has_value());
 }
 
+TEST_CASE("app: setup_command reads a section on the setup, and a list line that names it",
+          "[app]") {
+    // Failure first: all of these were passed over without a word.
+    CHECK(line_of("## Setup\n```bash\nmake setup\n```\n") == "make setup");
+    CHECK(line_of("# shop\n\n### Installation\n```\nnpm ci   # install deps\n```\n") ==
+          "npm ci   # install deps");
+    CHECK(line_of("- Setup: `make setup`\n- Test: `make test`\n") == "make setup");
+    CHECK(line_of("## Commands\n* **Install dependencies**: `npm ci` (once)\n") == "npm ci");
+    // Under "Setup" the one command there is needs no word of its own.
+    CHECK(line_of("## Setup\n```bash\n# Node 24\nnpm ci\n```\n") == "npm ci");
+    CHECK(setup_command("## Setup\n```bash\nnpm ci\n```\n").value_or(SetupCommand{}).shell ==
+          "bash");
+
+    // Nothing that is not plainly the setup: one of several, a program that installs itself, a
+    // sentence, a list line inside a block, or two commands in one line.
+    CHECK_FALSE(setup_command("## Setup\n```\ncp .env.example .env\nnpm ci\n```\n").has_value());
+    CHECK_FALSE(setup_command("## Setup and run\n```\nmake dev\n```\n").has_value());
+    CHECK_FALSE(setup_command("## Install\n```\nmake install\n```\n").has_value());
+    CHECK_FALSE(setup_command("- Install: `make install`\n").has_value());
+    CHECK_FALSE(setup_command("## Setup\nRun `npm ci` first.\n").has_value());
+    CHECK_FALSE(setup_command("- Setup is done by hand\n- Set up: later\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: see `docs/setup.md` or run `npm ci`\n").has_value());
+    CHECK_FALSE(setup_command("```\n- Setup: `npm ci`\n```\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: `npm ci`, then `make db`\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: `npm ci\n").has_value());
+    CHECK_FALSE(setup_command("- Setup: ` `\n").has_value());
+}
+
+TEST_CASE("app: setup_command runs nothing that only stands where a command could", "[app]") {
+    // Failure first: each of these went to sh, which failed, and so `lol -w` did not open.
+    const auto is_run = [](std::string_view rules) {
+        INFO(rules);
+        const auto found = setup_command(rules);
+        CHECK_FALSE(found.has_value());
+    };
+    const auto block = [](std::string_view heading, std::string_view tag, std::string_view line) {
+        return std::format("## {}\n```{}\n{}\n```\n", heading, tag, line);
+    };
+    // A block for anything but a shell: a config file, a transcript with its output.
+    for (const auto* tag :
+         {"json", "yaml", "toml", "env", "text", "console", "powershell", "{.bash}"}) {
+        is_run(block("Setup", tag, "npm ci"));
+        is_run(block("Commands", tag, "npm ci   # install deps"));
+        is_run(block("Commands", tag, "bin/setup"));
+    }
+    // One without a tag can be anything.
+    for (const auto* line : {"{}",
+                             "\"node\": 24",
+                             "[tools]",
+                             "node: 24",
+                             "node = 24",
+                             "DATABASE_URL=postgres://localhost/shop",
+                             "- npm ci",
+                             "$ npm ci",
+                             "% npm ci",
+                             "> npm ci",
+                             "❯ npm ci",
+                             "me@host:~$ npm ci",
+                             "me@host:~% npm ci",
+                             "npm ci <dir>",
+                             "npm ci [--all]",
+                             "npm ci \\",
+                             "npm ci \"a",
+                             "\"npm ci\"",
+                             "\"./src/index.js\",",
+                             "[ \"a\", \"b\" ]",
+                             "[ -d node_modules ]",
+                             "npm ci \"a b\" [--all]",
+                             "...",
+                             "/init",
+                             "docs/setup.md",
+                             ".env",
+                             ".env.local",
+                             "scripts/"}) {
+        is_run(block("Setup", "", line));
+        is_run(block("Commands", "", std::format("{}   # install deps", line)));
+    }
+    is_run(block("Commands", "", "/setup"));
+    is_run(block("Commands", "", "bin/setup <env>"));
+    is_run(block("Commands", "", "bin/setup [--all]"));
+    is_run(block("Commands", "", "bin/setup \\\n  --all"));
+    is_run(block("Test setup", "", "src/setup.ts   # setup for the tests"));
+    // What a command prints stands in a block of its own behind it.
+    is_run("## Setup\n```bash\ncp a b\nnpm ci\n```\nIt prints:\n```\nReady in 3s\n```\n");
+    // Code within a line opens no block, and one of four marks is not closed by three.
+    is_run(
+        "## Setup\n```npm ci```\nRead this first.\n```bash\na\nb\n```\nGo on.\n```\nx\ny\n```\n");
+    is_run("## Setup\n````markdown\n```bash\nnpm ci\n```\n````\n");
+    is_run("## Setup\n~~~json\n- Setup: `npm ci`\n~~~\n");
+    // A list line about another thing than the command.
+    is_run("- Setup: `docs/setup.md`\n");
+    is_run("- Setup files: `tests/setup`\n");
+    is_run("- Setup time: `5 min`\n");
+
+    // And what is one stays one.
+    CHECK(line_of(block("Setup", "sh", "CI=1 npm ci")) == "CI=1 npm ci");
+    CHECK(line_of(block("Setup", "shell", "cd web && npm ci")) == "cd web && npm ci");
+    CHECK(line_of(block("Setup", "zsh", "./setup.py")) == "./setup.py");
+    const auto shell_for = [&](std::string_view tag, std::string_view line) {
+        return setup_command(block("Setup", tag, line)).value_or(SetupCommand{}).shell;
+    };
+    CHECK(shell_for("zsh", "npm ci") == "zsh");
+    CHECK(shell_for("zsh", "[[ -d x ]] || npm ci") == "zsh");
+    for (const auto* tag : {"", "sh", "bash"}) { // dash has no `[[`
+        CHECK(shell_for(tag, "[[ -d x ]] || npm ci") == "bash");
+    }
+    CHECK(shell_for("", "[ -d x ] || npm ci '[[ '") == "sh");
+    CHECK(line_of(block("Setup", "sh", "npm ci  # it's quick")) == "npm ci  # it's quick");
+    CHECK(line_of(block("Setup", "bash title=\"once\"", "npm ci  # [deps]")) == "npm ci  # [deps]");
+    CHECK(line_of("## Setup\n~~~bash\nnpm ci\n~~~\n") == "npm ci");
+    CHECK(line_of("## Setup\n```json\n{}\n```\n```bash\nnpm ci\n```\n") == "npm ci");
+    CHECK(line_of(block("Commands", "", "$HOME/bin/setup")) == "$HOME/bin/setup");
+    CHECK(line_of(block("Commands", "", "(cd web && npm ci)   # install")) ==
+          "(cd web && npm ci)   # install");
+    CHECK(line_of(block("Commands", "", "/opt/shop/bin/setup")) == "/opt/shop/bin/setup");
+    CHECK(line_of("- Setup command: `scripts/setup.sh`\n") == "scripts/setup.sh");
+    CHECK(line_of(block("Setup", "", "sqlite3 dev.db < seed.sql")) == "sqlite3 dev.db < seed.sql");
+    for (const auto* line : {"[ -d node_modules ] || npm ci",
+                             "[[ ! -f .env ]] && cp .env.example .env",
+                             R"("./my tools/setup.sh")",
+                             R"('/opt/my tools/bin/setup' --all)",
+                             R"(./my\ tools/setup.sh)",
+                             R"(./setup.sh "deps [local]" '<all>')",
+                             R"(NODE_OPTIONS="--a --b" npm ci)"}) {
+        CHECK(line_of(block("Setup", "", line)) == line);
+        CHECK(line_of(block("Commands", "", std::format("{}   # install deps", line))) ==
+              std::format("{}   # install deps", line));
+    }
+    CHECK(line_of(block("Setup", "", "test -d x || [ -d y ]")) == "test -d x || [ -d y ]");
+}
+
 TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};
@@ -151,6 +282,62 @@ TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then re
     const auto exclude =
         slurp(std::filesystem::path{common.substr(0, common.size() - 1)} / "info" / "exclude");
     CHECK(exclude.find(".claude/worktrees/") == exclude.rfind(".claude/worktrees/"));
+}
+
+TEST_CASE("app: the setup is read from AGENTS.md where CLAUDE.md names none", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "AGENTS.md", "- Setup: `echo agents > setups`\n");
+    git.git(root, {"add", "AGENTS.md"});
+    git.git(root, {"commit", "-q", "-m", "rules"});
+    const auto alone = ensure_worktree(root, "alone", git.runner(), git.runner());
+    REQUIRE(alone.has_value());
+    CHECK(slurp(alone->path / "setups") == "agents\n");
+
+    write_file(root / "CLAUDE.md", "# no command here\n");
+    git.git(root, {"add", "CLAUDE.md"});
+    git.git(root, {"commit", "-q", "-m", "more rules"});
+    const auto silent = ensure_worktree(root, "silent", git.runner(), git.runner());
+    REQUIRE(silent.has_value());
+    CHECK(slurp(silent->path / "setups") == "agents\n");
+
+    write_file(root / "CLAUDE.md", "- Setup: `echo claude > setups`\n");
+    git.git(root, {"commit", "-qam", "its own"});
+    const auto both = ensure_worktree(root, "both", git.runner(), git.runner());
+    REQUIRE(both.has_value());
+    CHECK(slurp(both->path / "setups") == "claude\n");
+}
+
+TEST_CASE("app: the setup runs in the shell its block names, or in sh without that one", "[app]") {
+    for (const bool is_there : {true, false}) {
+        TempDir dir;
+        GitRunner git{dir.path()};
+        const auto root = make_repo(git, dir.path(), false);
+        write_file(root / "CLAUDE.md", "## Setup\n```zsh\ntypeset -a deps=(one two)\n```\n");
+        git.git(root, {"add", "CLAUDE.md"});
+        git.git(root, {"commit", "-q", "-m", "setup"});
+        const auto bin = dir.path() / "bin";
+        write_file(bin / "zsh", "#!/bin/sh\n");
+        if (is_there) {
+            std::filesystem::permissions(bin / "zsh", std::filesystem::perms::owner_all);
+        } else if (std::filesystem::exists("/bin/zsh") || std::filesystem::exists("/usr/bin/zsh")) {
+            continue; // every Mac has it
+        }
+        const auto own = std::format("{}:/usr/bin:/bin", bin.string());
+        const lol::test::ScopedEnv path{{"PATH", own.c_str()}};
+        std::string shell;
+        const auto wt = ensure_worktree(
+            root, "wt", git.runner(), [&](std::span<const std::string> argv, const auto&) {
+                shell = argv.front();
+                CommandResult done;
+                done.exit = 0;
+                return std::expected<CommandResult, std::string>{std::move(done)};
+            });
+        INFO((wt ? std::string{} : wt.error().message));
+        REQUIRE(wt.has_value());
+        CHECK(shell == (is_there ? "zsh" : "sh"));
+    }
 }
 
 TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
@@ -469,6 +656,24 @@ TEST_CASE("app: lol state is excluded from git only inside a repo", "[app]") {
     REQUIRE(outside.has_value());
     CHECK_FALSE(*outside);
     CHECK_FALSE(std::filesystem::exists(plain / ".git"));
+}
+
+TEST_CASE("app: a checkout that git refuses as another user's comes with git's way in", "[app]") {
+    // Failure first: a project mounted into a container was worked on as if it had no repository.
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto asked = [&] { return git.calls.size(); };
+    const auto before = asked();
+    const auto somebody = ::geteuid() + 1;
+    CHECK_FALSE(let_git_in(root, git.runner()).has_value());
+    CHECK(asked() == before); // one's own: no git is started for it
+    CHECK_FALSE(let_git_in(root, git.runner(), somebody).has_value()); // git lets this one in
+    CHECK(asked() == before + 1);
+
+    const lol::test::ScopedEnv others{{"GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"}};
+    CHECK(let_git_in(root, git.runner(), somebody) ==
+          "git config --global --add safe.directory " + root.string());
 }
 
 TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, once", "[app]") {

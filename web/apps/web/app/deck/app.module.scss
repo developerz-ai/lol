@@ -4,9 +4,11 @@
   display: grid;
   grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
   // As much as a phone's keyboard leaves to be seen, where it is (`keyboard.ts`): what stands at the
-  // lower edge stands on the keyboard, and the browser has nothing to move into sight.
-  block-size: var(--seen, 100dvh);
-  margin-block-start: var(--seen-from, 0rem);
+  // lower edge stands on the keyboard, and the browser has nothing to move into sight. A margin
+  // would make the page longer than the window.
+  position: relative;
+  inset-block-start: var(--seen-from, 0rem);
+  block-size: t.seen();
   // What stands at the lower edge keeps clear of the bar one swipes home with.
   --edge-below: #{t.safe-area-inset(block-end)};
   background: t.role('bg');
@@ -55,6 +57,15 @@
   @include t.respond-down(md) {
     --edge-below: 0rem;
   }
+}
+
+// What the keyboard covers, as a bar at the lower edge: notices keep clear of all that is marked so.
+.covered {
+  position: fixed;
+  inset-inline: 0;
+  inset-block-end: 0;
+  block-size: calc(100dvh - #{t.seen()} - var(--seen-from, 0rem));
+  visibility: hidden;
 }
 
 .main {

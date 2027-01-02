@@ -18,6 +18,8 @@
   "free": "free",
   "full": "full",
   "isCloned": "is cloned first",
+  "isOpen": "The terminal in {name} is open.",
+  "isStarted": "The task in {name} has started.",
   "modelDefault": "Default ({model})",
   "modelIs": "Model: {model}",
   "more": "Do it in several folders",
@@ -26,6 +28,7 @@
     "words": "A task needs one."
   },
   "notReady": "This server is not ready yet.",
+  "openIt": "Open it",
   "openShell": "Open a terminal",
   "queue": "Put in line",
   "server": "Server",

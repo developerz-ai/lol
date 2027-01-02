@@ -184,6 +184,16 @@
     opacity: 1;
   }
 
+  // Without a graphics card what is selected lies under this, and was not to be read.
+  :global(.xterm-decoration-top) {
+    position: relative;
+    z-index: t.z(raised);
+  }
+
+  :global(.xterm-overline) {
+    text-decoration: overline;
+  }
+
   :global(.xterm-underline-1) {
     text-decoration: underline;
   }

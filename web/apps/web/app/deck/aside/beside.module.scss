@@ -34,7 +34,7 @@
   @include t.low {
     position: sticky;
     inset-block-start: 0;
-    block-size: 100dvh;
+    block-size: t.seen();
   }
 }
 

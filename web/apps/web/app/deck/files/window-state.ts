@@ -3,6 +3,7 @@
 // the window comes back like that. No markup and no server in here.
 import { createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import type { FilesSide, Sheet } from '../nav/place';
+import { draftOf } from './drafts';
 import type { Goto } from './file-view';
 import {
   closed,
@@ -33,6 +34,10 @@ export interface Ask extends How {
   readonly line?: number | undefined;
   /** The file gets the keys; `quiet`: it goes to the line, and the keys stay where they are. */
   readonly keys?: 'file' | 'quiet' | undefined;
+  /** It was made a moment ago, to be written. */
+  readonly isNew?: true | undefined;
+  /** To its last change: they come from the file after it. */
+  readonly isBack?: true | undefined;
 }
 
 /** Scrolling is told all the time, and kept when it comes to rest. */
@@ -42,12 +47,17 @@ export const createFilesState = (
   sheet: FilesSheet,
   later: (run: () => void, ms: number) => () => void,
 ) => {
-  const { of, dir: from, at, find } = sheet;
+  const { box, of, dir: from, at, find } = sheet;
+  /** With something not saved in it the file in front keeps its tab, however one came to it. */
+  const withTab = (was: Place): Place => {
+    const path = openIn(was);
+    return path !== undefined && draftOf(box, path) !== undefined ? kept(was, path) : was;
+  };
   const begins = (() => {
     const place = placeFor(of, from, at);
     // Somebody who comes by a path or for a name wants the tree, whatever stood there the last time.
     const usual = at?.isChange === true ? 'changes' : at || find ? 'tree' : place.side;
-    return { ...place, side: sheet.side ?? usual };
+    return withTab({ ...place, side: sheet.side ?? usual });
   })();
   keepPlace(of, from, begins);
   const [place, setPlace] = createSignal<Place>(begins);
@@ -117,15 +127,16 @@ export const createFilesState = (
       return goto?.path === path ? goto : undefined;
     },
     show: (path: string, ask: Ask = {}): void => {
-      const { line, keys, ...how } = ask;
+      const { line, keys, isNew, isBack, ...how } = ask;
       setTo(
         keys === undefined
           ? undefined
-          : { path, line, ...(keys === 'quiet' && { isQuiet: true as const }) },
+          : { path, line, isQuiet: keys === 'quiet' || undefined, isNew, isBack },
       );
-      // Who asks for its changes once more may be reading its text by now.
-      if (how.isChange === true && openIn(now) === path) setTurn((was) => was + 1);
-      settled((was) => shown(was, path, how));
+      // Who asks for its changes once more may be reading its text by now, and one that was made again
+      // is drawn as the one that is gone.
+      if ((how.isChange === true || isNew) && openIn(now) === path) setTurn((was) => was + 1);
+      settled((was) => withTab(shown(was, path, how)));
     },
     /** Its tab stays. */
     keep: (path: string): void => change((was) => kept(was, path)),

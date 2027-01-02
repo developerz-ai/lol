@@ -114,7 +114,7 @@ function Whole(): JSX.Element {
     <>
       <div class={styles.head}>
         <Home>
-          <Logo lit={deck.needs().length > 0} />
+          <Logo />
         </Home>
         <button type="button" class={styles.switch} onClick={() => nav.open({ name: 'switch' })}>
           <span class={styles.name}>{t('deck.switch.short')}</span>
@@ -260,7 +260,7 @@ function Rail(): JSX.Element {
       <Home>
         <Count of={deck.needs().length} />
         <Show when={deck.needs().length === 0}>
-          <Logo lit={false} />
+          <Logo />
         </Show>
       </Home>
       <IconButton

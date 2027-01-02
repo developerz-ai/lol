@@ -37,7 +37,7 @@ Enter opens the models of one, Esc comes back. What serves nothing now stays in 
 ```
 `sub` means that your plan pays; the price beside it is what the API would ask. `intel` is a public capability score, higher is better. Type to search the models of all profiles, words in any order: `glm`, `opus 5.5`, `free qwen`, `personal opus`, `sub`, `cheap`. A source with hundreds of models, like OpenRouter, shows the best of each family until you type. A budget in dollars comes from a multi-ai-router that tells it; an older one shows the share that is used.
 
-`lol models` prints the plain list. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+`lol models` prints the plain list, on a terminal with the price of each model; into a pipe it writes the names alone. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
 
 ## How much it thinks
 lol picks that by model and role. For a hard bug you can ask for more, for routine edits for less, also while it works. `/effort` opens a slider; ←/→ moves it, Enter takes it:
@@ -104,7 +104,7 @@ The comma is optional and each part is any name `/model` takes, `glm fastest` to
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
 ```
-A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). One that [refuses the content](trouble.md#during-a-run) of a request is passed over too, `(content refused)`, as long as the conversation holds what it refused. A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
+A provider whose key is only in your environment may go without its `env.`: `zai/…` is `env.zai/…` there. A fallback in another profile is refused, so a work key never pays for a personal account. lol says at the start which row it left out, and why. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). One that [refuses the content](trouble.md#during-a-run) of a request is passed over too, `(content refused)`, as long as the conversation holds what it refused. A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
 
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:

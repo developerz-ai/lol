@@ -1,10 +1,13 @@
 #include "lol/ui/format.hpp"
 #include "lol/ui/style.hpp"
 
+#include "support/process_state.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <ctime>
+#include <initializer_list>
 #include <set>
 #include <string>
 
@@ -139,4 +142,83 @@ TEST_CASE("ui format: facts that do not fit go whole, from the end", "[ui]") {
     CHECK(show::whole_facts("2 of 2 ready · 5h 38% used", 11).empty());
     CHECK(show::whole_facts("", 5).empty());
     CHECK(show::one_line("a\nb\x1b[2Jc") == "a bc");
+}
+
+TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks change", "[ui]") {
+    struct Retzset {
+        Retzset() = default;
+        Retzset(const Retzset&) = delete;
+        Retzset& operator=(const Retzset&) = delete;
+        Retzset(Retzset&&) = delete;
+        Retzset& operator=(Retzset&&) = delete;
+
+        ~Retzset() { ::tzset(); }
+    } const retzset; // declared before the guards: re-reads TZ after them
+
+    using std::chrono::sys_days;
+    using std::chrono::year;
+    {
+        const lol::test::ScopedEnv new_york{{"TZ", "EST5EDT,M3.2.0,M11.1.0"}};
+        ::tzset();
+        // Ten in the evening there is the next day's 02:00 in UTC.
+        CHECK(show::day_start(sys_days{year{2026} / 7 / 1} + 2h) ==
+              sys_days{year{2026} / 6 / 30} + 4h);
+        // Noon of a day that began an hour closer to it, and of one an hour further away.
+        CHECK(show::day_start(sys_days{year{2026} / 3 / 8} + 16h) ==
+              sys_days{year{2026} / 3 / 8} + 5h);
+        CHECK(show::day_start(sys_days{year{2026} / 11 / 1} + 17h) ==
+              sys_days{year{2026} / 11 / 1} + 4h);
+    }
+    {
+        // In Cairo the clocks go from 24:00 to 01:00: that day has no midnight.
+        const lol::test::ScopedEnv cairo{{"TZ", "EET-2EEST,M4.5.5/0,M10.5.4/24"}};
+        ::tzset();
+        CHECK(show::day_start(sys_days{year{2026} / 4 / 24} + 10h) ==
+              sys_days{year{2026} / 4 / 23} + 22h);
+    }
+    {
+        // In Havana they go from 01:00 back to 00:00: that day has two, and begins with the first.
+        const lol::test::ScopedEnv havana{{"TZ", "CST5CDT,M3.2.0/0,M11.1.0/1"}};
+        ::tzset();
+        const sys_days change{year{2026} / 11 / 1};
+        for (const std::chrono::minutes at : std::initializer_list<std::chrono::minutes>{
+                 4h, 4h + 30min, 5h, 5h + 30min, 17h, 28h + 59min}) {
+            CAPTURE(at.count());
+            CHECK(show::day_start(change + at) == change + 4h);
+        }
+        CHECK(show::day_start(change + 29h) == change + 29h);
+        CHECK(show::day_start(change + 3h) == change - 20h);
+    }
+    {
+        // From 00:30 back to 23:30, as St. John's once did: the day begins, ends and begins again.
+        const lol::test::ScopedEnv twice{{"TZ", "STD0DST,M3.2.0,M11.1.0/0:30"}};
+        ::tzset();
+        const auto first = sys_days{year{2026} / 10 / 31} + 23h;
+        for (const auto later : {0min, 10min, 90min, 780min}) {
+            CHECK(show::day_start(first + later) == first);
+        }
+        CHECK(show::day_start(first + 45min) == first - 24h); // it is the day before once more
+    }
+    {
+        // Half an hour, from 23:30 to 00:30, of a zone that there is not: the day has neither of
+        // the two midnights that its offsets give.
+        const lol::test::ScopedEnv half{{"TZ", "AAA-2BBB-3,J100/23:30,J300/3"}};
+        ::tzset();
+        const auto change = sys_days{year{2026} / 4 / 10} + 21h + 30min;
+        CHECK(show::day_start(change + 10h) == change);
+        CHECK(show::day_start(change) == change);
+        CHECK(show::day_start(change - 1s) == sys_days{year{2026} / 4 / 9} + 22h);
+    }
+    {
+        // In Nuuk they go from 23:00 to 24:00, and from 24:00 back to 23:00. The first by its day
+        // in 2026: a Mac does not read `M3.5.0/-1`, the evening before a Sunday, and takes UTC.
+        const lol::test::ScopedEnv nuuk{{"TZ", "WGT2WGST,J87/23,M10.5.0/0"}};
+        ::tzset();
+        CHECK(show::day_start(sys_days{year{2026} / 3 / 29} + 12h) ==
+              sys_days{year{2026} / 3 / 29} + 1h);
+        CHECK(show::day_start(sys_days{year{2026} / 10 / 25} + 12h) ==
+              sys_days{year{2026} / 10 / 25} + 2h);
+        CHECK(show::day_start(sys_days{year{2026} / 10 / 25} + 1h + 30min) ==
+              sys_days{year{2026} / 10 / 24} + 1h);
+    }
 }

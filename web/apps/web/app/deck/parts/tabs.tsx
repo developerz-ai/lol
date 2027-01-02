@@ -1,4 +1,4 @@
-// Views of one thing. Arrow keys walk them, as a tab list promises.
+// Views of one thing. Arrow keys walk them, as a tab list promises, and Down leads into one.
 // Ours: the kit's `Tabs` holds the panels too and makes all of them anew when a tab is added, which
 // would end the terminals that run in them. Here the panels are whoever's they were.
 
@@ -21,7 +21,10 @@ export interface TabsProps<V extends string> {
   readonly label: string;
   readonly value: V;
   readonly items: readonly TabItem<V>[];
+  /** By a press, Enter or Down: for who goes on in it. */
   readonly onChange: (value: V) => void;
+  /** By an arrow, which may go on to the next one. */
+  readonly onWalk: (value: V) => void;
   /** By its cross, the middle button or Delete. */
   readonly onClose?: (value: V) => void;
 }
@@ -50,7 +53,7 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
     const item = next === undefined ? undefined : props.items[next];
     if (next === undefined || item === undefined) return;
     event.preventDefault();
-    props.onChange(item.value);
+    props.onWalk(item.value);
     cells()[next]?.focus();
   };
   const close = (item: TabItem<V>): void => {
@@ -86,7 +89,10 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Delete') close(item());
-                else step(event);
+                else if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  props.onChange(item().value);
+                } else step(event);
               }}
             >
               {item().label}

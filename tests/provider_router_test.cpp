@@ -23,7 +23,10 @@
 #include <deque>
 #include <format>
 #include <functional>
+#include <map>
+#include <numeric>
 #include <optional>
+#include <utility>
 
 using namespace lol::provider;
 using namespace lol::provider::testing;
@@ -40,6 +43,7 @@ public:
     std::vector<std::string> failovers; // "<status> → <next provider>"
     std::vector<std::string> skips;     // "<model not asked> → <model asked>"
     std::vector<std::string> again;     // why the same one is asked once more
+    std::vector<std::string> answers;   // who answered, by model
 
     void on_usage(const UsageRecord& record) override { usage.push_back(record); }
 
@@ -61,6 +65,8 @@ public:
     }
 
     void on_ask_again(const Error& error) override { again.push_back(in_brief(error)); }
+
+    void on_answer(const Target& target) override { answers.push_back(target.model); }
 };
 
 Endpoint endpoint(std::string name, std::string profile = "", Dialect d = Dialect::openai_chat) {
@@ -1649,16 +1655,19 @@ TEST_CASE("router: a switch to one that is of no use is told once, and again whe
     World w;
     auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
     RecordingSink sink;
-    for (int round = 0; round < 4; ++round) {
-        for (int i = 0; i < 5; ++i) {
-            w.transport.push(status(503));
-        }
-        if (round < 3) {
-            w.transport.push(status(402));
-        } else {
-            w.transport.push_fixture("openrouter/text.sse"); // topped up
+    // The first one goes down, rests, and is asked as nobody else answers; its rest over, it is
+    // asked first again, once; then it rests and the other is topped up.
+    const std::vector<std::vector<unsigned>> rounds{{503, 503, 503, 503, 503, 402},
+                                                    {402, 503, 503, 503, 503, 503},
+                                                    {503, 402, 503, 503, 503, 503, 503},
+                                                    {200}};
+    for (std::size_t round = 0; round < rounds.size(); ++round) {
+        CAPTURE(round);
+        for (const auto code : rounds[round]) {
+            w.transport.push(code == 200 ? fixture("openrouter/text.sse") : status(code));
         }
         CHECK(run(router.stream(hello(), sink)).has_value() == (round == 3));
+        CHECK(w.transport.pending() == 0);
         CHECK(w.listener.failovers.size() == (round < 3 ? 1U : 2U));
     }
 }
@@ -1669,9 +1678,9 @@ TEST_CASE("router: a switch is told from who is waited for, past a stand-in know
     Provider third{endpoint("third"), {.transport = w.transport}};
     auto router = w.router({{&w.first, "a"}, {&w.second, "b"}, {&third, "c"}});
     RecordingSink sink;
-    const auto call = [&](bool first_is_out) {
+    const auto call = [&](bool first_is_asked) {
         w.listener.failovers.clear();
-        for (int i = 0; i < (first_is_out ? 0 : 5); ++i) {
+        for (int i = 0; i < (first_is_asked ? 5 : 0); ++i) {
             w.transport.push(status(503));
         }
         w.transport.push(status(402));
@@ -1681,11 +1690,12 @@ TEST_CASE("router: a switch is told from who is waited for, past a stand-in know
         CHECK(r->provider == "third");
         return w.listener.failovers;
     };
-    CHECK(call(false) == std::vector<std::string>{"503 → openrouter", "402 → third"});
+    CHECK(call(true) == std::vector<std::string>{"503 → openrouter", "402 → third"});
     CHECK(call(false) == std::vector<std::string>{"503 → third"});
+    CHECK(call(false).empty()); // told for as long as it is down
     w.gauge.mark_exhausted("zai", "a", w.clock.now() + std::chrono::hours{1});
     w.listener.skips.clear();
-    CHECK(call(true).empty());
+    CHECK(call(false).empty());
     CHECK(w.listener.skips == std::vector<std::string>{"a → c"});
 }
 
@@ -1895,4 +1905,498 @@ TEST_CASE("router: each target is asked for at most what its list allows", "[pro
     CHECK(w.transport.requests[0].body.contains(R"("max_tokens":10000)"));
     CHECK(w.transport.requests[1].body.contains(R"("max_tokens":8000)"));
     CHECK(w.transport.requests[2].body.contains(R"("max_tokens":10000)")); // not the one before's
+}
+
+namespace {
+
+// A model that is down, and mostly one that stands in for it.
+struct Down : World {
+    Router chain;
+    RecordingSink sink;
+
+    explicit Down(std::size_t models = 2) : chain(router(first_of(models))) {}
+
+    std::vector<Target> first_of(std::size_t models) {
+        std::vector<Target> out{{&first, "a"}, {&second, "b"}};
+        out.resize(models);
+        return out;
+    }
+
+    // What one call sent, by who was asked ("zai zai openrouter"), and how long it waited.
+    struct Call {
+        std::string asked;
+        milliseconds waited{0};
+        std::expected<Message, Error> reply;
+    };
+
+    Call call(Request request = hello()) {
+        transport.requests.clear();
+        clock.sleeps.clear();
+        Call out{.asked = {}, .waited = {}, .reply = run(chain.stream(std::move(request), sink))};
+        for (const auto& sent : transport.requests) {
+            out.asked += (out.asked.empty() ? "" : " ") +
+                         std::string{sent.body.contains(R"("model":"a")") ? "a" : "b"};
+        }
+        out.waited = std::accumulate(clock.sleeps.begin(), clock.sleeps.end(), milliseconds{0});
+        CHECK(transport.pending() == 0);
+        return out;
+    }
+
+    void answer() { transport.push_fixture("openrouter/text.sse"); }
+
+    void fail(lol::net::Response with, int times) {
+        for (int i = 0; i < times; ++i) {
+            transport.push(with);
+        }
+    }
+
+    // The first call of an outage: the quick tries, then the fallback.
+    void goes_down() {
+        fail(status(503), 5);
+        answer();
+        CHECK(call().asked == "a a a a a b");
+    }
+};
+
+} // namespace
+
+TEST_CASE("router: while a model is down the next calls go straight to its fallback",
+          "[provider][router]") {
+    // Failure first: each call asked the dead one five times before, 15 s of a step: an hour of a
+    // night of 200 steps.
+    Down w;
+    const auto how = GENERATE(0, 500, 503, 529);
+    CAPTURE(how);
+    for (int i = 0; i < 5; ++i) {
+        if (how == 0) { // refused, or dropped
+            w.transport.push(
+                net_error(i % 2 == 0 ? lol::net::Code::connect : lol::net::Code::closed, "gone"));
+        } else {
+            w.transport.push(status(static_cast<unsigned>(how)));
+        }
+    }
+    w.answer();
+    const auto before = w.call();
+    CHECK(before.asked == "a a a a a b");
+    CHECK(before.waited == seconds{15});
+
+    for (int i = 0; i < 5; ++i) {
+        w.answer();
+        const auto next = w.call();
+        REQUIRE(next.reply.has_value());
+        CHECK(next.reply->provider == "openrouter");
+        CHECK(next.asked == "b");
+        CHECK(next.waited == seconds{0});
+    }
+    CHECK(w.listener.failovers == std::vector<std::string>{std::format("{} → openrouter", how)});
+    CHECK(w.listener.skips.empty()); // told once, not by every call
+}
+
+TEST_CASE("router: a model that is down is asked again after the gaps of an outage, once",
+          "[provider][router]") {
+    Down w;
+    w.goes_down();
+    for (const auto rest : {seconds{15},
+                            seconds{30},
+                            seconds{60},
+                            seconds{120},
+                            seconds{240},
+                            seconds{300},
+                            seconds{300}}) {
+        CAPTURE(rest.count());
+        w.clock.advance(rest - seconds{1});
+        w.answer();
+        CHECK(w.call().asked == "b");
+        w.clock.advance(seconds{1});
+        w.fail(status(503), 1);
+        w.answer();
+        const auto again = w.call();
+        CHECK(again.asked == "a b"); // one try, no quick ones: somebody else can answer
+        CHECK(again.waited == seconds{0});
+    }
+    CHECK(w.listener.failovers.size() == 1); // the same outage all the time
+
+    w.clock.advance(std::chrono::minutes{5});
+    w.answer();
+    CHECK(w.call().asked == "a");
+    w.answer();
+    CHECK(w.call().asked == "a"); // it comes first again
+
+    // The next outage begins anew, and is told.
+    w.goes_down();
+    CHECK(w.listener.failovers.size() == 2);
+    w.clock.advance(seconds{15});
+    w.answer();
+    CHECK(w.call().asked == "a");
+}
+
+TEST_CASE("router: a model rests until its server says that it is back, an hour at the latest",
+          "[provider][router]") {
+    struct Case {
+        const char* told;
+        seconds rest;
+    };
+
+    const auto c =
+        GENERATE(Case{"600", seconds{600}}, Case{"86000", seconds{3600}}, Case{"3", seconds{15}});
+    CAPTURE(c.told);
+    Down w;
+    w.fail(response(503, "maintenance", {{"retry-after", c.told}}), c.rest == seconds{15} ? 5 : 1);
+    w.answer();
+    REQUIRE(w.call().reply.has_value());
+    w.clock.advance(c.rest - seconds{1});
+    w.answer();
+    CHECK(w.call().asked == "b");
+    w.clock.advance(seconds{1});
+    w.answer();
+    CHECK(w.call().asked == "a");
+}
+
+TEST_CASE("router: only who is down rests, not who refuses or is asked too often",
+          "[provider][router]") {
+    const auto code = GENERATE(401U, 403U, 404U, 408U, 429U);
+    CAPTURE(code);
+    Down w;
+    for (int i = 0; i < 3; ++i) {
+        const int tries = code == 408 || code == 429 ? 5 : 1;
+        w.fail(status(code), tries);
+        w.answer();
+        CHECK(w.call().asked == (tries == 5 ? "a a a a a b" : "a b"));
+    }
+    CHECK(w.listener.failovers.size() == 3);
+}
+
+TEST_CASE("router: a model that refuses after its rest is back: its own rules hold again",
+          "[provider][router]") {
+    Down w;
+    w.goes_down();
+    w.clock.advance(seconds{15});
+    w.fail(status(400), 1);
+    CHECK(w.call().asked == "a");
+    w.answer(); // the request put right
+    CHECK(w.call().asked == "a");
+}
+
+TEST_CASE(
+    "router: a call that is stopped as it asks a model after its rest leaves that to the next",
+    "[provider][router]") {
+    Down w;
+    w.goes_down();
+    w.clock.advance(seconds{15});
+    w.transport.push(net_error(lol::net::Code::cancelled, "request cancelled"));
+    const auto stopped = w.call();
+    CHECK(stopped.asked == "a");
+    REQUIRE_FALSE(stopped.reply.has_value());
+    CHECK(stopped.reply.error().kind == ErrorKind::cancelled);
+    w.answer();
+    CHECK(w.call().asked == "a");
+}
+
+TEST_CASE("router: a model without a fallback does not rest", "[provider][router]") {
+    Down w{1};
+    for (int i = 0; i < 3; ++i) {
+        w.fail(status(503), 5);
+        const auto call = w.call();
+        CHECK(call.asked == "a a a a a");
+        CHECK(call.waited == seconds{15});
+        CHECK(is_retryable(call.reply.error()));
+    }
+    CHECK(w.listener.failovers.empty());
+    CHECK(w.listener.skips.empty());
+}
+
+TEST_CASE("router: who rests is asked when nobody else answers, with its quick tries",
+          "[provider][router]") {
+    Down w;
+    w.goes_down();
+    SECTION("the fallback goes down as well") {
+        w.fail(status(503), 9);
+        w.answer();
+        const auto call = w.call();
+        CHECK(call.asked == "b b b b b a a a a a");
+        REQUIRE(call.reply.has_value());
+        CHECK(w.listener.failovers == std::vector<std::string>{"503 → openrouter", "503 → zai"});
+    }
+    SECTION("its key is refused") {
+        w.fail(status(401), 1);
+        w.fail(status(503), 2);
+        w.answer();
+        CHECK(w.call().asked == "b a a a");
+    }
+    SECTION("it is out of quota") {
+        w.gauge.mark_exhausted("openrouter", "b", w.clock.now() + std::chrono::hours{5});
+        w.fail(status(503), 1);
+        w.answer();
+        CHECK(w.call().asked == "a a");
+        CHECK(w.listener.parks.empty());
+    }
+    SECTION("its rest is over by then: what it is asked in vain counts, and the next begins") {
+        w.clock.advance(seconds{10});
+        w.fail(status(503), 5 + 5);
+        CHECK(w.call().asked == "b b b b b a a a a a");
+        w.clock.advance(seconds{29});
+        w.answer();
+        CHECK(w.call().asked == "b");
+        w.clock.advance(seconds{1});
+        w.answer();
+        CHECK(w.call().asked == "a");
+    }
+    SECTION("both stay down: each has its quick tries in every round, and nothing new is told") {
+        w.clock.advance(std::chrono::minutes{1});
+        w.fail(status(503), 1 + 5 + 5);
+        const auto call = w.call();
+        CHECK(call.asked == "a b b b b b a a a a a");
+        CHECK(is_retryable(call.reply.error()));
+        w.clock.advance(std::chrono::minutes{1});
+        w.fail(status(503), 2 + 5 + 5);
+        CHECK(w.call().asked == "a b a a a a a b b b b b");
+        CHECK(w.listener.failovers == std::vector<std::string>{"503 → openrouter"});
+    }
+}
+
+TEST_CASE("router: a prompt too long for the fallback goes to the model that rests first",
+          "[provider][router]") {
+    // The loop shortens the conversation on this error, for good; the model that was down may be
+    // back, and has the room.
+    Down w;
+    w.goes_down();
+    w.transport.push(
+        response(400,
+                 R"({"error":{"message":"This model's maximum context length is 32768 tokens",)"
+                 R"("code":"context_length_exceeded"}})"));
+    SECTION("it is back") {
+        w.answer();
+        CHECK(w.call().asked == "b a");
+    }
+    SECTION("it is not") {
+        w.fail(status(503), 5);
+        const auto call = w.call();
+        CHECK(call.asked == "b a a a a a");
+        REQUIRE_FALSE(call.reply.has_value());
+        CHECK(is_context_overflow(call.reply.error())); // no outage to wait for
+    }
+}
+
+TEST_CASE("router: any other refusal of a request by the fallback ends the call",
+          "[provider][router]") {
+    Down w;
+    w.goes_down();
+    w.fail(status(400), 1);
+    CHECK(w.call().asked == "b");
+}
+
+namespace {
+
+// Holds each request to model "a" until the test lets it go; the others are answered at once.
+class HeldTransport final : public Transport {
+public:
+    explicit HeldTransport(boost::asio::io_context& io) : gate_(io, std::chrono::hours{1}) {}
+
+    std::vector<std::string> asked;
+    unsigned status = 503;
+
+    void let_go() { gate_.cancel(); }
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    request(lol::net::Request /*request*/) override {
+        co_return std::unexpected(net_error(lol::net::Code::connect, "unused"));
+    }
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    stream(lol::net::Request request, lol::net::OnChunk on_chunk) override {
+        const bool held = request.body.contains(R"("model":"a")");
+        asked.emplace_back(held ? "a" : "b");
+        if (held) {
+            boost::system::error_code ec;
+            co_await gate_.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+            if (status != 200) {
+                co_return response(status, "busy");
+            }
+        }
+        (void)on_chunk(std::span<const char>(fixture("openrouter/text.sse").body));
+        co_return response(200, "", {{"content-type", "text/event-stream"}});
+    }
+
+private:
+    boost::asio::steady_timer gate_;
+};
+
+} // namespace
+
+TEST_CASE(
+    "router: of many agents one asks the model that was down, the others keep to its fallback",
+    "[provider][router]") {
+    constexpr std::size_t kAgents = 8;
+    boost::asio::io_context io;
+    HeldTransport transport{io};
+    FakeClock clock;
+    FuelGauge gauge;
+    RecordingListener listener;
+    Provider first{endpoint("zai"), {.transport = transport}};
+    Provider second{endpoint("openrouter"), {.transport = transport}};
+    auto router = Router::create({{&first, "a"}, {&second, "b"}},
+                                 {.clock = clock, .gauge = gauge, .listener = &listener});
+    REQUIRE(router.has_value());
+    std::deque<RecordingSink> sinks;
+    std::map<std::string, std::size_t> answered; // by provider
+    const auto all_ask = [&] {
+        transport.asked.clear();
+        answered.clear();
+        for (std::size_t agent = 0; agent < kAgents; ++agent) {
+            boost::asio::co_spawn(
+                io,
+                router->stream(hello(), sinks.emplace_back()),
+                [&](const std::exception_ptr& failed, const std::expected<Message, Error>& reply) {
+                    CHECK_FALSE(failed);
+                    ++answered[reply ? reply->provider : "nobody"];
+                });
+        }
+    };
+    const auto work = [&] { // as far as it goes without letting a held request go
+        io.restart();
+        while (io.poll() > 0) {
+        }
+    };
+    const auto asked_first = [&] { return std::ranges::count(transport.asked, "a"); };
+
+    const auto all_by_the_fallback = std::map<std::string, std::size_t>{{"openrouter", kAgents}};
+    all_ask();
+    work();
+    for (std::size_t tries = 0; tries <= Router::kBackoff.size(); ++tries) { // the quick ones
+        transport.let_go();
+        work();
+    }
+    REQUIRE(answered == all_by_the_fallback);
+    CHECK(listener.failovers ==
+          std::vector<std::string>{"503 → openrouter"}); // one line, not eight
+
+    // They found out together, which is one failure: it is asked again after 15 s and not later.
+    clock.advance(seconds{15});
+    all_ask();
+    work();
+    CHECK(asked_first() == 1);
+    CHECK(answered["openrouter"] == kAgents - 1); // while that one still waits for its answer
+
+    // A model may think for minutes before its first word, and a server that hangs says none.
+    for (const auto later : {seconds{15}, seconds{3600}}) {
+        clock.advance(later);
+        all_ask();
+        work();
+        CHECK(asked_first() == 0);
+        CHECK(answered == all_by_the_fallback);
+    }
+    transport.status = 200;
+    transport.let_go();
+    work();
+    CHECK(answered["zai"] == 1);
+
+    all_ask();
+    work();
+    CHECK(asked_first() == kAgents); // known to all
+    transport.let_go();
+    work();
+    CHECK(answered["zai"] == kAgents);
+}
+
+TEST_CASE("router: a request that breaks a model which answers others does not put it to rest",
+          "[provider][router]") {
+    // A 500 to one agent, again and again, would keep the model from all the others.
+    const auto code = GENERATE(500U, 503U); // by a 503's own word there is no room, for anybody
+    CAPTURE(code);
+
+    // Answers another agent's call while this one waits for its second try.
+    class Busy final : public Clock {
+    public:
+        Busy(FakeClock& inner, std::function<void()> meanwhile)
+            : inner_(inner), meanwhile_(std::move(meanwhile)) {}
+
+        [[nodiscard]] SystemTime now() const override { return inner_.now(); }
+
+        boost::asio::awaitable<bool> sleep_for(milliseconds duration) override {
+            if (auto other = std::exchange(meanwhile_, {})) {
+                inner_.advance(milliseconds{1});
+                other();
+            }
+            co_return co_await inner_.sleep_for(duration);
+        }
+
+    private:
+        FakeClock& inner_;
+        std::function<void()> meanwhile_;
+    };
+
+    World w;
+    std::optional<Router> router;
+    RecordingSink sink;
+    Busy clock{w.clock, [&] { CHECK(run(router->stream(hello(), sink)).has_value()); }};
+    auto made = Router::create({{&w.first, "a"}, {&w.second, "b"}},
+                               {.clock = clock, .gauge = w.gauge, .listener = &w.listener});
+    REQUIRE(made.has_value());
+    router.emplace(std::move(*made));
+    w.transport.push(status(code));
+    w.transport.push_fixture("openrouter/text.sse"); // the other agent's
+    for (int i = 0; i < 4; ++i) {
+        w.transport.push(status(code));
+    }
+    w.transport.push_fixture("openrouter/text.sse");
+    REQUIRE(run(router->stream(hello(), sink)).has_value());
+
+    w.transport.push_fixture("openrouter/text.sse");
+    const auto next = run(router->stream(hello(), sink));
+    REQUIRE(next.has_value());
+    CHECK(next->provider == (code == 500 ? "zai" : "openrouter"));
+}
+
+TEST_CASE("router: who answers is told as the reply begins, a late switch to it as well",
+          "[provider][router]") {
+    // Failure first: the line that another model answers came behind what it had written.
+    class Watching final : public EventSink {
+    public:
+        explicit Watching(const RecordingListener& listener) : listener_(listener) {}
+
+        std::vector<std::string> known; // at the first output: the switches and who answers
+
+        void on_event(const StreamEvent& event) override {
+            if (is_output(event) && known.empty()) {
+                known = listener_.failovers;
+                known.insert(known.end(), listener_.answers.begin(), listener_.answers.end());
+            }
+        }
+
+        void on_restart() override { ++restarts; }
+
+        int restarts = 0;
+
+    private:
+        const RecordingListener& listener_;
+    };
+
+    Down w;
+    w.goes_down();
+    CHECK(w.listener.answers == std::vector<std::string>{"b"});
+    w.listener.answers.clear();
+    w.listener.failovers.clear();
+    w.fail(status(503), 5); // the fallback, too; the first one is asked and is back
+    w.answer();
+    Watching sink{w.listener};
+    REQUIRE(run(w.chain.stream(hello(), sink)).has_value());
+    CHECK(sink.known == std::vector<std::string>{"503 → zai", "a"});
+    CHECK(w.listener.answers.size() == 1);
+}
+
+TEST_CASE("router: an error inside a stream is no answer, a reply without output is one",
+          "[provider][router]") {
+    World w;
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(
+            response(200, "data: {\"error\":{\"code\":529,\"message\":\"full\"}}\n\n"));
+    }
+    w.transport.push(
+        response(200,
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: [DONE]\n\n"));
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.listener.answers == std::vector<std::string>{"b"});
 }

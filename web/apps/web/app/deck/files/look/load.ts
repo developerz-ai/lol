@@ -2,11 +2,13 @@
 // service worker on every device: megabytes that few open. So they are the island of a page of their
 // own, and this reads there what that is called in the release that is out now.
 import { clientTransport } from '@ultimat3/core/page';
-import type { Problem } from '@web/protocol';
+import type { FilePart, Problem } from '@web/protocol';
 import { once } from '../../parts/later';
 import type { useT } from '../../parts/text';
 import { problemOf } from '../../store/error';
 import type { Deck, DeckId } from '../../store/types';
+import type { Draft } from '../drafts';
+import { writtenAs } from '../line-ends';
 import type { LookIsland, LookProps } from './contract';
 
 const PAGE = '/deck/files/look';
@@ -34,3 +36,13 @@ export const readerOn =
       return { why: problemOf(error) };
     }
   };
+
+/** The same of a text that was typed and not saved: the file as a save would write it. */
+export const partOf = (
+  draft: Draft,
+  { at, length }: { readonly at: number; readonly length: number },
+): FilePart => {
+  const all = new TextEncoder().encode(writtenAs(draft));
+  const signs = Array.from(all.subarray(at, at + length), (byte) => String.fromCharCode(byte));
+  return { bytes: btoa(signs.join('')), size: all.length, stamp: draft.stamp };
+};

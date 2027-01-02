@@ -20,7 +20,7 @@ export const DEMOS: { file: string; screen: "wide" | "narrow" }[] = [
 
 const TITLE = "lol in a terminal: one line asks for discount codes, two workers build them, a pull request is merged, and a report says what was done.";
 const [CELL, ROW, PAD] = [8.4, 20, 18]; // a column, a row and the edge, in px at a 14 px font
-const VIEW = 24; // rows the terminal shows: a README has its install line under it
+const VIEW = 27; // rows the terminal shows: a README has its install line under it
 const LAP = 6; // a frame reaches this far over both sides of what it covers, or a hair of it shows
 const HOLD = 10_000; // ms the last screen stays: it is the one to read
 const num = (n: number) => String(Number(n.toFixed(2)));

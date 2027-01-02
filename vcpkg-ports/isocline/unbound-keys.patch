@@ -1,0 +1,73 @@
+isocline: a control key that nothing is bound to does nothing. Applies after no-locale.patch.
+
+Why: whatever has a code point was put into the text, and Ctrl-V, Ctrl-Q, Ctrl-X, Ctrl-\, Ctrl-]
+and Ctrl-^ have one. Nobody sees such a character: behind one `/goal` was no command any more but
+text for the model, and Enter on a prompt that looked empty sent it. In the history search the
+editor's own keys (Ctrl-A, Ctrl-U, Ctrl-W) did the same, so nothing matched any more, and Ctrl-K
+and Ctrl-L moved the terminal's cursor.
+
+What: control characters, C1 ones too, are no text. In the history search Ctrl-U begins again, and
+Ctrl-L goes to the application's key handler, which draws what is around the input.
+
+No key at all, as after a signal, was such a character too, and drew the input anew. In a build with
+ThreadSanitizer that was the call at which the handler of the signal ran: it knows nothing of
+select(2). So such a wait ends with a call that it knows, or a SIGHUP does not end lol there.
+
+--- a/src/editline_history.c
++++ b/src/editline_history.c
+@@ -263,6 +263,22 @@
+     edit_show_help(env, eb);
+     goto again;
+   }
++  else if (c == KEY_CTRL_U) {
++    // lol: a new search
++    hsearch_done(env->mem, hs);
++    hs = NULL;
++    hidx = 1;
++    match_pos = 0;
++    match_len = 0;
++    sbuf_clear(eb->input);
++    eb->pos = 0;
++    goto again;
++  }
++  else if (c == KEY_CTRL_L) {
++    // lol: the application draws what is around the input
++    if (env->key_handler != NULL) env->key_handler((long)c, sbuf_string(eb->input), env->key_handler_arg);
++    goto again;
++  }
+   else {
+     // insert character and search further backward
+     char chr;
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -24,6 +24,7 @@
+ #include <signal.h>
+ #include <errno.h>
+ #include <unistd.h>
++#include <time.h>
+ #include <termios.h>
+ #include <sys/ioctl.h>
+ #include <sys/select.h>
+@@ -97,7 +98,7 @@
+ }
+ 
+ ic_private bool code_is_unicode(code_t c, unicode_t* uchr) {
+-  if (c <= KEY_UNICODE_MAX) {
++  if (c >= 0xA0 && c <= KEY_UNICODE_MAX) {  // lol: a control character is a key, and no text
+     if (uchr != NULL) *uchr = c;
+     return true;
+   }
+@@ -595,7 +596,12 @@
+   FD_SET(tty->fd_in, &readset);
+   FD_SET(tty->wake_fd, &readset);
+   const int maxfd = (tty->fd_in > tty->wake_fd ? tty->fd_in : tty->wake_fd);
+-  if (select(maxfd + 1, &readset, NULL, NULL, NULL) < 0) return (errno == EINTR ? -1 : 1);
++  if (select(maxfd + 1, &readset, NULL, NULL, NULL) < 0) {
++    if (errno != EINTR) return 1;
++    const struct timespec none = { 0, 0 };
++    nanosleep(&none, NULL);  // lol: where ThreadSanitizer runs the handler of the signal
++    return -1;
++  }
+   return (FD_ISSET(tty->fd_in, &readset) ? 1 : 0);  // keys first
+ }
+ 

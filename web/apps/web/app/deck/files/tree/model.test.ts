@@ -3,6 +3,7 @@
 import { afterAll, afterEach, expect, mock, test } from 'bun:test';
 import type { Problem } from '@web/protocol';
 import type { Deck } from '../../store/types';
+import type { Naming } from './model';
 
 // The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
 mock.module('solid-js', () => require('../../../../../../node_modules/solid-js/dist/solid.js'));
@@ -218,12 +219,16 @@ test('a link that leads back up opens so far and no further', async () => {
   expect(it.rows()).toHaveLength(23);
 });
 
+/** Nothing is typed yet, and the keys are still there. */
+const here = () => ({ early: '', isHere: true });
+const asked = (field: Naming | undefined): Naming => field ?? expect.unreachable('no field');
+
 test('something is made in a folder that holds one folder alone', async () => {
   const it = await windowOn('/w/tmp/omglol/x', '/w/z');
   it.model.begin('file', '/w/tmp');
   await settled();
   expect(it.rows()).toEqual(['tmp', 'field', ' omglol', 'z']);
-  await it.model.name({ kind: 'file', dir: '/w/tmp' }, '/w/tmp/new.ts');
+  await it.model.name(asked(it.model.field()), '/w/tmp/new.ts', here);
   await settled();
   expect(it.asked).toEqual(['files.make /w/tmp/new.ts file']);
   expect(it.rows()).toEqual(['tmp', ' omglol', ' new.ts', 'z']);
@@ -234,9 +239,7 @@ test('a new file makes the folders on the way, and is open; a folder is unfolded
   it.model.begin('file', '/w/src');
   await settled();
   expect(it.rows()).toEqual(['src', 'field', ' a', 'z']);
-  const field = it.model.field();
-  if (field === undefined) expect.unreachable('no field');
-  await it.model.name(field, '/w/src/in/new.ts');
+  await it.model.name(asked(it.model.field()), '/w/src/in/new.ts', here);
   await settled();
   expect(it.asked).toEqual(['files.make /w/src/in/new.ts file']);
   expect(it.rows()).toEqual(['src', ' in', '  new.ts', ' a', 'z']);
@@ -248,7 +251,8 @@ test('a new file makes the folders on the way, and is open; a folder is unfolded
   expect(it.state.toOf('/w/src/in/new.ts')).toBeDefined();
   expect([it.touched, it.forgotten()]).toEqual([['/w/src/in/new.ts'], 1]);
   it.model.begin('dir', '/w');
-  await it.model.name({ kind: 'dir', dir: '/w' }, '/w/empty');
+  await settled();
+  await it.model.name(asked(it.model.field()), '/w/empty', here);
   await settled();
   expect(it.rows().slice(0, 2)).toEqual(['empty', 'note']);
   expect(it.state.open()).toBe('/w/src/in/new.ts');
@@ -262,12 +266,12 @@ test('refused, the field stays and nothing has changed', async () => {
   it.refuse('taken');
   const field = it.model.field();
   if (field === undefined) expect.unreachable('no field');
-  await expect(it.model.name(field, '/w/b')).rejects.toThrow('taken');
+  await expect(it.model.name(field, '/w/b', here)).rejects.toThrow('taken');
   await settled();
   expect(it.model.field()).toEqual(field);
   // Its own name is no other one: nobody is asked.
   it.asked.length = 0;
-  await it.model.name(field, '/w/a');
+  await it.model.name(field, '/w/a', here);
   await settled();
   expect([it.asked, it.rows()]).toEqual([[], ['a']]);
   it.model.rename(it.item('/w/a'));

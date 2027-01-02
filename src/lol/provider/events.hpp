@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -145,6 +146,33 @@ public:
 private:
     EventSink& first_;
     EventSink& second_;
+};
+
+// Forwards every event, and calls `began` once, before the first one that is_output().
+class FirstOutput final : public EventSink {
+public:
+    FirstOutput(EventSink& out, std::function<void()> began)
+        : out_(out), began_(std::move(began)) {}
+
+    void on_event(const StreamEvent& event) override {
+        if (is_output(event)) {
+            begin();
+        }
+        out_.on_event(event);
+    }
+
+    void on_restart() override { out_.on_restart(); }
+
+    // For a reply that is whole and had no output. Nothing when it has begun.
+    void begin() {
+        if (const auto began = std::exchange(began_, {})) {
+            began();
+        }
+    }
+
+private:
+    EventSink& out_;
+    std::function<void()> began_;
 };
 
 // A sink that drops everything: for callers that only want the final Message.

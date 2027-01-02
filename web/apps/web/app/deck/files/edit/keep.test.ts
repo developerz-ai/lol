@@ -86,9 +86,14 @@ const keeping = (it: Driver): void => {
 
   test('what was typed in a file that is gone is saved as a new one, in its place', async () => {
     await loseIt('mine\n');
+    // What is there to be thrown away for says so beside it.
+    expect(it.button('Discard')).toBeUndefined();
+    (it.button('Save as a new file') as { focus?(): void } | undefined)?.focus?.();
     await it.press('Save as a new file');
     await it.until(() => file.now === 'mine\n' && !head().includes('Not saved'));
     expect(it.asked('files.make').at(-1)).toMatchObject({ path: PATH, kind: 'file' });
+    // The button is gone, and who types on does so in the text.
+    expect(document.activeElement).toBe(field() as never);
     // It is a file as before: no word of what it was, and the next save goes on from there.
     expect(shown()).not.toContain('not there any more');
     expect(shown()).not.toContain('Deleted');

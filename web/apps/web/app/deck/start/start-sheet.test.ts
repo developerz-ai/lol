@@ -255,3 +255,173 @@ describeStage('start', (it) => {
     }
   });
 });
+
+describeStage('start', (it) => {
+  /** The server takes its time with what is started next. */
+  const slow = () => {
+    let end = (answer: () => unknown): void => void answer;
+    it.stage().answer(
+      'session.start',
+      () =>
+        new Promise((done, fail) => {
+          end = (answer) => {
+            try {
+              done(answer() as never);
+            } catch (error) {
+              fail(error);
+            }
+          };
+        }),
+    );
+    return (answer: () => unknown) => end(answer);
+  };
+  const open = async (): Promise<void> => {
+    it.stage().nav.open({ name: 'start' });
+    await it.until(() => it.page().find(WHAT) !== null);
+    await it.until(() => it.text('dialog').includes('acme/web'));
+  };
+  const words = (): string => (it.page().find(WHAT) as { value?: string } | null)?.value ?? 'none';
+  const leaves = async (): Promise<void> => {
+    it.stage().nav.close();
+    it.stage().nav.go({ at: 'settings' });
+    await it.until(() => it.page().find('dialog') === null);
+  };
+  const place = () => it.stage().nav.place();
+
+  test('what was chosen for the words is kept with them, and a terminal has none', async () => {
+    await it.until(() => it.text('dialog').includes('acme/web'));
+    const pressed = (name: string) =>
+      it.page().find(`dialog input[value="${name}"]`) as { checked?: boolean } | null;
+    await it.press('Message');
+    await it.type(WHAT, 'what does it do?');
+    await it.press('Terminal');
+    it.stage().nav.close();
+    await it.settle();
+    await open();
+    expect([words(), pressed('message')?.checked]).toEqual(['what does it do?', true]);
+    await it.press('Goal');
+    it.stage().nav.close();
+    await it.settle();
+    await open();
+    expect(pressed('goal')?.checked).toBe(true);
+    await it.type(WHAT, '');
+    expect(it.kept.has('lol.draft.new')).toBe(false);
+  });
+
+  test('who went on stays there, and a notice leads to what was started', async () => {
+    const answer = slow();
+    await it.type(WHAT, 'dark mode');
+    await it.press('Start');
+    await leaves();
+    answer(() => it.stage().deck.session('home/1'));
+    await it.until(() => it.text().includes('The task in acme/web has started.'));
+    expect(place()).toEqual({ at: 'settings' });
+    expect(it.kept.has('lol.draft.new')).toBe(false);
+    await it.press('Open it');
+    await it.arrives({ at: 'session', session: 'home/1' });
+  });
+
+  test('what is written meanwhile, in the sheet opened again, stays', async () => {
+    const answer = slow();
+    await open();
+    await it.type(WHAT, 'dark mode');
+    await it.press('Start');
+    it.stage().nav.close();
+    await it.until(() => it.page().find('dialog') === null);
+    await open();
+    await it.type(WHAT, 'and the refunds');
+    answer(() => it.stage().deck.session('home/2'));
+    await it.settle();
+    expect(words()).toBe('and the refunds');
+    expect(it.kept.get('lol.draft.new')).toContain('and the refunds');
+    expect(place()).toEqual({ at: 'session', session: 'home/1' });
+  });
+
+  test('a refusal that comes when the sheet is gone is told, and the words are kept', async () => {
+    const answer = slow();
+    await it.press('Start');
+    await leaves();
+    answer(() => {
+      throw it.stage().refuse({ code: 'offline', message: 'box-3 went away.' });
+    });
+    await it.until(() => it.text().includes('box-3 went away.'));
+    expect(it.kept.get('lol.draft.new')).toContain('and the refunds');
+  });
+
+  test('one that waits for its turn, and a terminal, are told as what they are', async () => {
+    for (const [session, shell, says] of [
+      ['home/5', false, 'The task waits for a place on box-3'],
+      ['home/6', true, 'The terminal in acme/web is open.'],
+    ] as const) {
+      await open();
+      const answer = slow();
+      if (shell) await it.press('Terminal');
+      await it.press(shell ? 'Open a terminal' : 'Start');
+      await leaves();
+      answer(() => it.stage().deck.session(session));
+      await it.until(() => it.text().includes(says));
+      expect(place()).toEqual({ at: 'settings' });
+      // Three are shown at a time: the next waits for one to go.
+      await it.press('Close');
+    }
+  });
+
+  test('a terminal takes the words of no task with it, and leaves their draft alone', async () => {
+    await open();
+    await it.type(WHAT, 'the refunds');
+    const draft = it.kept.get('lol.draft.new');
+    it.stage().answer('session.start', it.stage().usual('session.start'));
+    await it.press('Terminal');
+    await it.press('Open a terminal');
+    await it.until(() => it.page().find('dialog') === null);
+    expect(it.asked('session.start').at(-1)).toMatchObject({ kind: 'shell' });
+    expect(it.asked('session.start').at(-1)).not.toHaveProperty('line');
+    expect(draft).toContain('the refunds');
+    expect(it.kept.get('lol.draft.new')).toBe(draft ?? 'none');
+  });
+
+  test('the same words, meant in another way since, are not those that were started', async () => {
+    const answer = slow();
+    await open();
+    await it.type(WHAT, 'what does it do?');
+    await it.press('Start');
+    it.stage().nav.close();
+    await it.until(() => it.page().find('dialog') === null);
+    await open();
+    await it.press('Message');
+    answer(() => it.stage().deck.session('home/2'));
+    await it.settle();
+    expect(it.kept.get('lol.draft.new')).toBe('{"text":"what does it do?","as":"message"}');
+    await leaves();
+  });
+
+  test('what was pressed is what starts, whatever is chosen while its folder is cloned', async () => {
+    let cloned = (): void => undefined;
+    const clone = it.stage().usual('box.clone');
+    it.stage().answer('session.start', it.stage().usual('session.start'));
+    it.stage().answer(
+      'box.clone',
+      (input, at) =>
+        new Promise((done) => {
+          cloned = () => done(clone(input, at));
+        }),
+    );
+    await open();
+    await it.press('Goal');
+    await it.type(WHAT, 'the refunds');
+    await it.press('acme/web');
+    await it.type(SEARCH, 'acme/refunds');
+    await it.press('Clone acme/refunds');
+    await it.press('Model: ');
+    await it.choose('Model', 'Claude Opus 5.5', 'opus');
+    await it.press('Start');
+    await it.choose('Model', 'GLM 5.4', 'glm');
+    await it.press('Terminal');
+    cloned();
+    await it.until(() => it.page().find('dialog') === null);
+    expect(it.asked('session.start').at(-1)).toMatchObject({
+      ...{ kind: 'lol', line: '/goal the refunds', model: 'openrouter/anthropic/claude-opus-5.5' },
+    });
+    expect(it.kept.has('lol.draft.new')).toBe(false);
+  });
+});

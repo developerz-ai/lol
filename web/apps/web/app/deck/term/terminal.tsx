@@ -254,6 +254,13 @@ export function Terminal(props: TerminalProps): JSX.Element {
     el.className = [styles.screen, away && styles.away].filter(Boolean).join(' ');
   });
   createEffect(online, (way) => live?.attached.way(way));
+  // A task that waits for its turn or has ended has none. With the next start there is a new one.
+  const hasNone = createMemo(() =>
+    isShell ? false : ['queued', 'ended'].includes(deck.session(session)?.state ?? 'ended'),
+  );
+  createEffect(hasNone, (none, before) => {
+    if (before === true && !none && state().at === 'ended') live?.attached.again();
+  });
   onCleanup(() => {
     gone = true;
     unsay();

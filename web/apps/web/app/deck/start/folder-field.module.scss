@@ -37,7 +37,7 @@
     color: t.role('fg-muted');
   }
 
-  &:hover {
+  @include t.hover {
     border-color: t.role('fg-muted');
   }
 
@@ -119,11 +119,9 @@
     font-weight: t.weight(medium);
   }
 
-  @media (hover: hover) {
-    &:hover {
-      background: t.role('fg', 0.05);
-      color: t.role('fg-strong');
-    }
+  @include t.hover {
+    background: t.role('fg', 0.05);
+    color: t.role('fg-strong');
   }
 
   @media (pointer: coarse) {

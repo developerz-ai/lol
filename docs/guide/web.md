@@ -53,16 +53,18 @@ Then the relay sets the server up, and the page shows each step:
 
 Tools and Memory need root, or `sudo` without a password. Without it, the page says what is missing and the command for it, and the rest goes on. Every step can run again.
 
+A lol older than v1.20.0 takes the two marks out of `config.toml` when `lol connect` or `lol init` saves it, and a provider from here then counts as your own and no longer changes with the page: delete it in the file, and it is written between the marks again.
+
 Before its name stands the flag of its country. For that the server asks Cloudflare once where it is (`https://www.cloudflare.com/cdn-cgi/trace`), and again after a week at the earliest. Without an answer there is no flag, and nothing else changes.
 
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
 
 ## Give it work
-**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. Type into the server or the model to find one. You can close the page: it goes on.
+**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. Type into the server or the model to find one. You can close the page: it goes on. If you close the dialog or go elsewhere before it has started, you stay where you are and a notice has a button that opens it. What you typed is kept until it has started, with Goal or Message.
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
-A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, or **Close**. If you load the page anew while a message still says "on its way to lol", the message is back in the field. Look above it first: it may have arrived. A command such as `/effort high` is not mixed with what you have typed since: it stands over the field, with **Send again**.
+A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal. Afterwards: **New task here** in the same folder, which keeps what you have typed, or **Close**. A file you attach goes on uploading when you look at another task, and is in the field when you come back. If the server is away, the page says why. If you load the page anew while a message still says "on its way to lol", the message is back in the field. Look above it first: it may have arrived. A command such as `/effort high` is not mixed with what you have typed since: it stands over the field, with **Send again**.
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
@@ -97,6 +99,8 @@ Going to a terminal on another server and back is at once: the last six you left
 | F | the files of this folder |
 | O | go to a file by its name |
 
+On the tabs an arrow alone goes to the next one; Enter or Down goes into its terminal.
+
 These work inside a terminal too, as do `Ctrl+K` (`Cmd+K` on a Mac) to find a task or a server and `Alt+1` to `Alt+9` for the first nine; nearly every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 
 ## See what changed
@@ -111,11 +115,11 @@ Press a file to see its changes. The button at the right end of the page's head,
 | read a file | press it. It is read again when an agent writes it |
 | see what changed in it | **Changes** over the text, or a bar beside the line numbers: green is added, blue is changed, a wedge is where lines were removed. Press a blue bar or a wedge for the old lines. To have them back, tell lol |
 | go through all changes | `F7`, and `Shift+F7` to go back, also from the list of changes; after the last one in a file comes the next file of the list. A file without lines to compare, a picture for example, is one stop on the way |
-| change a file | **Edit**, or `E`, then `Ctrl+S`, wherever in the window you are. If an agent has written the file meanwhile, nothing is overwritten and you are told. If it was deleted or renamed, **Save as a new file** puts your text back in its place. What you typed and did not save is still there when you open the file again |
+| change a file | **Edit**, or `E`, then `Ctrl+S`, wherever in the window you are. If an agent has written the file meanwhile, nothing is overwritten and you are told. If it was deleted or renamed, **Save as a new file** puts your text back in its place. What you typed and did not save is still there when you open the file again. **Discard** throws away what you did not save; `Ctrl+Z` brings it back. |
 | read a large file, a log | a text over 256 KB, up to 4 GB, shows its first part and says so. **Go to the end**, or `Ctrl+End`, shows the last lines, and the newest ones when you press it again. `server.log:42` and a line from the search open the part around that line. Such a file can be read and downloaded, not changed |
-| find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line |
+| find a file | `Ctrl+P`, or `Alt+Shift+O` from a terminal, and a part of its name; `name:42` goes to the line, `:42` to that line of the open file |
 | find a word | `Ctrl+F` in this file (of a large one, in the part you see), `Ctrl+Shift+F` in all of them |
-| make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too |
+| make a file or folder | the menu of the folder it belongs in (right mouse button, or the three dots), or `Alt+N`; for the top folder the buttons over the tree. The field says where it will be, and `docs/notes/today.md` makes the folders too. Type on right after Enter: it goes into the new file |
 | bring a file from your computer | drop it on a folder, up to 25 MB. If a file of that name is there, you are asked first, and again if it has changed since |
 | go from files to changes to search | `Ctrl+Shift+E`, `Ctrl+Shift+G`, `Ctrl+Shift+F` |
 | rename or move | `F2`, or drag it onto a folder |
@@ -134,10 +138,10 @@ Pictures, PDFs, Word files, 3D models, video and sound open in the window, and s
 | `.ipynb` | the notebook with its outputs. Nothing in it is run |
 | `.ttf` `.otf` `.woff` `.woff2` | the font, with a field for your own words |
 
-A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. A file that is not shown as plain text, or not all of it, can be downloaded, up to 512 MB.
+A very large file shows its first part and says so. **Rendered | Source** switches a file that is text as well: Markdown, SVG, CSV, a notebook. Rendered shows what you typed, also before you save. A file that is not shown as plain text, or not all of it, can be downloaded, up to 512 MB.
 
 ## On the phone
-**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs. With the phone on its side, the name and the tabs are away while you type in a terminal, and come back with the keyboard gone.
+**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs. With the phone on its side, the name and the tabs are away while you type in a terminal, and come back with the keyboard gone. Back takes you to where you were in the list.
 
 Open the page and add it to the home screen. Is the bar with Android's own buttons white? The app was added before lol was dark, and Android keeps its colours: it renews them about once a day when you open the app, or at once when you remove the app and add it again.
 

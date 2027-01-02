@@ -43,11 +43,9 @@
   color: t.role('fg-muted');
   text-decoration: none;
 
-  @media (hover: hover) {
-    &:hover {
-      background: t.role('fg', 0.07);
-      color: t.role('fg-strong');
-    }
+  @include t.hover {
+    background: t.role('fg', 0.07);
+    color: t.role('fg-strong');
   }
 
   @include t.respond-to(md) {

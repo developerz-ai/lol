@@ -11,7 +11,7 @@
 
   display: block;
   inline-size: 100%;
-  max-block-size: 40dvh;
+  max-block-size: t.seen(0.4);
   padding: t.space(3);
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(md);
@@ -27,7 +27,7 @@
     opacity: 1;
   }
 
-  &:hover {
+  @include t.hover {
     border-color: t.role('fg-muted');
   }
 }

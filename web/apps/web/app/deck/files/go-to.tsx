@@ -32,6 +32,8 @@ export function GoTo(props: {
   readonly names: Names;
   /** The files somebody looked at, from this folder, the last one first and the one in view not. */
   readonly seen: readonly string[];
+  /** That one: a line without a name is one of it. */
+  readonly front: string | undefined;
   readonly marks: Marks;
   /** What was looked for the last time: it is there again, and the next letter takes its place. */
   readonly typed: string;
@@ -68,10 +70,11 @@ export function GoTo(props: {
   const find = createMemo(() => finder(props.names.index() ?? indexOf(some()), isGone));
   const hits = createMemo((): readonly Hit[] => {
     if (!isOpen()) return [];
-    if (isEmpty())
-      return some()
-        .slice(0, 50)
-        .map((name) => ({ name, marks: [] }));
+    if (isEmpty()) {
+      const { front } = props;
+      const all = asked().line === undefined ? some() : front === undefined ? [] : [front];
+      return all.slice(0, 50).map((name) => ({ name, marks: [] }));
+    }
     return find()(asked(), props.seen);
   });
   const picked = (): number => Math.min(at(), hits().length - 1);

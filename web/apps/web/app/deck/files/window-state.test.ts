@@ -6,6 +6,7 @@ mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist
 const { createRoot, flush } = await import('solid-js');
 const { createFilesState } = await import('./window-state');
 const { placeFor } = await import('./places');
+const { keepDraft } = await import('./drafts');
 
 const own = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
 const tab = new Map<string, string>();
@@ -84,6 +85,26 @@ test('another view of the same file is drawn from the start, a look at it again 
   state.show('/w/b', { line: 4, keys: 'quiet' });
   flush();
   expect(state.toOf('/w/b')).toEqual({ path: '/w/b', line: 4, isQuiet: true });
+});
+
+test('a file with something not saved in it makes no room for the next one', () => {
+  keepDraft('r/b', '/w/a', { text: 'mine', stamp: '1', ends: '\n' });
+  const { state, dispose } = open();
+  state.show('/w/a');
+  state.show('/w/b');
+  state.show('/w/c');
+  flush();
+  const tabs = () => kept().tabs.map(({ path, isKept }) => [path, isKept]);
+  expect(tabs()).toEqual([
+    ['/w/a', true],
+    ['/w/c', false],
+  ]);
+  dispose();
+  // By a path in a terminal as well.
+  tab.clear();
+  open({ at: at('/w/a', { line: 3 }) }).dispose();
+  expect(tabs()).toEqual([['/w/a', true]]);
+  keepDraft('r/b', '/w/a', undefined);
 });
 
 test('how far one had scrolled is kept when it comes to rest, and goes with its own file', () => {

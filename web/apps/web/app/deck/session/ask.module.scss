@@ -89,12 +89,10 @@
   text-align: start;
   cursor: pointer;
 
-  @media (hover: hover) {
-    &:hover:not(:disabled) {
-      border-color: t.role('fg-muted');
-      background: t.role('bg-soft');
-      color: t.role('fg-strong');
-    }
+  @include t.hover(':not(:disabled)') {
+    border-color: t.role('fg-muted');
+    background: t.role('bg-soft');
+    color: t.role('fg-strong');
   }
 
   &[aria-pressed='true'] {

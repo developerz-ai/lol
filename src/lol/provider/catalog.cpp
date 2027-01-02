@@ -1271,7 +1271,7 @@ boost::asio::awaitable<void> Catalog::warm() {
 }
 
 boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoint& endpoint) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
+    if (auto safe = check_request(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
     const auto take_new = [&] { // another process may have been at it
@@ -1389,7 +1389,7 @@ Catalog::fetch_pages(const Endpoint& endpoint) {
 
 boost::asio::awaitable<std::expected<CatalogResult, Error>>
 Catalog::models(const Endpoint& endpoint) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
+    if (auto safe = check_request(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
     const auto missed = take_missed(endpoint.name);

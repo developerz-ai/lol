@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <notify.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -40,6 +41,20 @@
 #include <system_error>
 
 namespace lol::os {
+
+// --- a fork ------------------------------------------------------------------------------------
+
+namespace {
+
+// macOS sets its library for notifications up at the first use, and localtime_r is one. A child
+// that another thread forks right then has it half done for ever, and is killed as fork() returns
+// there ("os_once_t is corrupt"): `gh` or `git` then ends without a word. So it is used here,
+// before main and so before there is another thread; this call does nothing else.
+[[gnu::constructor]] void set_up_before_any_fork() {
+    (void)::notify_is_valid_token(0);
+}
+
+} // namespace
 
 // --- the tether ----------------------------------------------------------------------------------
 

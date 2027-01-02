@@ -444,6 +444,32 @@ TEST_CASE("e2e: a report that cannot be written is not a success", "[e2e]") {
     CHECK(result->err.contains("could not be written"));
 }
 
+TEST_CASE("e2e: a [fallback] row that cannot be used is said at the start", "[e2e]") {
+    // Failure first: only the log said so, and the outage found no model to stand in.
+    auto r = rig(
+        ScriptedModel{kModel}
+            .main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                        "nothing.\nNext: nothing."}}})
+            .judge({ScriptedModel::met()}));
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    std::ofstream(r.world.home() / ".lol" / "config.toml")
+        << "[work.router]\nurl = \"http://127.0.0.1:9\"\n\n[fallback]\n\"anthropic/" << kModel
+        << "\" = [\"work.router/glm-5.4\"]\n";
+    for (const bool json : {false, true}) {
+        INFO("json " << json);
+        std::vector<std::string> args{"-m", std::format("env.anthropic/{}", kModel), "-p", "GOAL"};
+        if (json) {
+            args.emplace_back("--json");
+        }
+        const auto ran = r.world.run(r.repo.root(), args);
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        CHECK(ran->exit.code == 0);
+        CHECK(ran->err.contains("lol: [fallback] left out: work.router/glm-5.4 cannot stand in for "
+                                "env.anthropic/claude-e2e-1: another profile"));
+    }
+}
+
 TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[e2e]") {
     ScriptedModel model{kModel};
     model.also_lists("claude-e2e-2");
@@ -454,6 +480,27 @@ TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[
     CHECK(result->exit.code == 0); // a sanitizer report would make it fail
     CHECK(result->out.contains("env.anthropic/claude-e2e-1\n"));
     CHECK(result->out.contains("env.anthropic/claude-e2e-2\n"));
+}
+
+TEST_CASE("e2e: lol models shows on a terminal what each model costs, and a pipe the names alone",
+          "[e2e]") {
+    // Failure first: --max-cost sent people here for a model with a price, and there was none.
+    ScriptedModel model{kModel};
+    model.also_lists("claude-e2e-two-longer").priced(10);
+    auto r = rig(std::move(model));
+    auto lol = r.world.start(r.repo.root(), {"models"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const auto exit = lol->wait(std::chrono::seconds{30});
+    INFO(lol->out());
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+    CHECK(lol->out().contains("env.anthropic/claude-e2e-1            $10 / $10\r\n"));
+    CHECK(lol->out().contains("env.anthropic/claude-e2e-two-longer   $10 / $10\r\n"));
+    CHECK(lol->out().contains("2 models, updated just now · $ in / out per M"));
+
+    const auto piped = r.world.run(r.repo.root(), {"models"}); // what a script reads
+    REQUIRE(piped.has_value());
+    CHECK(piped->out == "env.anthropic/claude-e2e-1\nenv.anthropic/claude-e2e-two-longer\n");
 }
 
 TEST_CASE("e2e: lol use names the profiles and makes one the default", "[e2e]") {

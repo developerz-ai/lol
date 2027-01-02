@@ -11,6 +11,19 @@ const editor = (it: Driver): void => {
   const { ask, caret, code, drawn, edit, field, head, hold, kinds, marks, open, panel, press } =
     file;
   const { read, state, tell, view, ways } = file;
+  /** Neither it nor what it is in is hidden. */
+  const isShown = (one: unknown): boolean => {
+    for (let up = one as Element | null; up !== null; up = up.parentNode as Element | null) {
+      if ((up as Partial<Element>).getAttribute?.('hidden') != null) return false;
+    }
+    return one !== null;
+  };
+  /** In the head of the file: beside it is a list with the same name. */
+  const pressInFile = async (words: string): Promise<void> => {
+    const all = it.page().all('dialog [data-file] header button');
+    it.page().fire(all.find((one) => one.textContent === words) as never, 'click');
+    await it.settle();
+  };
 
   test('the keys of an editor, each of them one step to undo', async () => {
     file.now = 'if (a) {\n  b();\n}\n';
@@ -316,7 +329,7 @@ const editor = (it: Driver): void => {
     await it.until(says);
     expect(field()?.value).toBe('mine\n');
     await it.press('Show the difference');
-    await it.until(() => field() === null);
+    await it.until(() => !isShown(field()));
     expect(it.text('dialog [data-file]')).toMatch(/theirs.*mine/);
     await it.press('Back to the text');
     expect(field()?.value).toBe('mine\n');
@@ -325,9 +338,9 @@ const editor = (it: Driver): void => {
     await it.until(() => it.text('dialog [data-file]').includes('has changed meanwhile'));
     expect(says()).toBe(false);
     await it.press('Show the difference');
-    await it.until(() => field() === null);
+    await it.until(() => !isShown(field()));
     await it.press('Keep my text');
-    await it.until(() => field() !== null);
+    await it.until(() => isShown(field()));
     expect(says()).toBe(false);
     await it.press('Save');
     await it.until(() => file.now === 'mine\n');
@@ -335,8 +348,16 @@ const editor = (it: Driver): void => {
     await it.type('dialog textarea', 'mine again\n');
     await tell(state('changed', { at: 3 }), 'theirs again\n');
     await it.until(says);
-    await it.press('Open what is on the server');
-    await it.until(() => field()?.value === 'theirs again\n');
+    // One way to what is there is enough.
+    expect(it.button('Discard')).toBeUndefined();
+    const typed = await typedIn(async () => {
+      (it.button('Open what is on the server') as { focus?(): void } | undefined)?.focus?.();
+      await it.press('Open what is on the server');
+      await it.until(() => field()?.value === 'theirs again\n');
+    });
+    expect(typed).toEqual(['theirs']);
+    expect(document.activeElement).toBe(field() as never);
+    expect([head().includes('Not saved'), says()]).toEqual([false, false]);
   });
 
   test('a file with nothing in it is opened to be written, and not one that is emptied', async () => {
@@ -345,7 +366,7 @@ const editor = (it: Driver): void => {
     await it.until(() => field() !== null);
     expect(document.activeElement).toBe(field() as never);
     await it.press('Read');
-    expect(field()).toBeNull();
+    expect(isShown(field())).toBe(false);
     it.stage().nav.close();
     await it.settle();
     // Whoever types somewhere else by then goes on there.
@@ -372,7 +393,7 @@ const editor = (it: Driver): void => {
     await edit();
     const gone = field();
     await it.press('Read');
-    expect(field()).toBeNull();
+    expect(isShown(field())).toBe(false);
     await hold('f', { ctrlKey: true });
     await it.type('dialog search input', 'two');
     await it.key('dialog search', 'Escape');
@@ -383,6 +404,70 @@ const editor = (it: Driver): void => {
     await it.type('dialog search input', 'one');
     expect(it.text('dialog search [role="status"]')).toBe('1 of 2');
     await it.key('dialog search', 'Escape');
+  });
+
+  /** What is put in by the command that the undo of a field knows of, while this runs. */
+  const typedIn = async (run: () => Promise<void>): Promise<readonly string[]> => {
+    const { execCommand } = document;
+    const all: string[] = [];
+    document.execCommand = (name, ui, text) => {
+      all.push(text ?? '');
+      return execCommand(name, ui, text);
+    };
+    await run();
+    document.execCommand = execCommand;
+    return all;
+  };
+
+  test('what was typed is thrown away by one word, typed over so that one undo has it back', async () => {
+    file.now = 'one\ntwo\n';
+    await edit();
+    expect(it.button('Discard')).toBeUndefined();
+    await it.type('dialog textarea', 'one\nmine\ntwo\n');
+    const all = it.page().all('dialog [data-file] header button');
+    const names = all.map((one) => one.textContent);
+    expect(names.slice(names.indexOf('Discard'))).toEqual(['Discard', 'Save', 'Text', 'Changes']);
+    expect(await typedIn(() => it.press('Discard'))).toEqual(['']);
+    expect([field()?.value, head().includes('Not saved')]).toEqual([file.now, false]);
+    expect([it.button('Discard'), it.button('Save')]).toEqual([undefined, undefined]);
+    expect(document.activeElement).toBe(field() as never);
+    // As the undo does it: it is there to be saved again.
+    await it.type('dialog textarea', 'one\nmine\ntwo\n');
+    expect(head()).toContain('Not saved');
+    // From where nobody types it leads to the text, or the undo would be for nothing that is seen.
+    for (const way of ['Read', 'Changes']) {
+      await press('Escape');
+      await pressInFile(way);
+      expect(isShown(field())).toBe(false);
+      expect(await typedIn(() => it.press('Discard'))).toEqual(['']);
+      expect([field()?.value, isShown(field())]).toEqual([file.now, true]);
+      await it.type('dialog textarea', 'one\nmine\ntwo\n');
+    }
+    await it.press('Discard');
+  });
+
+  test('the field stays while its text is only read, or compared: with it goes what undo knows', async () => {
+    file.change = state('changed');
+    await edit();
+    const own = field();
+    await it.type('dialog textarea', `mine\n${NOW}`);
+    await pressInFile('Changes');
+    await it.until(() => it.button('Next change') !== undefined);
+    expect([field() === own, isShown(own)]).toEqual([true, false]);
+    await pressInFile('Text');
+    expect([field() === own, isShown(own), own?.value]).toEqual([true, true, `mine\n${NOW}`]);
+    await it.press('Read');
+    expect([field() === own, isShown(own), code()]).toEqual([true, false, `mine\n${NOW}`]);
+    await pressInFile('Changes');
+    await pressInFile('Text');
+    expect([field() === own, isShown(own)]).toEqual([true, false]);
+    // Back in it one goes on where one was reading.
+    caret(0);
+    Object.assign(view() ?? {}, { scrollTop: 40 });
+    await it.press('Edit');
+    expect([field() === own, isShown(own)]).toEqual([true, true]);
+    expect(drawn()).toStartWith('mine\nconst a = 1;\n|mine();');
+    await it.press('Discard');
   });
 
   test('E begins to edit, and the head says which file it is', async () => {

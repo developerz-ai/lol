@@ -1,6 +1,7 @@
 // The three pictures of the deck on the home page, which are those of the install sheet as well: this
 // tree's page over a relay with made-up servers.
-// Usage: bun apps/web/dev/deck-pictures.ts     needs Chrome or Chromium; look at them, then run pictures.ts
+// Usage: bun apps/web/dev/deck-pictures.ts     needs Chrome or Chromium and an emoji font
+// (`fc-list | grep -i emoji`), or the flags of the servers are empty boxes; look at them, then run pictures.ts
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

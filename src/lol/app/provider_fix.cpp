@@ -13,7 +13,15 @@ bool from_env(const config::Provider& p) {
     return p.profile == config::kEnvProfile;
 }
 
+// Where `what` of a provider is changed that lol on the web wrote: here it is refused (web_owns).
+std::string on_its_page(std::string_view what) {
+    return std::format("change its {} in lol on the web, under Providers", what);
+}
+
 std::string change_key(const config::Provider& p) {
+    if (p.from_web) {
+        return on_its_page("key");
+    }
     const auto again = connect_command(p.url, from_env(p) ? std::string_view{} : p.profile);
     return p.key.starts_with('$')
                ? std::format("export {}=… (a key that works), or: {}", p.key.substr(1), again)
@@ -22,6 +30,9 @@ std::string change_key(const config::Provider& p) {
 
 // Empty for a provider of the environment whose url is fixed (OpenRouter, Z.ai).
 std::string change_url(const config::Provider& p) {
+    if (p.from_web) {
+        return on_its_page("url");
+    }
     if (!from_env(p)) {
         return std::format("lol init, then: r {}", p.name);
     }

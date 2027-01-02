@@ -764,7 +764,7 @@ std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
 read_account(Transport& transport, const Endpoint& endpoint) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
+    if (auto safe = check_request(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
     const bool credit = sells_credit(endpoint.base_url);

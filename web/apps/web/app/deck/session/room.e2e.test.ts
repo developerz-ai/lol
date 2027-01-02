@@ -1,41 +1,13 @@
 // A task in a real browser: what of it is in sight where a window is low, how the keyboard gets out
 // of a terminal, and that the page names its scripts before it is read. No test without a browser
 // has a height, a terminal that takes keys, or a loader.
-import {
-  afterAll,
-  allowHost,
-  e2eTest,
-  expect,
-  type PageLike,
-  pressKey,
-  setViewport,
-} from '@ultimat3/testing';
-import { startFake } from '../../../../../packages/relay/dev/fake-relay';
+import { e2eTest, expect, type PageLike, pressKey, setViewport } from '@ultimat3/testing';
+import { overFake } from '../../../test/visit';
 
-let relay: ReturnType<typeof startFake> | undefined;
-afterAll(() => relay?.stop());
+const visit = overFake(0);
 
 const start = async (page: PageLike) => {
-  const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
-  const until = async (what: string): Promise<void> => {
-    // `Date` stands still in a test.
-    const end = performance.now() + 4_000;
-    while (!(await run<boolean>(`Boolean(${what})`).catch(() => false))) {
-      if (performance.now() > end) expect.unreachable(`never: ${what}`);
-      await Bun.sleep(50);
-    }
-  };
-  if (relay === undefined) {
-    relay = startFake({ port: 0, scenario: 'busy', join: false, pace: 0 });
-    allowHost(`127.0.0.1:${relay.port}`);
-    await page.goto('/auth/sso/github');
-    await until(`location.pathname === '/deck'`);
-    await run(`location.hash = '#/join/${encodeURIComponent(`http://127.0.0.1:${relay.port}`)}~x'`);
-    await until(`document.body.innerText.includes(':${relay.port}')`);
-    await run(`document.querySelector('h2 ~ div button').click()`);
-  } else {
-    await page.goto('/deck');
-  }
+  const { run, until } = await visit(page);
   await until(`document.querySelector('a[href$="/demo1.1"]')`);
   return { run, until };
 };
@@ -101,6 +73,64 @@ e2eTest('the keyboard gets out of a terminal, and back into it', async ({ page }
   await until(`document.activeElement.closest('[data-sidebar]')`);
   await pressKey(page, 'Alt+Shift+ArrowRight');
   await until(typing);
+});
+
+e2eTest('Escape closes the list of commands and leaves lol at its work', async ({ page }) => {
+  const { run, until } = await start(page);
+  await run(`document.querySelector('a[href$="/demo1.2"]').click()`);
+  const field = `document.querySelector('[data-pane="agent"] textarea')`;
+  const list = `document.querySelector('[data-pane="agent"] [role="listbox"]')`;
+  await until(`${field} && document.querySelector('[data-pane="agent"] section fieldset')`);
+  await run(`${field}.focus()`);
+  for (const key of '/mo') await pressKey(page, key);
+  await until(list);
+  await pressKey(page, 'Escape');
+  await until(`!${list}`);
+  expect(await run<string>(`${field}.value`)).toBe('/mo');
+  // The one after it is for lol: it asks, and then does not any more.
+  const asks = `document.querySelector('[data-pane="agent"] section fieldset')`;
+  await Bun.sleep(300);
+  expect(await run<boolean>(`Boolean(${asks})`)).toBe(true);
+  await pressKey(page, 'Escape');
+  await until(`!${asks}`);
+});
+
+e2eTest('arrows walk all tabs, and Enter gives the keys to the terminal', async ({ page }) => {
+  const { run, until } = await start(page);
+  await run(`document.querySelector('a[href$="/demo1.1"]').click()`);
+  const tabs = `[...document.querySelectorAll('main [role="tab"]')]`;
+  const at = `${tabs}.findIndex((one) => one.getAttribute('aria-selected') === 'true')`;
+  const typing = `document.activeElement?.classList.contains('xterm-helper-textarea')`;
+  await until(`${tabs}.length === 2`);
+  await pressKey(page, 'Alt+Shift+T');
+  await until(`${tabs}.length === 3 && ${typing}`);
+  await pressKey(page, 'Alt+Shift+ArrowUp');
+  for (const next of [0, 1, 2]) {
+    await pressKey(page, 'ArrowRight');
+    await until(`${at} === ${next} && document.activeElement === ${tabs}[${next}]`);
+    // Its terminal comes a moment later, and would have them by now.
+    await until(`${next} === 0 || document.querySelector('[data-pane]:not([hidden]) .xterm')`);
+    await Bun.sleep(200);
+    expect(await run<boolean>(`document.activeElement === ${tabs}[${next}]`)).toBe(true);
+  }
+  await pressKey(page, 'Enter');
+  await until(typing);
+  await pressKey(page, 'Alt+Shift+ArrowUp');
+  await until(`document.activeElement === ${tabs}[2]`);
+  await pressKey(page, 'ArrowDown');
+  await until(typing);
+});
+
+e2eTest('a press on the server selects it: what is typed looks for another', async ({ page }) => {
+  const { run, until } = await start(page);
+  await pressKey(page, 'n');
+  const field = `document.querySelector('dialog [role="combobox"]')`;
+  await until(`${field}?.value`);
+  // As a mouse leaves it: the cursor where it was pressed.
+  await run(`(${field}.focus(), ${field}.setSelectionRange(1, 1), ${field}.click())`);
+  await until(`${field}.getAttribute('aria-expanded') === 'true'`);
+  for (const key of 'mob') await pressKey(page, key);
+  expect(await run<string>(`${field}.value`)).toBe('mob');
 });
 
 e2eTest('every script the deck starts with is named in its page', async ({ page }) => {

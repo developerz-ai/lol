@@ -87,7 +87,7 @@
   font: inherit;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
     text-decoration: underline;
   }
@@ -181,7 +181,7 @@
   text-align: start;
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background-color: t.role('fg', 0.05);
   }
 
@@ -288,7 +288,7 @@
   color: t.role('fg-muted');
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.11);
     color: t.role('fg-strong');
   }
@@ -327,6 +327,14 @@
   gap: t.space(1);
   min-block-size: t.space(6);
   padding-inline: var(--in) t.space(2);
+}
+
+// What is typed for a new file before there is a place for it. It is seen once the file is there.
+.early {
+  @include t.visually-hidden;
+
+  // iOS zooms the page into any field below 16 px.
+  font-size: 1rem;
 }
 
 .field {

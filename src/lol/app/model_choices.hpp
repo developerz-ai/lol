@@ -34,6 +34,9 @@ struct ModelListFacts {
 // the name people know it by, and the gateway's beside it when the profile has several.
 [[nodiscard]] std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                                                          const ModelListFacts& facts);
+// How `choice` is paid and what it costs: for the model that `info` is about, of the provider at
+// `url`.
+void set_price(ui::ModelChoice& choice, const provider::ModelInfo& info, const std::string& url);
 // How each source stands, also one without a model now, and each provider that gave no list.
 [[nodiscard]] std::vector<ui::Source>
 model_sources(const ModelListing& listing, const ModelListFacts& facts, provider::SystemTime now);

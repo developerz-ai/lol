@@ -2,12 +2,13 @@
 
 import type { JSX } from '@solidjs/web';
 import type { Problem } from '@web/protocol';
-import { createEffect, createMemo, createSignal, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
 import { Button } from '../parts/button';
 import { TextField } from '../parts/field';
 import { PageHeader } from '../parts/header';
 import { useT } from '../parts/text';
+import { useToast } from '../parts/toast';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
@@ -24,6 +25,11 @@ export function Join(props: Given): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
+  const toast = useToast();
+  let gone = false;
+  onCleanup(() => {
+    gone = true;
+  });
   /** What the link said, kept when its password goes out of the address: for that relay alone. */
   const given = createMemo((before: Given | undefined): Given => {
     const { address, password } = props;
@@ -57,15 +63,19 @@ export function Join(props: Given): JSX.Element {
     if (busy()) return; // Enter is not locked as the button is
     setProblem(undefined);
     setBusy(true);
+    const { address } = props;
+    /** Whoever went on meanwhile, or to another link, stays where they are and hears of it there. */
+    const isElsewhere = (): boolean => gone || props.address !== address;
     try {
-      const { address } = props;
       const secret = password().trim();
       await deck.join(secret === '' ? { address } : { address, password: secret });
-      on();
+      if (isElsewhere()) toast.say(t('setup.join.joined', { name: hostOf(address) }));
+      else on();
     } catch (error) {
-      setProblem(problemOf(error));
-      setBusy(false);
+      if (isElsewhere()) toast.fail(error);
+      else setProblem(problemOf(error));
     }
+    setBusy(false);
   };
 
   return (

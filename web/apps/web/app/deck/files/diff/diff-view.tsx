@@ -5,7 +5,7 @@ import type { JSX } from '@solidjs/web';
 import { iconArrowDown } from '@ultimat3/ui/icons/arrow-down';
 import { iconArrowUp } from '@ultimat3/ui/icons/arrow-up';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import { IconButton } from '../../parts/button';
 import { useT } from '../../parts/text';
 import type { LanguageName } from '../languages';
@@ -29,6 +29,8 @@ export interface DiffViewProps {
   readonly ref: (element: HTMLElement) => void;
   /** To this line of the text now, counted from 1. */
   readonly onLine?: ((line: number) => void) | undefined;
+  /** It begins at its last change: they come from the file after it. */
+  readonly isBack?: boolean | undefined;
   /** The next change was asked for after the last one, or the one before the first. */
   readonly onEnd?: ((way: Way) => void) | undefined;
 }
@@ -118,7 +120,11 @@ export function DiffView(props: DiffViewProps): JSX.Element {
   // It begins at its first change, and with other columns at the one somebody was at.
   createEffect(
     () => (parts().length === 0 || hunks().length === 0 ? undefined : isWide()),
-    (layout) => spot.begin(layout),
+    (layout) =>
+      spot.begin(
+        layout,
+        untrack(() => props.isBack),
+      ),
   );
   createEffect(
     () => {
@@ -187,6 +193,7 @@ export function DiffView(props: DiffViewProps): JSX.Element {
         class={styles.scroller}
         style={{ '--digits': `${texts.digits()}`, '--numbers': isWide() || isOne() ? '1' : '2' }}
         tabindex="0"
+        data-text
         aria-label={props.label}
         data-marking={side()}
         onScroll={() => spot.look()}

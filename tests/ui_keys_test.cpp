@@ -19,6 +19,7 @@ TEST_CASE("ui keys: truncated and unknown sequences decode as other", "[ui]") {
     CHECK(decode_keys("\x1b[1;5A") == V{key(KeyKind::other)}); // Ctrl-Up: not used
     CHECK(decode_keys("\x1bx") == V{key(KeyKind::other)});     // Alt-x
     CHECK(decode_keys("\x01") == V{key(KeyKind::other)});
+    CHECK(decode_keys("\x16\x11") == V{key(KeyKind::other), key(KeyKind::other)}); // Ctrl-V, Ctrl-Q
     CHECK(decode_keys("\xe2\x94") == V{key(KeyKind::other)});
     CHECK(decode_keys("").empty());
 }

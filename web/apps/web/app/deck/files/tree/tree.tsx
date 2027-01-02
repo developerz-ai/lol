@@ -17,6 +17,7 @@ import {
 } from 'solid-js';
 import { isApple } from '../../parts/key-names';
 import { useT } from '../../parts/text';
+import { useToast } from '../../parts/toast';
 import { Trouble } from '../../parts/trouble';
 import { later } from '../../term/browser-host';
 import { above } from '../paths';
@@ -62,6 +63,7 @@ export const holdsFiles = (event: DragEvent): boolean =>
 
 export function Tree(props: TreeProps): JSX.Element {
   const t = useT();
+  const toast = useToast();
   const { model, state } = untrack(() => ({ model: props.model, state: props.state }));
   let root!: HTMLElement;
   const lines = new Map<string, HTMLElement>();
@@ -311,19 +313,28 @@ export function Tree(props: TreeProps): JSX.Element {
                         );
                       }}
                     </Match>
-                    <Match when={naming()}>
-                      {(field) => (
+                    <Match when={naming()} keyed>
+                      {(now) => (
                         <NameField
-                          naming={field()}
+                          naming={now}
                           top={state.dir()}
                           level={level()}
                           list={(dir) => model.folders.of(dir).list}
-                          onName={async (path) => {
-                            const now = field();
-                            await model.name(now, path);
-                            // A new file is there to be written in: it has them.
-                            if (now.kind === 'dir' || now.path !== undefined) takeDrawn();
-                          }}
+                          onName={(path, waiting) =>
+                            model.name(now, path, waiting).then(
+                              (isBack) => {
+                                // Not from who has gone on: with its row the field can be gone.
+                                const on = document.activeElement;
+                                const isHere =
+                                  on === document.body || (isField(on) && root.contains(on));
+                                if (isBack && isHere) takeDrawn();
+                              },
+                              (error) => {
+                                if (naming() === now) throw error;
+                                toast.fail(error);
+                              },
+                            )
+                          }
                           onLeave={(isBack) => {
                             model.leave();
                             if (isBack) takeDrawn();

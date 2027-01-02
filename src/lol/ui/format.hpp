@@ -41,6 +41,11 @@ namespace lol::ui::show {
 // Wall-clock `hh:mm` of a system time, local zone.
 [[nodiscard]] std::string clock_hm(std::chrono::system_clock::time_point t);
 
+// When the day that `t` is in began where the user is. A day on which the clocks go from midnight
+// to one begins then, and one with two midnights at the first.
+[[nodiscard]] std::chrono::system_clock::time_point
+day_start(std::chrono::system_clock::time_point t);
+
 // The same for a time ahead that may be another day's: `14:05` · `tomorrow 14:05` · `Mon 14:05` ·
 // `Jan 12 14:05`.
 [[nodiscard]] std::string day_hm(std::chrono::system_clock::time_point t,

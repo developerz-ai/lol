@@ -21,6 +21,11 @@
 
 namespace lol::tools::gitq {
 
+// The command that git itself names to let it work in a repository that another user owns (a
+// checkout mounted into a container: "dubious ownership"), from `said`, its refusal in any
+// language. nullopt when it is no such refusal.
+[[nodiscard]] std::optional<std::string> safe_directory_command(std::string_view said);
+
 // `git ls-files -z` over the prunable pathspecs → the tracked prunable dirs and files, relative
 // to the directory git ran in. Sorted, unique.
 [[nodiscard]] search::Tracked parse_tracked(std::string_view ls_files_z);

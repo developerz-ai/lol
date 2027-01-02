@@ -155,6 +155,21 @@ std::string clock_hm(std::chrono::system_clock::time_point t) {
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
 }
 
+std::chrono::system_clock::time_point day_start(std::chrono::system_clock::time_point t) {
+    const auto day = date_of(local_tm(t));
+    // Looked for, not computed: the clocks may change at midnight, by an hour or by half of one.
+    std::chrono::sys_seconds before = day - std::chrono::days{1}; // no clock is that far ahead
+    auto start = std::chrono::floor<std::chrono::seconds>(t);
+    while (start - before > std::chrono::seconds{1}) {
+        const auto middle = before + (start - before) / 2;
+        (date_of(local_tm(middle)) < day ? before : start) = middle;
+    }
+    // Where the clocks go back over midnight a little after it, the day has begun twice.
+    const auto before_change =
+        day - std::chrono::seconds{local_tm(day - std::chrono::days{1}).tm_gmtoff};
+    return before_change < start && date_of(local_tm(before_change)) == day ? before_change : start;
+}
+
 std::string day_hm(std::chrono::system_clock::time_point t,
                    std::chrono::system_clock::time_point now) {
     auto at = clock_hm(t);

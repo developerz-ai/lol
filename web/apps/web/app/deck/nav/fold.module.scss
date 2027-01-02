@@ -24,7 +24,7 @@
     @include t.transition(transform);
   }
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 

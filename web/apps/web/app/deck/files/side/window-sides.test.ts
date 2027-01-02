@@ -444,6 +444,24 @@ const sides = (it: Driver): void => {
     it.media.clear();
   });
 
+  test('what was found stands further down in a text with new lines on top', async () => {
+    await open();
+    await it.press('src');
+    await it.until(() => it.button('a.ts') !== undefined);
+    await it.press('a.ts');
+    await shows('src/a.ts');
+    await it.press('Edit');
+    await it.type('dialog textarea', `// 1\n// 2\n${FILES['src/a.ts']}`);
+    await press('KeyF', { ctrlKey: true, shiftKey: true });
+    await it.type('dialog input[data-keys]', 'other');
+    await it.until(() => lines().length === 1);
+    await fire(all('dialog [role="option"]')[0] as Element, 'click');
+    const [marked] = all('dialog pre [data-marked]');
+    const at = Number(marked?.style.getPropertyValue('--at'));
+    expect(marked?.textContent.split('\n')[at]).toBe('const other = 2;');
+    await it.type('dialog textarea', FILES['src/a.ts']);
+  });
+
   test('an older relay cannot search, and what is no pattern is said in the server’s words', async () => {
     await open();
     server.refuse('files.search', 'invalid');

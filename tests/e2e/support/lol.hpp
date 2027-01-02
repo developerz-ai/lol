@@ -49,8 +49,10 @@ public:
         std::chrono::milliseconds timeout = std::chrono::seconds{90}) const;
 
     // `lol args...` left running (pipe or pty), for REPL and kill tests.
-    [[nodiscard]] std::expected<Child, std::string>
-    start(const std::filesystem::path& cwd, std::vector<std::string> args, bool pty) const;
+    [[nodiscard]] std::expected<Child, std::string> start(const std::filesystem::path& cwd,
+                                                          std::vector<std::string> args,
+                                                          bool pty,
+                                                          int cols = kTerminalCols) const;
 
 private:
     TempDir home_;
@@ -64,7 +66,7 @@ private:
 // before it took the terminal back from a command. Empty when it is still there after a minute.
 [[nodiscard]] std::optional<Exit> quit(Child& repl);
 
-// "exit N" + both streams, for assertion messages.
+// "exit N" + both streams + the end of the log, for assertion messages.
 [[nodiscard]] std::string show(const Captured& c);
 
 } // namespace lol::e2e

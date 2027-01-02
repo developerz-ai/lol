@@ -29,11 +29,11 @@ import { useSession } from './feed-context';
 import { OfferList, offerId } from './offer-list';
 import { type Model, meantBy, type Offer, offered, wantsModels } from './offers';
 import { fieldOf, onWay, sayOn } from './on-way';
-import { createUploads, type Upload } from './uploads';
+import { type Upload, uploadsOf } from './uploads';
 
 export interface ComposerHandle {
-  /** Another text in the field, the cursor behind it. */
-  write(text: string, as?: As): void;
+  /** For a goal: the cursor behind what stands in the field. */
+  compose(): void;
   add(files: readonly File[]): void;
 }
 
@@ -118,26 +118,30 @@ export function Composer(props: ComposerProps): JSX.Element {
       toast.fail(error);
     }
   };
-  const write = (next: string, nextAs?: As): void => {
-    type(next);
-    if (nextAs !== undefined) choose(nextAs);
-    // The field has it when the signal is written; the cursor goes behind it then.
+  /** The field has what was written when the signal is; the cursor goes behind it then. */
+  const toEnd = (): void =>
     queueMicrotask(() => {
       field?.focus();
-      field?.setSelectionRange(next.length, next.length);
+      field?.setSelectionRange(field.value.length, field.value.length);
     });
+  const write = (next: string): void => {
+    type(next);
+    toEnd();
   };
   const choose = (next: As): void => {
     setChosen(next);
     keep(text(), next);
   };
 
-  const uploads = createUploads(deck, id, (path) => {
-    // Read from the field: several may end in one turn, before a signal is written.
-    const next = withPath(field?.value ?? '', path);
-    if (field !== undefined) field.value = next;
-    type(next);
-  });
+  const uploads = uploadsOf(deck, id, toast.fail);
+  onCleanup(
+    uploads.into((path) => {
+      // Read from the field: several may end in one turn, before a signal is written.
+      const next = withPath(field?.value ?? '', path);
+      if (field !== undefined) field.value = next;
+      type(next);
+    }),
+  );
 
   let isGone = false;
   const typed = (): string => field?.value ?? '';
@@ -272,10 +276,17 @@ export function Composer(props: ComposerProps): JSX.Element {
     return t('session.compose.uploading', { name, percent: part });
   };
 
-  props.ref({ write, add: (files) => uploads.add(files) });
+  props.ref({
+    compose: () => {
+      choose('goal');
+      toEnd();
+    },
+    add: (files) => uploads.add(files),
+  });
 
   return (
-    <div class={styles.composer}>
+    // A notice rests above it: under one lie Stop and what the line is sent as.
+    <div class={styles.composer} data-edge-bar>
       <div class={styles.box}>
         <Show when={offers().length > 0}>
           <OfferList id={listId} offers={offers()} marked={marked()} onTake={take} />
@@ -317,6 +328,9 @@ export function Composer(props: ComposerProps): JSX.Element {
         <textarea
           ref={(el) => {
             field = el;
+            // Not `onKeyDown`: Solid hears that at the document, after the view around the field,
+            // which would stop lol with an Escape that was for the list.
+            el.addEventListener('keydown', onKeyDown);
           }}
           class={styles.field}
           data-kept
@@ -331,7 +345,6 @@ export function Composer(props: ComposerProps): JSX.Element {
           )}
           enterkeyhint={byFinger() ? 'enter' : 'send'}
           onInput={(event) => type(event.currentTarget.value)}
-          onKeyDown={onKeyDown}
           onPaste={(event) => {
             const files = [...(event.clipboardData?.files ?? [])];
             if (files.length === 0) return;
@@ -383,7 +396,11 @@ export function Composer(props: ComposerProps): JSX.Element {
               type="button"
               class={styles.stop}
               title={t('session.compose.stopTitle')}
-              onClick={() => actions.stop()}
+              onClick={() => {
+                actions.stop();
+                // The button goes with the work, and the next words are for lol.
+                if (!byFinger()) field?.focus();
+              }}
             >
               <Icon glyph={iconSquare} />
               {t('session.compose.stop')}

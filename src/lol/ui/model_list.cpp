@@ -88,6 +88,14 @@ bool scattered(std::string_view word, std::string_view name) noexcept {
     return word.empty();
 }
 
+void clean(std::optional<double>& number) {
+    if (number && (!std::isfinite(*number) || *number < 0)) {
+        number.reset();
+    }
+}
+
+} // namespace
+
 std::string price_text(const ModelChoice& m) {
     const auto one = [](const std::optional<double>& usd) {
         return usd ? show::price(*usd) : std::string{"?"};
@@ -105,14 +113,6 @@ std::string price_text(const ModelChoice& m) {
     // What the tokens would cost elsewhere: in brackets, so nobody reads it as the bill.
     return known ? "sub (" + price + ")" : "sub";
 }
-
-void clean(std::optional<double>& number) {
-    if (number && (!std::isfinite(*number) || *number < 0)) {
-        number.reset();
-    }
-}
-
-} // namespace
 
 // How well a word matches a model, the worst first.
 enum class ModelList::Fit : std::uint8_t {

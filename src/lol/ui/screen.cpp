@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -290,6 +291,10 @@ std::size_t Screen::preview_most() const {
 std::size_t Screen::frame_room() const {
     const std::scoped_lock lock{mutex_};
     return fit().room;
+}
+
+std::size_t Screen::held_room() const {
+    return options_.live ? frame_room() : std::numeric_limits<std::size_t>::max();
 }
 
 std::vector<std::string> Screen::shown_frame(std::size_t room) const {

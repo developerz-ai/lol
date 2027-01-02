@@ -1,7 +1,9 @@
 #include "lol/agent/context.hpp"
 
 #include "lol/agent/files.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/index_git.hpp"
 #include "lol/tools/process.hpp"
 
 #include <sys/utsname.h>
@@ -491,6 +493,25 @@ std::string Environment::render() const {
                        tree);
 }
 
+namespace {
+
+// Why there is no summary, from what a git that failed `said`.
+std::string why_no_git(std::string_view said) {
+    if (const auto let_in = tools::gitq::safe_directory_command(said)) {
+        return std::format("refused: another user owns this repository, so no git command works "
+                           "in it before: {}",
+                           *let_in);
+    }
+    if (said.contains("not a git repository")) {
+        return "not a git repository";
+    }
+    const auto at = said.find("fatal: ");
+    return std::format("unknown (git status: {})",
+                       first_line(said.substr(at == std::string_view::npos ? 0 : at)));
+}
+
+} // namespace
+
 std::string list_tree(const fs::path& dir, std::size_t max_entries) {
     Tree tree{.top = list_dir(dir), .below = {}};
     for (const auto& d : tree.top.dirs) {
@@ -576,7 +597,7 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
     }
     if (status->exit_code != 0) {
         env.tree = list_tree(cwd);
-        env.git = "not a git repository";
+        env.git = why_no_git(status->output);
         co_return env;
     }
     const std::string_view all{status->output};

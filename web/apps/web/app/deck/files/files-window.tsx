@@ -12,7 +12,6 @@ import {
   createUniqueId,
   flush,
   Match,
-  onCleanup,
   onSettled,
   Show,
   Switch,
@@ -32,9 +31,9 @@ import { Splitter } from '../parts/splitter';
 import { Text, useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import { later } from '../term/browser-host';
-import { onCovered } from '../term/keyboard';
 import { wayOf } from './diff/step-key';
-import { unsavedOn } from './drafts';
+import { draftOf, unsavedOn } from './drafts';
+import { follow } from './edit/follow';
 import { FileTabs, tabId } from './file-tabs';
 import styles from './files.module.scss';
 import { GoTo } from './go-to';
@@ -42,7 +41,7 @@ import { FilePane } from './look/file-pane';
 import { createNames } from './names';
 import { NothingOpen } from './nothing-open';
 import { isUnder, from as nameFrom, shownName } from './paths';
-import { dropPlaces } from './places';
+import { dropPlaces, texts } from './places';
 import { createReposHere } from './repos-here';
 import { createSearch } from './search/search';
 import { SearchSide, type Way } from './search/search-side';
@@ -103,6 +102,11 @@ function Files(props: FilesWindowProps): JSX.Element {
       .filter((path) => path !== state.open() && isUnder(top, path))
       .map((path) => nameFrom(top, path));
   });
+  /** The one in view, for who names a line alone. */
+  const front = createMemo((): string | undefined => {
+    const [top, path] = [state.dir(), state.open()];
+    return path !== undefined && isUnder(top, path) ? nameFrom(top, path) : undefined;
+  });
   /** On a phone the field is not there beside a file, nor is it in a side that is hidden. */
   const [finding, setFinding] = createSignal(false);
   let field: HTMLInputElement | undefined;
@@ -154,7 +158,11 @@ function Files(props: FilesWindowProps): JSX.Element {
     const open = untrack(state.open);
     if (does === undefined || (does === 'close' && open === undefined)) return false;
     if (does === 'save') giveFile(event);
-    else if (does === 'file') {
+    else if (does === 'all') {
+      const text = root?.querySelector('[data-file] [data-text]');
+      if (text == null) return false;
+      getSelection()?.selectAllChildren(text);
+    } else if (does === 'file') {
       setFinding(true);
       flush();
       field?.focus();
@@ -178,13 +186,6 @@ function Files(props: FilesWindowProps): JSX.Element {
     if (!giveFile(event)) nextFile(untrack(state.open) ?? '', way);
     return true;
   });
-  let uncover = (): void => {};
-  onCleanup(() => uncover());
-  /** The keyboard of a phone lies over the end of the list. */
-  const watchCover = (element: HTMLElement): void => {
-    const cover = (pixels: number): void => element.style.setProperty('--covered', `${pixels}px`);
-    uncover = onCovered(element, globalThis.visualViewport ?? null, globalThis, cover);
-  };
   // Of the whole page: all that is marked with Ctrl+A begins at the title, above what is drawn here.
   onSettled(() => {
     document.addEventListener('copy', copyAsSeen);
@@ -210,15 +211,21 @@ function Files(props: FilesWindowProps): JSX.Element {
   const isRoomy = createMedia(ROOMY);
   /** With the file beside the way to it there is no way back: the text was thrown away. */
   const leave = (path: string): void => (isRoomy() ? close(path) : state.back());
+  /** The server has searched the file as it has it: in a text with new lines that is another line. */
+  const lineIn = (path: string, line: number): number => {
+    const [was, now] = [texts.of(box, path)?.text, draftOf(box, path)?.text];
+    return was === undefined || now === undefined ? line : follow(was, now).line(line - 1) + 1;
+  };
   const goToLine = (path: string, line: number, how: Way): void => {
     // Where the file lies over the list, one who walks it would be gone from it with the first step.
     if (!isRoomy() && how === 'walk') return;
     const keys = how === 'done' || !isRoomy() ? 'file' : 'quiet';
-    state.show(path, { line, isChange: false, keys });
+    state.show(path, { line: lineIn(path, line), isChange: false, keys });
   };
   const nextFile = (path: string, way: 1 | -1): void => {
     const next = beside(untrack(here.repos), path, way);
-    if (next !== undefined) state.show(next.path, { isChange: true, keys: 'file' });
+    const isBack = way < 0 || undefined;
+    if (next !== undefined) state.show(next.path, { isChange: true, keys: 'file', isBack });
   };
   return (
     <Sheet
@@ -230,7 +237,6 @@ function Files(props: FilesWindowProps): JSX.Element {
       <div
         ref={(element) => {
           root = element;
-          watchCover(element);
           // Beside the tree a file that is dropped would take the place of the whole page.
           for (const type of ['dragover', 'drop'] as const) {
             element.addEventListener(type, (event) => {
@@ -252,6 +258,7 @@ function Files(props: FilesWindowProps): JSX.Element {
             dir={state.dir()}
             names={names}
             seen={seen()}
+            front={front()}
             marks={here.marks()}
             typed={state.place().typed}
             onTyped={state.typed}

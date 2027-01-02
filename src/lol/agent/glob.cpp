@@ -58,15 +58,19 @@ bool class_match(std::string_view pattern, std::size_t& p, char c) {
 // Recursive matcher over (pattern pos, path pos, literal) states, each settled at most once: a
 // state that failed is remembered, so stacked `**` and `*` never backtrack exponentially. A
 // `{a,b}` group is tried one alternative at a time, joined to the rest of the pattern only when
-// reached (a fresh matcher over that text), so independent groups never multiply up front.
+// reached: a matcher over that text, which hands back to this one what lies behind the
+// alternative. So the rest of a pattern is settled once for all of them, and groups never multiply.
 // `literal`: no wildcard so far; such a pattern also owns everything below the dir it names
 // (`src/net` and `src/net/` match `src/net/a.cpp`, like `src/net/**`).
 class Matcher {
 public:
     Matcher(std::string_view pat, std::string_view str)
-        : pat_(pat), str_(str), failed_((pat.size() + 1) * (str.size() + 1) * 2, false) {}
+        : Matcher(pat, str, nullptr, pat.size(), 0) {}
 
     bool run(std::size_t p, std::size_t s, bool literal) {
+        if (is_outers(p)) {
+            return outer_->run(rest_ + (p - joined_), s, literal);
+        }
         const auto key = ((p * (str_.size() + 1)) + s) * 2 + (literal ? 1 : 0);
         if (failed_[key]) {
             return false;
@@ -79,20 +83,41 @@ public:
     }
 
 private:
+    // `pat` from `joined` on is the text of `outer` from `rest` on, which settles it.
+    Matcher(std::string_view pat,
+            std::string_view str,
+            Matcher* outer,
+            std::size_t joined,
+            std::size_t rest)
+        : pat_(pat)
+        , str_(str)
+        , outer_(outer)
+        , joined_(joined)
+        , rest_(rest)
+        , failed_((joined + 1) * (str.size() + 1) * 2, false) {}
+
+    [[nodiscard]] bool is_outers(std::size_t p) const {
+        return outer_ != nullptr && p >= joined_ && joined_ < pat_.size();
+    }
+
     bool step(std::size_t p, std::size_t s, bool literal) {
         const auto pat = pat_;
         const auto str = str_;
         while (p < pat.size()) {
+            if (is_outers(p)) {
+                return run(p, s, literal);
+            }
             if (pat[p] == '{') {
                 auto g = brace_group(pat, p);
                 if (g.close != std::string_view::npos) {
-                    auto rest = pat.substr(g.close + 1);
+                    const auto rest = g.close + 1;
                     auto begin = p + 1;
                     g.commas.push_back(g.close);
                     for (auto end : g.commas) {
                         std::string next(pat.substr(begin, end - begin));
-                        next += rest;
-                        if (Matcher(next, str).run(0, s, literal)) {
+                        const auto joined = next.size();
+                        next += pat.substr(rest);
+                        if (Matcher(next, str, this, joined, rest).run(0, s, literal)) {
                             return true;
                         }
                         begin = end + 1;
@@ -155,6 +180,9 @@ private:
 
     std::string_view pat_;
     std::string_view str_;
+    Matcher* outer_; // none: of the whole pattern
+    std::size_t joined_;
+    std::size_t rest_;
     std::vector<bool> failed_;
 };
 

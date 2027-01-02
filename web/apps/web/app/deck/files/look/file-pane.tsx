@@ -13,7 +13,7 @@ import styles from '../edit/file.module.scss';
 import { FileHead } from '../edit/file-head';
 import { FileView, type FileViewProps } from '../file-view';
 import { windowKey } from '../window-keys';
-import { loadLook, readerOn, unloaded } from './load';
+import { loadLook, partOf, readerOn, unloaded } from './load';
 import { lookOf } from './looks';
 import { isRead, keepRead, type Way, Ways } from './ways';
 
@@ -27,36 +27,40 @@ export interface FilePaneProps extends FileViewProps {
 export function FilePane(props: FilePaneProps): JSX.Element {
   const { box, path } = untrack(() => ({ box: props.box, path: props.path }));
   const look = lookOf(path);
+  /** What somebody has typed is text, whatever the file is called by now. */
+  const isTyped = draftOf(box, path) !== undefined;
   /** By its name at first, then by what the server and the viewers say of it. */
   const [is, setIs] = createSignal<'text' | 'drawn' | 'both'>(
-    look === undefined ? 'text' : look.isText ? 'both' : 'drawn',
+    look?.isText ? 'both' : look === undefined || isTyped ? 'text' : 'drawn',
   );
   /** Of one that is drawn by its name: whether it was text is asked once. */
   const [isAsked, setIsAsked] = createSignal(look?.isText !== false);
   /** In the words of the relay, where it gives no text of this size. */
   const [tooLarge, setTooLarge] = createSignal<string>();
   /** What there is to be rendered is still to be written. */
-  const [isEmpty, setIsEmpty] = createSignal(false);
+  const [isEmpty, setIsEmpty] = createSignal(untrack(() => props.to?.isNew === true));
   /** Good until somebody goes to a line of the same file, or to its changes. */
   const [chosen, setChosen] = createSignal<{
     readonly to: unknown;
     readonly isChange: boolean | undefined;
     readonly way: Way;
   }>();
-  const choose = (way: Way): void => {
+  const turnTo = (way: Way): void => {
     const place = document.activeElement?.closest('[data-file]')?.parentNode;
     setChosen({ to: props.to, isChange: props.isChange, way });
-    if (look !== undefined && way !== 'changes') keepRead(look.name, way === 'text');
     flush();
     // The switch may have gone with what it was in, and the keys with it.
     place?.querySelector<HTMLElement>('[data-file]')?.focus({ preventScroll: true });
+  };
+  const choose = (way: Way): void => {
+    if (look !== undefined && way !== 'changes') keepRead(look.name, way === 'text');
+    turnTo(way);
   };
   /** Somebody saves while it is drawn: what they typed is saved where one sees what becomes of it. */
   let isToSave = false;
   const saveText = (): void => {
     isToSave = true;
-    setChosen({ to: props.to, isChange: props.isChange, way: 'text' });
-    flush();
+    turnTo('text');
     isToSave = false;
   };
   const isGone = (): boolean => props.change?.state === 'gone' && draftOf(box, path) === undefined;
@@ -147,11 +151,14 @@ function Drawn(props: {
     try {
       const { mount } = await loadLook();
       if (closed) return;
+      // All of it is of one text, also where that is saved meanwhile.
+      const typed = draftOf(box, path);
       stop = mount(body, {
         path,
         tools,
         read: async (of, part) => {
-          const got = await read(of, part);
+          const isTyped = of === path && typed !== undefined;
+          const got = isTyped ? partOf(typed, part) : await read(of, part);
           if (of === path && 'size' in got && got.size === 0) props.onEmpty();
           return got;
         },
@@ -217,7 +224,7 @@ function Drawn(props: {
           />
         )}
       </Show>
-      <div style={{ display: 'contents' }} ref={(element) => (body = element)} />
+      <div style={{ display: 'contents' }} data-text ref={(element) => (body = element)} />
     </section>
   );
 }

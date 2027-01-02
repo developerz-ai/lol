@@ -2466,6 +2466,32 @@ TEST_CASE("without lol to answer, the shell stops before git by itself", "[tools
     CHECK(c.out("git log --format=%s") == "base");
 }
 
+TEST_CASE("a commit that lol cannot be asked about names the directory and what the system says",
+          "[tools][bash]") {
+    // Failure first: with a full /tmp every commit ended with "lol did not answer".
+    Clone c;
+    // A limit on the size of files stands in for the full disk: the directory and the pipe are
+    // made, the request cannot be written.
+    const auto full =
+        c.run("echo c >> a.txt; trap '' XFSZ; ulimit -f 0; git commit -qam x; echo still");
+    INFO(full.content);
+    CHECK(full.is_error);
+    CHECK(full.content.contains("stopped before git: lol cannot write in " +
+                                c.h.pad.path().string()));
+    CHECK(full.content.contains(": File too large"));
+    CHECK_FALSE(full.content.contains("did not answer"));
+    CHECK_FALSE(full.content.contains("still"));
+    // A message on stdin is a file there as well.
+    const auto message = c.run("trap '' XFSZ; head -c 3000000 /dev/zero | tr '\\0' x | (ulimit -f "
+                               "1000; git commit -qaF -); echo still");
+    INFO(message.content);
+    CHECK(message.is_error);
+    CHECK(message.content.contains("stopped before git: lol cannot write in "));
+    CHECK(message.content.contains(": File too large"));
+    CHECK_FALSE(message.content.contains("still"));
+    CHECK(c.out("git log --format=%s") == "base");
+}
+
 TEST_CASE("a call cancelled while it is stopped leaves nobody waiting",
           "[tools][bash][concurrency]") {
     Clone c;

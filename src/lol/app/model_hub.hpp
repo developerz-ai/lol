@@ -175,6 +175,10 @@ public:
     // `ref`, then its fallbacks.
     [[nodiscard]] std::vector<std::string> chain(std::string_view ref) const;
 
+    // A line for each row of HubDeps::fallbacks that cannot be used. Whoever makes the hub says
+    // them: nobody hears its observer yet. Of a later config the observer hears.
+    [[nodiscard]] const std::vector<std::string>& left_out() const { return left_out_; }
+
     // From the catalog, which is read once per provider when it is not loaded yet, for at most a
     // few seconds: an endpoint that lists nothing must not hold a turn.
     boost::asio::awaitable<agent::ModelLimits> limits(std::string model) override;
@@ -262,10 +266,11 @@ private:
         [[nodiscard]] std::span<const std::string> then(std::string_view ref) const;
     };
 
-    // The [fallback] rows that fit `providers`; one that does not is left out, and said so.
-    [[nodiscard]] std::map<std::string, std::vector<std::string>, std::less<>>
+    // The [fallback] rows that fit `providers`; one that does not adds a line to `left_out`.
+    [[nodiscard]] static std::map<std::string, std::vector<std::string>, std::less<>>
     checked_fallbacks(const std::vector<config::Provider>& providers,
-                      std::vector<config::Fallback> rows) const;
+                      std::vector<config::Fallback> rows,
+                      std::vector<std::string>& left_out);
     [[nodiscard]] std::shared_ptr<const HubConfig> snapshot() const;
     [[nodiscard]] std::optional<config::Provider> find(std::string_view name) const;
     // As endpoint(), for the entry of one snapshot: a key resolved for it is kept only while that
@@ -359,7 +364,7 @@ private:
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
     public:
-        Relay(const HubDeps& deps, const ModelHub& hub)
+        Relay(const HubDeps& deps, ModelHub& hub)
             : hub_(hub)
             , next_(deps.listener)
             , observer_(deps.observer)
@@ -375,6 +380,12 @@ private:
                      const provider::Target& next,
                      const provider::Error* silent) override;
         void on_ask_again(const provider::Error& error) override;
+        // `next` stands in for a model that cannot even be connected, which every call finds out
+        // anew. Told once, until reached(): as the router tells of one that is down.
+        void on_unreached(const provider::Error& error, const provider::Target& next);
+        void reached(const ModelRef& ref);
+        // It is up as its reply begins: the reply may go on for minutes.
+        void on_answer(const provider::Target& target) override;
         void begin_run();
 
     private:
@@ -387,16 +398,18 @@ private:
         [[nodiscard]] provider::Error left_alone(provider::Error silent,
                                                  provider::SystemTime until) const;
 
-        const ModelHub& hub_;
+        ModelHub& hub_;
         provider::RouterListener* next_;
         agent::Observer* observer_;
         const provider::Clock& clock_;
         const provider::FuelGauge& gauge_;
         std::mutex mutex_;
         std::map<std::pair<std::string, std::string>, provider::SystemTime> told_; // {spent, next}
+        std::map<std::string, std::set<std::string>, std::less<>> unreached_; // ref → next, as told
     };
 
     std::shared_ptr<const HubConfig> config_; // under mutex_; replaced whole, never changed
+    std::vector<std::string> left_out_;       // left_out(), never changed after the constructor
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;

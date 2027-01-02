@@ -13,7 +13,7 @@
   font-weight: t.weight('medium');
   text-decoration: none;
 
-  &:hover {
+  @include t.hover {
     background: t.role('accent-strong');
     color: t.role('accent-fg');
   }

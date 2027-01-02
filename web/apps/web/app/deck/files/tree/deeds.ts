@@ -48,6 +48,11 @@ export const createDeeds = (of: DeedsOf) => {
   };
   const drafts = (path: string): readonly string[] =>
     unsavedOn(box).filter((each) => isIn(path, each));
+  /** The server has none of that name any more, and this page has the only text of it. */
+  const guard = (path: string): void => {
+    const [other] = drafts(path);
+    if (other !== undefined) throw relayError({ code: 'exists', message: unsavedAt(other) });
+  };
   /** A save that is on its way would write a file of that name once more. */
   const quiet = async (path: string): Promise<void> => {
     await Promise.all([path, ...drafts(path)].map((each) => saved(box, each)));
@@ -64,8 +69,11 @@ export const createDeeds = (of: DeedsOf) => {
   return {
     /** What was typed in it, or somewhere in this folder, and not saved. */
     drafts,
-    make: async (path: string, kind: 'dir' | 'file'): Promise<void> => {
+    /** `onMade`: it is there, and the folder it is in is still to be read again. */
+    make: async (path: string, kind: 'dir' | 'file', onMade?: () => void): Promise<void> => {
+      if (kind === 'file') guard(path);
       await deck.call(box, 'files.make', { box, path, kind });
+      onMade?.();
       await after([path]);
     },
     /**
@@ -88,9 +96,7 @@ export const createDeeds = (of: DeedsOf) => {
       await after([path]);
     },
     move: async (from: string, to: string): Promise<void> => {
-      // The server has none of that name any more, and this page has the only text of it.
-      const [other] = drafts(to);
-      if (other !== undefined) throw relayError({ code: 'exists', message: unsavedAt(other) });
+      guard(to);
       await quiet(from);
       await deck.call(box, 'files.move', { box, from, to });
       for (const path of drafts(from)) {

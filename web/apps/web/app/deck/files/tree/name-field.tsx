@@ -4,14 +4,22 @@ import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import type { FileList, Problem } from '@web/protocol';
-import { createMemo, createSignal, createUniqueId, onSettled, Show, untrack } from 'solid-js';
+import {
+  createMemo,
+  createSignal,
+  createUniqueId,
+  flush,
+  onSettled,
+  Show,
+  untrack,
+} from 'solid-js';
 import { asShown } from '../../parts/from-relay';
 import { useT } from '../../parts/text';
 import { problemOf } from '../../store/error';
 import { FileIcon } from '../file-icon';
 import { above, from, inFolder, nameOf } from '../paths';
 import { usePlainWords } from '../words';
-import type { Naming } from './model';
+import type { Naming, Waiting } from './model';
 import { faultOf, stemOf, targetOf } from './name';
 import styles from './tree.module.scss';
 
@@ -22,7 +30,7 @@ export function NameField(props: {
   readonly level: number;
   readonly list: (dir: string) => FileList | undefined;
   /** Rejects with why it can not be called so. */
-  readonly onName: (path: string) => Promise<void>;
+  readonly onName: (path: string, waiting: () => Waiting) => Promise<void>;
   /** `isBack`: by a key, and the keys go back to the tree. */
   readonly onLeave: (isBack: boolean) => void;
 }): JSX.Element {
@@ -35,6 +43,13 @@ export function NameField(props: {
   const [why, setWhy] = createSignal<Problem>();
   const [isBusy, setIsBusy] = createSignal(false);
   let field!: HTMLInputElement;
+  /** Nobody waits for the server before they write in a new file. Refused, it is for the next name. */
+  let early = '';
+  let page: HTMLTextAreaElement | undefined;
+  const waiting = (): Waiting => {
+    const own: readonly unknown[] = [field, page];
+    return { early, isHere: own.includes(document.activeElement) };
+  };
   const fault = createMemo(() => faultOf({ dir, typed: typed(), was, list: props.list }));
   const said = (): string | undefined => {
     const bad = fault();
@@ -60,12 +75,15 @@ export function NameField(props: {
       return;
     }
     setIsBusy(true);
+    flush();
+    page?.focus();
+    page?.setSelectionRange(early.length, early.length);
     try {
-      await props.onName(path);
+      await props.onName(path, waiting);
     } catch (error) {
+      if (waiting().isHere) field.focus();
       setWhy(problemOf(error));
       setIsBusy(false);
-      field.focus();
     }
   };
   return (
@@ -118,6 +136,19 @@ export function NameField(props: {
           event.stopPropagation();
         }}
       />
+      <Show when={isBusy() && was === undefined && kind === 'file'}>
+        <textarea
+          ref={(element) => {
+            page = element;
+            element.value = early;
+          }}
+          class={styles.early}
+          aria-label={t('tree.newFile')}
+          onInput={(event) => {
+            early = event.currentTarget.value;
+          }}
+        />
+      </Show>
       <Show
         when={said()}
         fallback={

@@ -1141,6 +1141,47 @@ TEST_CASE("hub: an outage of hours is a pause, said once", "[app][provider]") {
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
 }
 
+namespace {
+
+// What the user had been told of an outage when each piece of a reply came.
+struct ToldBySink final : provider::EventSink {
+    const agent::test::RecordingObserver& seen;
+    std::vector<std::vector<std::string>> at_output;
+
+    explicit ToldBySink(const agent::test::RecordingObserver& s) : seen(s) {}
+
+    void on_event(const provider::StreamEvent& event) override {
+        if (provider::is_output(event)) {
+            at_output.push_back(seen.events());
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("hub: the wait is over as the reply begins, not once it is whole", "[app][provider]") {
+    // Failure first: `waiting for openrouter` stood there while the answer streamed, and
+    // `openrouter answers again` came into the middle of its text.
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    down(r, 12);
+    // A 200 is no answer yet: it begins with its usage, and then the server is overloaded.
+    r.net.script.emplace_back(response(
+        200,
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0}}\n\n"
+        "data: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n"));
+    down(r, 6);
+    provider::Request request{.model = "openrouter/z-ai/glm-5.3", .max_tokens = 10};
+    ToldBySink sink{r.seen};
+    REQUIRE(run(hub.stream(request, sink)).has_value());
+    CHECK(r.net.script.empty());
+    const std::vector<std::string> told{"wait openrouter 503", "over openrouter 1"};
+    REQUIRE_FALSE(sink.at_output.empty());
+    CHECK(sink.at_output.front() == told);
+    CHECK(r.seen.events() == told); // once
+}
+
 TEST_CASE("hub: a server that only holds the line open is waited for as any that is down",
           "[app][provider]") {
     // Failure first: 3.8 hours of asking (6.8 where the reply may be long), and not a word of it.
@@ -2495,12 +2536,13 @@ public:
     std::function<void()> on_dead; // runs once, at the next call to the dead host
     bool hangs = false;            // it takes the connection and answers nothing, for 5 s
     bool waited_out = false;       // and somebody waited that long
+    bool up = false;               // it is a router as the other
 
     explicit DeadThenRouter(OpenRouter& r) : router(r) {}
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     request(net::Request request) override {
-        if (request.url.contains("127.0.0.1:9")) {
+        if (!up && request.url.contains("127.0.0.1:9")) {
             ++dead_calls;
             if (auto hook = std::exchange(on_dead, nullptr)) {
                 hook();
@@ -2518,7 +2560,7 @@ public:
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     stream(net::Request request, net::OnChunk on_chunk) override {
-        if (request.url.contains("127.0.0.1:9")) {
+        if (!up && request.url.contains("127.0.0.1:9")) {
             ++dead_calls;
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
         }
@@ -3689,6 +3731,39 @@ TEST_CASE("failover: a host that never answered hands the call to the next ref, 
     CHECK(r.net.dead_calls > dead_before);
 }
 
+TEST_CASE("failover: that a host is not reached is told once an outage, not by every call",
+          "[app][provider][failover]") {
+    // Failure first: a task of six calls said it six times, and counted `6 failovers`.
+    FailoverRig r;
+    auto hub = r.hub(kChain);
+    const auto runs_on = [&hub](std::string_view provider) {
+        for (int call = 0; call < 3; ++call) {
+            const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+            REQUIRE(reply.has_value());
+            CHECK(reply->provider == provider);
+        }
+    };
+    const std::string line = "▶ failover: dead/z-ai/glm-5.3 → openrouter/z-ai/glm-5.3 "
+                             "(connection refused)";
+    runs_on("openrouter");
+    hub.begin_run(); // the outage is the same
+    runs_on("openrouter");
+    CHECK(r.failovers() == std::vector<std::string>{line});
+
+    r.net.up = true;
+    runs_on("dead");
+    CHECK(r.failovers().size() == 1);
+
+    // Another outage, in which it cannot even be connected once more: nothing is known of it.
+    r.net.up = false;
+    r.kv.put(provider::probe_cache_key("dead", kDead), "");
+    REQUIRE(hub.set_fallbacks("dead/z-ai/glm-5.3",
+                              {"openrouter/z-ai/glm-5.3", "openrouter/anthropic/claude-test"})
+                .has_value());
+    runs_on("openrouter");
+    CHECK(r.failovers() == std::vector<std::string>{line, line});
+}
+
 TEST_CASE("failover: a run its fallback has carried waits out an outage of that fallback",
           "[app][provider][failover]") {
     // Failure first: the first ref never answered, so the outage of the one that did was taken
@@ -3909,6 +3984,31 @@ TEST_CASE("failover: a fallback whose reply is cut off says nothing of the model
     CHECK(r.seen.events() == std::vector<std::string>{"wait main 503", "over main 0"});
 }
 
+TEST_CASE("failover: a model is not waited for any more as its fallback's reply begins",
+          "[app][provider][failover]") {
+    // Failure first: `waiting for main` stood there for the whole reply of the fallback.
+    using std::chrono::minutes;
+    KeyRig r;
+    r.clock.cancel_from = 300;
+    auto hub = r.hub();
+    REQUIRE(ask(hub, kKeyed).has_value());
+    const auto start = r.clock.now();
+    r.net.by_request = [&](const net::Request& request) -> std::optional<net::Response> {
+        const bool down =
+            request.url.contains("main.example") || r.clock.now() - start < minutes{2};
+        return down ? std::optional{response(503, "busy")} : std::nullopt;
+    };
+    provider::Request request{.model = std::string{kKeyed}, .max_tokens = 10};
+    ToldBySink sink{r.seen};
+    const auto reply = run(hub.stream(request, sink));
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "spare");
+    const std::vector<std::string> told{"wait main 503", "over main 0"}; // main is down still
+    REQUIRE_FALSE(sink.at_output.empty());
+    CHECK(sink.at_output.front() == told);
+    CHECK(r.seen.events() == told);
+}
+
 TEST_CASE("failover: a fallback that never answered is not waited for because the first model did",
           "[app][provider][failover]") {
     // Failure first: a refused key and a wrong URL made a run that waited for ever.
@@ -4045,7 +4145,6 @@ TEST_CASE("failover: a gateway that cools down does not hold up a model that is 
         r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"openrouter/anthropic/claude-test"}}});
     r.router.script.emplace_back(cooling("240"));
     r.router.script.emplace_back(response(429, "slow down", {{"retry-after", "62"}}));
-    r.router.script.emplace_back(cooling("178")); // asked first again; then the other answers
     const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->model == "anthropic/claude-test");
@@ -4096,8 +4195,9 @@ TEST_CASE("failover: a fallback never crosses profiles, nor names an unknown pro
     auto hub =
         r.hub({{.ref = "work.dead/z-ai/glm-5.3", .then = {"openrouter/z-ai/glm-5.3"}}}, "work");
     CHECK(hub.chain("work.dead/z-ai/glm-5.3").size() == 1);
-    REQUIRE(r.seen.notices.size() == 1);
-    CHECK(r.seen.notices.front().contains("never crosses profiles"));
+    REQUIRE(hub.left_out().size() == 1); // for the start to say: nobody hears the observer yet
+    CHECK(hub.left_out().front().contains("never crosses profiles"));
+    CHECK(r.seen.notices.empty());
 
     const auto unknown = hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"nowhere/x"});
     REQUIRE_FALSE(unknown.has_value());
@@ -4110,6 +4210,40 @@ TEST_CASE("failover: a fallback never crosses profiles, nor names an unknown pro
     CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 2);
     REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {}).has_value());
     CHECK(hub.chain("openrouter/z-ai/glm-5.3").size() == 1);
+}
+
+TEST_CASE("failover: a [fallback] row may leave out the env. of a provider of the environment",
+          "[app][provider][failover]") {
+    // Failure first: the guide's own `zai/glm-5.1` was left out where both keys are variables.
+    FailoverRig r;
+    auto hub = r.hub({});
+    const auto at = [](std::string name, std::string profile) {
+        return config::Provider{.name = std::move(name),
+                                .profile = std::move(profile),
+                                .url = std::string{kBase},
+                                .key = "k"};
+    };
+    const std::vector<config::Fallback> row{
+        {.ref = "zai/glm-5.1", .then = {"openrouter/z-ai/glm-5.1:nitro"}}};
+    hub.reconfigure({at("env.zai", "env"), at("env.openrouter", "env")}, row);
+    CHECK(hub.chain("env.zai/glm-5.1") ==
+          std::vector<std::string>{"env.zai/glm-5.1", "env.openrouter/z-ai/glm-5.1:nitro"});
+    CHECK(r.seen.notices.empty());
+
+    // One of that name in the config is the one that is meant, as with -m.
+    hub.reconfigure({at("zai", ""), at("env.zai", "env"), at("openrouter", "")}, row);
+    CHECK(hub.chain("zai/glm-5.1").size() == 2);
+    CHECK(hub.chain("env.zai/glm-5.1").size() == 1);
+
+    // Nothing looser than that: a wrong name and another profile's stay out, and are said.
+    hub.reconfigure({at("env.openrouter", "env"), at("work.zai", "work")},
+                    {{.ref = "zai/glm-5.1", .then = {"openrouter/z-ai/glm-5.1"}},
+                     {.ref = "openrouter/gpt-6", .then = {"openai/gpt-6"}}});
+    CHECK(hub.chain("work.zai/glm-5.1").size() == 1);
+    CHECK(hub.chain("env.openrouter/gpt-6").size() == 1);
+    REQUIRE(r.seen.notices.size() == 2);
+    CHECK(r.seen.notices[0].contains("zai/glm-5.1 is no <provider>/<model>"));
+    CHECK(r.seen.notices[1].contains("openai/gpt-6 is no <provider>/<model>"));
 }
 
 TEST_CASE("failover: the words split into a model and the ones that stand in for it",

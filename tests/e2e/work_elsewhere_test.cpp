@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
+
 using namespace lol::e2e;
 
 TEST_CASE("e2e: a run in a worktree of its own names the other one it worked in too", "[e2e]") {
@@ -32,4 +34,19 @@ TEST_CASE("e2e: a run in a worktree of its own names the other one it worked in 
                             "committed. This checkout has none of it."));
     CHECK(ran->out.contains("Nor of what is in .claude/worktrees/tags/.claude/worktrees/x on "
                             "feat/x: 1 file not committed."));
+}
+
+TEST_CASE("e2e: where the work is wraps between two words on the screen", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Call{"t0", "write", R"({"path":"tags.txt","content":"a\n"})"}},
+                {Say{report("Tag search is there")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const std::string name = "search-by-tag-in-the-list-of-all-notes"; // the row ends inside `none`
+    repl.start({"-w", name});
+    repl.type("/goal search by tag");
+    REQUIRE(repl.shows("The work is in .claude/worktrees/" + name));
+    REQUIRE(repl.done());
+    CHECK(repl.rows().contains("none of it."));
+    CHECK(repl.quit());
 }

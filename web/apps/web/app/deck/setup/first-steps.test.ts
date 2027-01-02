@@ -329,6 +329,10 @@ describeStage(
       await it.press('No');
       expect(main()).toContain('It shows another key.');
       expect(main()).not.toContain('Did you reinstall it?');
+      // Two buttons side by side: the wrong one is soon pressed.
+      await it.press('Show the question again');
+      expect(main()).toContain('Did you reinstall it?');
+      await it.press('No');
       await it.press('Take it off the list');
       expect(boxes()).toHaveLength(1);
     });

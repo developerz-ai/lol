@@ -408,3 +408,60 @@ describeStage(
     },
   },
 );
+
+const queued = browser();
+describeStage(
+  'task-queued',
+  (it) => {
+    const state = () => it.page().find('[data-state]')?.getAttribute('data-state');
+
+    test('the terminal of a task that waits for its turn opens when that has come', async () => {
+      it.stage().nav.go({ at: 'session', session: 'home/5', tab: 'term' });
+      await it.until(() => queued.fake.terminals.length === 1);
+      const el = it.page().find(PLACE);
+      if (el === null) expect.unreachable('no place for the screen');
+      it.page().resize(el, { width: 600, height: 300 });
+      await it.until(() => it.stage().term('home/5') !== undefined);
+      const opened = it.stage().sizes.length;
+      // As the relay has it: it is asked, and says no.
+      const code = 'not_started';
+      it.stage().term('home/5')?.end({ code, message: 'It waits in the queue.' });
+      await it.settle();
+      expect(it.text('main')).toContain('It waits in the queue.');
+      it.stage().set('home/5', { model: 'another' });
+      await it.settle();
+      expect([state(), it.stage().sizes.length]).toEqual(['ended', opened]);
+      it.stage().set('home/5', { state: 'starting' });
+      await it.settle();
+      expect(state()).toBe('live');
+      expect(it.stage().sizes.length).toBeGreaterThan(opened);
+    });
+
+    test('so does the one of a task that had ended, in a free place or after a wait for one', async () => {
+      const gone = { code: 'not_running', message: 'Its terminal is gone.' };
+      for (const way of [['starting'], ['queued', 'starting']] as const) {
+        it.stage().term('home/5')?.end(gone);
+        it.stage().set('home/5', { state: 'ended' });
+        await it.settle();
+        expect([state(), it.text('main').includes(gone.message)]).toEqual(['ended', true]);
+        for (const next of way) {
+          it.stage().set('home/5', { state: next });
+          await it.settle();
+          expect(state()).toBe(next === 'queued' ? 'ended' : 'live');
+        }
+      }
+    });
+
+    test('one that ended while its task goes on waits for a hand', async () => {
+      it.stage().term('home/5')?.end({ code: 'busy', message: 'The server takes no more.' });
+      for (const next of ['working', 'asking', 'done'] as const) {
+        it.stage().set('home/5', { state: next });
+        await it.settle();
+        expect(state()).toBe('ended');
+      }
+      await it.press('Open again');
+      expect(state()).toBe('live');
+    });
+  },
+  { globals: queued.globals },
+);

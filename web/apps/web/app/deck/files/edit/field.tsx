@@ -14,6 +14,7 @@ import {
 import { useT } from '../../parts/text';
 import styles from '../code.module.scss';
 import type { LanguageName } from '../languages';
+import { changeOf } from './change';
 import { follow } from './follow';
 import {
   back,
@@ -32,6 +33,8 @@ export interface FieldHand {
   readonly focus: () => void;
   readonly marked: () => Marked;
   readonly mark: (marked: Marked) => void;
+  /** All of it by this text, as if it were typed: one undo has back what was there. */
+  readonly replace: (text: string) => void;
 }
 
 /**
@@ -63,8 +66,10 @@ export function Field(props: {
   readonly language: LanguageName | undefined;
   /** Its lines. */
   readonly total: number;
-  /** What is marked in it at first. */
-  readonly begin: Marked;
+  /** Its text is only read by now: it stays, as what its undo knows goes with it. */
+  readonly isHidden: boolean;
+  /** What is to be marked in it: asked at first, and each time it is seen again. */
+  readonly begin: () => Marked;
   readonly ref: (hand: FieldHand | undefined) => void;
   readonly onType: (text: string) => void;
   /** It has moved; `isTyped`: by a key, so that it is to be in sight. */
@@ -78,8 +83,6 @@ export function Field(props: {
   const step = createMemo(() => stepOf(props.text, props.language));
   /** After Escape Tab goes on to what comes next on the page, as it does everywhere else. */
   const [isLeaving, setIsLeaving] = createSignal(false);
-  // Before the field is there: with it the text has another place for what is marked.
-  const begin = untrack(() => props.begin);
   let field: HTMLTextAreaElement | undefined;
   onCleanup(() => props.ref(undefined));
   const marked = (): Marked => ({
@@ -102,16 +105,24 @@ export function Field(props: {
       field?.setSelectionRange(from, to);
       tell(false);
     },
+    replace: (text) => {
+      const { from, was, now } = changeOf(field?.value ?? '', text);
+      put({ from, to: was, text: text.slice(from, now), select: { from: now, to: now } });
+    },
   };
 
   onSettled(() => {
-    const { from, to } = begin;
-    field?.setSelectionRange(from, to);
     const hear = (): void => {
       if (document.activeElement === field) tell(false);
     };
     document.addEventListener('selectionchange', hear);
     return () => document.removeEventListener('selectionchange', hear);
+  });
+  const isHidden = createMemo(() => props.isHidden);
+  createEffect(isHidden, (is) => {
+    if (is) return;
+    const { from, to } = untrack(() => props.begin());
+    field?.setSelectionRange(from, to);
   });
   // An agent has written the file: the caret stays at its words.
   createEffect(
@@ -189,6 +200,7 @@ export function Field(props: {
           props.ref(hand);
         }}
         class={styles.field}
+        hidden={isHidden()}
         // Not as a name of our own: all of the text in it would be laid out anew with each new line.
         style={{ 'block-size': `calc(${props.total} * var(--line))` }}
         aria-label={props.label}

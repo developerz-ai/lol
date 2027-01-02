@@ -8,9 +8,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
@@ -420,4 +424,235 @@ TEST_CASE("config: save through a link whose directory does not resolve is refus
         CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == theirs);
         CHECK_FALSE(fs::exists(home.path() / "missing"));
     }
+}
+
+namespace {
+
+// A config.toml as people have it on a server that is set up from lol on the web.
+constexpr std::string_view kBlock =
+    "# >>> lol on the web >>> written by your relay: change it there, not here\n"
+    "[router]\n"
+    "url = \"https://router.example.com\"\n"
+    "key = \"from-the-page\"\n"
+    "\n"
+    "[work.or]\n"
+    "url = \"https://openrouter.ai/api/v1\"\n"
+    "sort = \"price\"\n"
+    "# <<< lol on the web <<<\n";
+
+std::string text_of(const std::filesystem::path& path) {
+    std::ifstream in{path, std::ios::binary};
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+struct Saved {
+    lol::test::TempDir home;
+    std::filesystem::path file = home.path() / "config.toml";
+
+    explicit Saved(std::string_view text) { std::ofstream{file, std::ios::binary} << text; }
+
+    [[nodiscard]] Config load() const {
+        auto loaded = lol::config::load(file);
+        REQUIRE(loaded.has_value());
+        return std::move(*loaded);
+    }
+
+    // The file after `change` was saved, which has to read back as it was meant.
+    template <class Change>
+    std::string after(Change change) const {
+        auto config = load();
+        change(config);
+        const auto before = text_of(file);
+        const auto saved = lol::config::save(file, config);
+        INFO((saved ? std::string{} : saved.error().message));
+        REQUIRE(saved.has_value());
+        CHECK(load().providers == config.providers);
+        CHECK(text_of(file.string() + ".bak") == before);
+        struct stat st{};
+        REQUIRE(::stat(file.c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0600);
+        return text_of(file);
+    }
+};
+
+} // namespace
+
+TEST_CASE("config: a save changes only what differs: comments and lol on the web's lines stay",
+          "[config]") {
+    // Failure first: the file was written anew, without the marks that the relay looks for and
+    // without a comment, and the second save wrote over the .bak that still had them.
+    const std::string mine = "# ask Bob — he has the key\n"
+                             "[zai]   # the plan\n"
+                             "url = \"https://api.z.ai/v4\"  # über alles\n"
+                             "key = \"old\" # from the safe\n"
+                             "\n";
+    const std::string rest = "\n"
+                             "# when z.ai is down\n"
+                             "[fallback]\n"
+                             "\"zai/glm-5.1\" = [\"router/glm-5.1\"] # the same one\n";
+    const auto whole = mine + std::string{kBlock} + rest;
+    const Saved at{whole};
+
+    SECTION("a key") {
+        auto expected = whole;
+        expected.replace(expected.find("\"old\""), 5, "'new'");
+        CHECK(at.after([](Config& c) { c.providers[0].key = "new"; }) == expected);
+    }
+    SECTION("a new provider comes last, and a second save keeps it all as well") {
+        const auto first = at.after([](Config& c) {
+            c.providers.push_back({.name = "lab.own",
+                                   .profile = "lab",
+                                   .url = "https://own.example.com",
+                                   .key = "k1"});
+        });
+        CHECK(first == whole + "\n[lab.own]\nurl = 'https://own.example.com'\nkey = 'k1'\n");
+        const auto second = at.after([](Config& c) { c.providers.back().key = "k2"; });
+        CHECK(second == whole + "\n[lab.own]\nurl = 'https://own.example.com'\nkey = 'k2'\n");
+    }
+    SECTION("one that goes takes its own lines along") {
+        CHECK(at.after([](Config& c) { c.providers.erase(c.providers.begin()); }) ==
+              "# ask Bob — he has the key\n\n" + std::string{kBlock} + rest);
+    }
+    SECTION("a key that goes, and one that comes") {
+        const auto keyless = at.after([](Config& c) { c.providers[0].key.clear(); });
+        CHECK(keyless.contains("# über alles\n\n# >>> lol"));
+        const auto keyed = at.after([](Config& c) { c.providers[0].key = "$Z"; });
+        CHECK(keyed.contains("# über alles\nkey = '$Z'\n\n# >>> lol"));
+    }
+    SECTION("nothing differs") {
+        CHECK(at.after([](Config&) {}) == whole);
+    }
+}
+
+TEST_CASE("config: a save changes a table in whatever way it is written", "[config]") {
+    const auto after = [](std::string_view text, auto change) { return Saved{text}.after(change); };
+    const auto key = [](Config& c) { c.providers[0].key = "new"; };
+    const auto url = [](Config& c) { c.providers[0].url = "https://b.example"; };
+    const auto gone = [](Config& c) { c.providers.erase(c.providers.begin()); };
+    CHECK(after("a = { url = \"https://a.example\" } # mine\n", key) ==
+          "a = { url = 'https://a.example', key = 'new' } # mine\n");
+    CHECK(after("[work]\nrouter.url = \"https://a.example\"\n# mine\n", key) ==
+          "[work]\nrouter.url = \"https://a.example\"\nrouter.key = 'new'\n# mine\n");
+    CHECK(after("  [a]\n  url = \"https://a.example\"", key) ==
+          "  [a]\n  url = \"https://a.example\"\n  key = 'new'\n");
+    CHECK(after("[ \"a\" ]\n\"url\" = \"\"\"\nhttps://a.example\"\"\" # mine\nkey='k'\n", url) ==
+          "[ \"a\" ]\n\"url\" = 'https://b.example' # mine\nkey='k'\n");
+    CHECK(after("[a]\r\nurl = \"https://a.example\" # mine\r\nkey = \"k\"\r\n", key) ==
+          "[a]\r\nurl = \"https://a.example\" # mine\r\nkey = 'new'\r\n");
+    CHECK(after("# mine\na.url = \"https://a.example\"\nb.url = \"https://b.example\"\n", gone) ==
+          "# mine\nb.url = \"https://b.example\"\n");
+
+    CHECK(after("# mine", [](Config& c) {
+              c.providers.push_back(
+                  {.name = "a", .profile = "", .url = "https://a.example", .key = ""});
+          }) == "# mine\n\n[a]\nurl = 'https://a.example'\n");
+
+    // What cannot be changed in place is written anew, with every comment that has its own line.
+    const auto anew =
+        after("# mine\n[home]\n# and this\n[home.a]\nurl = \"https://a.example\"\n\n" +
+                  std::string{kBlock},
+              gone);
+    CHECK(anew.contains("\n# mine\n# and this\n"));
+    CHECK(anew.contains(kBlock));
+    CHECK_FALSE(anew.contains("[home]"));
+}
+
+TEST_CASE("config: a provider that goes leaves the comments between its lines", "[config]") {
+    const std::string next = "[b]\nurl = \"https://b.example\"\n";
+    const auto gone = [&](const std::string& text) {
+        return Saved{text + next}.after([](Config& c) { c.providers.erase(c.providers.begin()); });
+    };
+    CHECK(gone("# above\n\n[a]\n# the plan until May\n\nurl = \"https://a.example\"\n"
+               "  # from the safe\nkey = \"k\" # goes\n# below\n\n") ==
+          "# above\n\n# the plan until May\n  # from the safe\n# below\n\n" + next);
+    CHECK(gone("[a]\n# mine\nurl = \"https://a.example\"\n\n") == "# mine\n\n" + next);
+    CHECK(gone("[a]\n\nurl = \"https://a.example\"\n\n") == next);
+    // That is no comment, it is the key.
+    CHECK(gone("[a]\nurl = \"https://a.example\"\nkey = \"\"\"\n#k\"\"\"\n\n") == next);
+}
+
+TEST_CASE("config: a file that is written anew keeps the marks of lol on the web",
+          "[config][failover]") {
+    // A new row of [fallback] has no place of its own in the old file.
+    const auto add_row = [](Config& c) {
+        c.fallbacks = {{.ref = "zai/glm-5.1", .then = {"b/glm-5.1"}}};
+    };
+    const std::string zai = "[zai]\nurl = \"https://api.z.ai/v4\"\n\n";
+    SECTION("with nothing between them") {
+        const std::string marks = "# >>> lol on the web >>> written by your relay\n"
+                                  "# none yet\n"
+                                  "# <<< lol on the web <<<";
+        const auto text = Saved{"# mine\n" + zai + marks + "\n# below\n"}.after(add_row);
+        CHECK(text.contains("\n" + marks + "\n"));
+        CHECK(text.find("lol on the web >>>") == text.rfind("lol on the web >>>"));
+        CHECK(text.find("# none yet") == text.rfind("# none yet"));
+        CHECK(text.contains("\n# mine\n# below\n"));
+    }
+    SECTION("and takes no line of a key for a comment, nor for a mark") {
+        const auto gone = [&](Config& c) {
+            add_row(c);
+            c.providers.erase(c.providers.begin());
+        };
+        const std::string marked =
+            "# >>> lol on the web >>> x\n#marked\n# <<< lol on the web <<<\n";
+        // The last one is the same text as the real block: which of them it is, its place says.
+        for (const auto& inside : {std::string{"#secret\n  # of\n"}, marked, std::string{kBlock}}) {
+            const auto old = std::format("# mine\n[old]\nurl = \"https://old.example\"\n"
+                                         "key = \"\"\"\n{}\"\"\"\n# below\n{}",
+                                         inside,
+                                         zai);
+            const auto without = Saved{old}.after(gone);
+            CHECK(without.contains("\n# mine\n# below\n"));
+            CHECK_FALSE(without.contains("lol on the web"));
+            const Saved both{old + std::string{kBlock}};
+            CHECK(std::ranges::count(
+                      both.load().providers, true, &lol::config::Provider::from_web) == 2);
+            const auto text = both.after(gone);
+            CHECK(text.contains("\n# mine\n# below\n"));
+            CHECK(text.contains(kBlock));
+            CHECK(text.find("lol on the web >>>") == text.rfind("lol on the web >>>"));
+            for (const auto* part : {"#secret", "# of", "#marked"}) {
+                CHECK_FALSE(without.contains(part));
+                CHECK_FALSE(text.contains(part));
+            }
+        }
+    }
+    SECTION("below as many lines of comments as a file can have") {
+        // Each of them began a new search for the marks: minutes, and ctest ends this after two.
+        std::string many;
+        for (std::size_t i = 0; i < 450'000; ++i) {
+            many += "#\n";
+        }
+        const auto text = Saved{many + zai + std::string{kBlock}}.after(add_row);
+        CHECK(text.contains(many));
+        CHECK(text.contains(kBlock));
+    }
+}
+
+TEST_CASE("config: what lol on the web wrote is not changed here", "[config]") {
+    const auto text = "[zai]\nurl = \"https://api.z.ai/v4\"\n\n" + std::string{kBlock};
+    const Saved at{text};
+    auto config = at.load();
+    REQUIRE(config.providers.size() == 3);
+    CHECK_FALSE(config.providers[0].from_web);
+    CHECK(config.providers[1].from_web);
+    CHECK(config.providers[2].from_web);
+    SECTION("another key") {
+        config.providers[1].key = "mine";
+    }
+    SECTION("gone: the relay would write it again") {
+        config.providers.erase(config.providers.begin() + 1);
+    }
+    const auto saved = lol::config::save(at.file, config);
+    REQUIRE_FALSE(saved.has_value());
+    CHECK_THAT(saved.error().message, ContainsSubstring("router comes from lol on the web"));
+    CHECK_THAT(saved.error().fix, ContainsSubstring("lol connect"));
+    CHECK(text_of(at.file) == text);
+    CHECK_FALSE(std::filesystem::exists(at.file.string() + ".bak"));
+}
+
+TEST_CASE("config: lines of lol on the web without their last mark are nobody's", "[config]") {
+    const auto config = parse(kBlock.substr(0, kBlock.rfind("# <<<")), "config.toml");
+    REQUIRE(config.has_value());
+    CHECK_FALSE(config->providers.at(0).from_web);
 }

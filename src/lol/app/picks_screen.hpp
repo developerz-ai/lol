@@ -54,7 +54,9 @@ public:
     };
 
     [[nodiscard]] std::optional<Open> open() const;
-    [[nodiscard]] std::vector<std::string> render(std::size_t width, const ui::Style& style) const;
+    // In at most `rows` rows; with none a line typed meanwhile answers nothing.
+    [[nodiscard]] std::vector<std::string>
+    render(std::size_t width, std::size_t rows, const ui::Style& style);
 
 private:
     class Shown;
@@ -70,6 +72,7 @@ private:
     std::chrono::system_clock::time_point until_by_clock_; // the same, for who shows a time
     bool typing_ = false;                                  // text stands on the prompt
     bool begun_ = false; // it stood there before the picks came: that line is no answer
+    bool seen_ = false;  // the marked pick is on the screen
 };
 
 } // namespace lol::app

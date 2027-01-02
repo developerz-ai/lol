@@ -170,7 +170,17 @@ std::expected<Checked, NoList> check(const InitIo& io,
                                      const ListModels& list_models,
                                      config::Provider provider,
                                      std::string_view called) {
-    auto models = list_models(provider);
+    std::expected<std::vector<std::string>, NoList> models;
+    if (auto safe = provider::check_request(
+            {.name = provider.name, .base_url = provider.url, .key = provider.key});
+        safe) {
+        models = list_models(provider);
+    } else { // by what stands for the key: a variable or a command gives one
+        models = std::unexpected(NoList{.why = std::move(safe.error().message),
+                                        .look = std::move(safe.error().fix),
+                                        .change = {},
+                                        .key = false});
+    }
     if (models && models->empty()) {
         models = std::unexpected(
             NoList{.why = "the provider lists no models",
@@ -190,9 +200,9 @@ std::expected<Checked, NoList> check(const InitIo& io,
     return Checked{.provider = std::move(provider), .models = std::move(*models)};
 }
 
-// The url a line stands for, or why it is none. A bare host is https, on this machine http, where
-// a server has no certificate. A single word is no host: it may be a key in the wrong place, and
-// looking it up would send it to a name server.
+// The url a line stands for, or why it is none. A bare host is https, on this machine and one's own
+// network http, where a server has no certificate. A single word is no host: it may be a key in the
+// wrong place, and looking it up would send it to a name server.
 std::expected<std::string, std::string> full_url(std::string_view typed) {
     std::string url{typed};
     if (!typed.contains("://")) {
@@ -202,14 +212,16 @@ std::expected<std::string, std::string> full_url(std::string_view typed) {
                                    "API, such as https://router.example.com");
         }
         const auto here = "http://" + url;
-        url = provider::check_endpoint({.base_url = here}) ? here : "https://" + url;
+        url = provider::check_request({.base_url = here}) ? here : "https://" + url;
     }
     if (const auto parsed = net::parse_url(url); !parsed) {
         return std::unexpected(parsed.error().message);
     }
-    if (!provider::check_endpoint({.base_url = url})) {
-        return std::unexpected("http:// would send the key in clear text: use https:// (http:// is "
-                               "for a server on this machine)");
+    if (const auto safe = provider::check_request({.base_url = url}); !safe) {
+        return std::unexpected(std::format("http:// would send the key in clear text (it is for a "
+                                           "server on this machine or, without a key, on your own "
+                                           "network): {}",
+                                           safe.error().fix));
     }
     while (url.ends_with('/')) {
         url.pop_back();
@@ -294,7 +306,9 @@ std::expected<Checked, Error> get_key(const InitIo& io,
                                       AfterNoKey after = AfterNoKey::ask_url) {
     std::string typed; // what `fallback` keeps after a change of the url
     while (true) {
-        if (from == KeyFrom::router && sign_in.find) {
+        // Nowhere that the key it gives may not go: that is as good as a key typed there.
+        if (from == KeyFrom::router && sign_in.find &&
+            provider::check_endpoint({.base_url = provider.url})) {
             if (auto got = sign_in_at(io, list_models, sign_in, provider)) {
                 if (*got) {
                     return std::move(**got);
@@ -914,6 +928,9 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 }
                 cfg.providers.push_back(added->provider);
                 checked.push_back(std::move(*added));
+            } else if ((verb == "d" || verb == "r") && it != cfg.providers.end() && it->from_web) {
+                const auto why = config::web_owns(*it);
+                io.say(std::format("  {}\n  {}", why.message, why.fix));
             } else if (verb == "d" && it != cfg.providers.end()) {
                 forget(checked, it->name);
                 cfg.providers.erase(it);
@@ -1010,6 +1027,10 @@ std::expected<void, Error> init_url(const std::filesystem::path& config_file,
         connect ? target_in(io, *before, *url, connect->profile) : target_of(io, *before, *url);
     if (!target) {
         return std::unexpected(target.error());
+    }
+    if (target->provider.from_web) { // before a sign-in makes a key that nobody uses
+        auto why = config::web_owns(target->provider);
+        return std::unexpected(setup_error(std::move(why.message), std::move(why.fix)));
     }
     auto got = get_key(io,
                        list_models,

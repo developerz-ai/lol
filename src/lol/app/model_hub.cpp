@@ -86,6 +86,27 @@ std::string router_key(std::span<const std::string> refs) {
     return key;
 }
 
+// `ref` by the name that its provider has in `providers`. One of the environment goes without its
+// `env.` too, by the rule of -m (config::resolve). The lists are not read by now, so each of those
+// providers stands there with the one model the ref names; nothing looser than that counts.
+std::string full_name(const std::vector<config::Provider>& providers, std::string ref) {
+    const auto split = split_ref(ref);
+    if (!split || std::ranges::contains(providers, split->provider, &config::Provider::name)) {
+        return ref;
+    }
+    std::vector<config::CatalogProvider> from_env;
+    for (const auto& p : providers) {
+        if (p.profile == config::kEnvProfile) {
+            from_env.push_back({.name = p.name,
+                                .profile = p.profile,
+                                .url = p.url,
+                                .models = {{.id = config::listed_id(split->model)}}});
+        }
+    }
+    const auto found = config::resolve(ref, from_env, config::kEnvProfile);
+    return found && found->ref().ends_with(ref) ? found->ref() : ref;
+}
+
 // `then` checked against `providers`: each a full ref of one, all of one profile; `ref` itself
 // left out.
 std::expected<std::vector<std::string>, provider::Error>
@@ -278,22 +299,25 @@ ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver&
     if (deps_.blocking) {
         deps_.blocking = asio::make_strand(deps_.blocking);
     }
-    auto fallbacks = checked_fallbacks(providers, std::exchange(deps_.fallbacks, {}));
+    auto fallbacks = checked_fallbacks(providers, std::exchange(deps_.fallbacks, {}), left_out_);
     config_ = std::make_shared<const HubConfig>(
         HubConfig{.providers = std::move(providers), .fallbacks = std::move(fallbacks)});
 }
 
 std::map<std::string, std::vector<std::string>, std::less<>>
 ModelHub::checked_fallbacks(const std::vector<config::Provider>& providers,
-                            std::vector<config::Fallback> rows) const {
+                            std::vector<config::Fallback> rows,
+                            std::vector<std::string>& left_out) {
     std::map<std::string, std::vector<std::string>, std::less<>> out;
     for (auto& row : rows) {
+        row.ref = full_name(providers, std::move(row.ref));
+        for (auto& other : row.then) {
+            other = full_name(providers, std::move(other));
+        }
         auto then = check_chain(providers, row.ref, std::move(row.then));
         if (!then) {
             log::warn("[fallback] {}: {}", row.ref, then.error().message);
-            if (deps_.observer != nullptr) {
-                deps_.observer->on_notice("[fallback] left out: " + then.error().message);
-            }
+            left_out.push_back("[fallback] left out: " + then.error().message);
             continue;
         }
         if (then->empty()) {
@@ -327,7 +351,13 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
                            std::vector<config::Fallback> fallbacks) {
     // Checked in full first (a row that does not fit is said before anything changes), then
     // published with the providers in one step: no request sees one without the other.
-    auto chains = checked_fallbacks(providers, std::move(fallbacks));
+    std::vector<std::string> left_out;
+    auto chains = checked_fallbacks(providers, std::move(fallbacks), left_out);
+    for (const auto& row : left_out) {
+        if (deps_.observer != nullptr) {
+            deps_.observer->on_notice(row);
+        }
+    }
     const std::scoped_lock lock(mutex_);
     auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
                                                             .fallbacks = std::move(chains),
@@ -459,6 +489,23 @@ void ModelHub::Relay::on_failover(const provider::Error& error, const provider::
     tell(error, next);
 }
 
+void ModelHub::Relay::on_unreached(const provider::Error& error, const provider::Target& next) {
+    const ModelRef from{.provider = error.provider, .model = error.model};
+    const ModelRef to{.provider = next.provider->name(), .model = next.model};
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!unreached_[from.str()].insert(to.str()).second) {
+            return;
+        }
+    }
+    on_failover(error, next);
+}
+
+void ModelHub::Relay::reached(const ModelRef& ref) {
+    const std::scoped_lock lock(mutex_);
+    unreached_.erase(ref.str());
+}
+
 provider::Error ModelHub::Relay::left_alone(provider::Error silent,
                                             provider::SystemTime until) const {
     silent.message += ", not asked until " + until_text(until, clock_.now());
@@ -473,6 +520,10 @@ void ModelHub::Relay::on_ask_again(const provider::Error& error) {
                                          error.model,
                                          provider::in_brief(error)));
     }
+}
+
+void ModelHub::Relay::on_answer(const provider::Target& target) {
+    hub_.note_answer(target.provider->name());
 }
 
 void ModelHub::Relay::on_skip(const provider::Target& spent,
@@ -978,11 +1029,12 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     for (;;) {
         waits.since = std::exchange(round, deps_.clock.now());
         waits.broke = false;
-        auto reply = co_await ask(*ref, request, sink, waits);
+        // Who waited has a reply as it begins, also one of a fallback while the first is down.
+        provider::FirstOutput heard(sink, [&waiting] { waiting.reset(); });
+        auto reply = co_await ask(*ref, request, heard, waits);
         if (reply) {
-            // A fallback may have answered: the first ref's provider is not known to work then.
+            // A fallback may have answered: it is that one's account that was spent from.
             const auto& answered = reply->provider.empty() ? ref->provider : reply->provider;
-            note_answer(answered);
             if (deps_.on_stale && account_due(answered)) {
                 deps_.on_stale(answered); // in the background: what is left changes as it is spent
             }
@@ -1035,9 +1087,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             gap = std::clamp(left,
                              std::chrono::milliseconds{0},
                              outage_gap(tries++, deps_.roll ? deps_.roll() : roll()));
-        } else if (provider::is_cut_off(error)) {
-            note_answer(error.provider.empty() ? ref->provider : error.provider);
-            waiting.reset();
+        } else if (provider::is_cut_off(error)) { // it had begun: nobody waits any more
             tries = 0;
             if (cuts == kCutGaps.size()) {
                 error.message = std::format(
@@ -1422,8 +1472,10 @@ ModelHub::ask(const ModelRef& ref,
     auto route = std::move(*r);
     // The first ref could not even be reached: that is a switch the user should see too, once.
     const bool of_no_use = missed && route->router->is_no_help(route->router->targets().front());
-    if (missed && !of_no_use) {
-        relay_.on_failover(*missed, route->router->targets().front());
+    if (!missed) {
+        relay_.reached(ref);
+    } else if (!of_no_use) {
+        relay_.on_unreached(*missed, route->router->targets().front());
     }
     std::vector<config::Provider> renewed;
     const provider::NewKey new_key = [&](const provider::Target& target,

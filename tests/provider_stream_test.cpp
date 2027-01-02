@@ -170,6 +170,84 @@ TEST_CASE("stream: a malformed event fails the turn instead of being skipped",
     CHECK(r.error().message == "malformed stream event");
 }
 
+namespace {
+
+// A recorded reply with one of its events broken on the way: the first one that holds `in`.
+std::string broken(std::string_view recorded, std::string_view in) {
+    auto body = fixture(recorded).body;
+    const auto at = body.find(in);
+    REQUIRE(at != std::string::npos);
+    const auto data = body.rfind("data: ", at);
+    const auto end = body.find('\n', at);
+    body.replace(data, end - data, "data: {\"id\":\"c1\",\"cho");
+    return body;
+}
+
+struct Dialected {
+    Dialect dialect;
+    std::string_view recorded;
+    std::string_view in_the_middle; // behind some text
+};
+
+constexpr std::array<Dialected, 3> kDialected{
+    {{Dialect::anthropic, "anthropic/text.sse", "\"content_block_stop\""},
+     {Dialect::openai_chat, "openrouter/text.sse", "finish_reason\":\"stop"},
+     {Dialect::openai_responses, "openai/text.sse", "\"response.output_text.done\""}}};
+
+std::expected<Message, Error> reply_to(Dialect dialect, std::string body, RecordingSink& sink) {
+    FakeTransport transport;
+    transport.push(response(200, std::move(body), {{"content-type", "text/event-stream"}}));
+    auto at = chat_endpoint();
+    at.dialect = dialect;
+    Provider p(at, {.transport = transport});
+    return run(p.stream(hello(), sink));
+}
+
+} // namespace
+
+TEST_CASE("stream: an event that is broken in the middle of a reply is a reply cut off",
+          "[provider][stream]") {
+    // Failure first: one broken line of a proxy ended a whole run, "malformed stream event", where
+    // a dropped connection at the same place is asked again.
+    for (const auto& [dialect, recorded, middle] : kDialected) {
+        CAPTURE(to_string(dialect));
+        RecordingSink sink;
+        const auto r = reply_to(dialect, broken(recorded, middle), sink);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(is_cut_off(r.error())); // asked again, a few times at most
+        CHECK_FALSE(is_retryable(r.error()));
+        CHECK(r.error().message == "malformed stream event");
+        CHECK(r.error().at_most.out > 0); // billed like any reply that was lost
+        CHECK(
+            std::ranges::any_of(sink.lines, [](const auto& l) { return l.starts_with("text:"); }));
+    }
+}
+
+TEST_CASE("stream: an event that is broken behind the end of a reply costs nothing of it",
+          "[provider][stream]") {
+    // In Chat's format alone something follows the end: the usage.
+    RecordingSink sink;
+    const auto r = reply_to(Dialect::openai_chat, broken("openrouter/text.sse", "\"usage\""), sink);
+    REQUIRE(r.has_value());
+    CHECK(r->stop == StopReason::end_turn);
+    CHECK(std::ranges::none_of(sink.lines, [](const auto& l) { return l.starts_with("error:"); }));
+}
+
+TEST_CASE("stream: a server that sends nothing but garbage gets no second try",
+          "[provider][stream]") {
+    for (const auto& each : kDialected) {
+        CAPTURE(to_string(each.dialect));
+        RecordingSink sink;
+        const auto r =
+            reply_to(each.dialect, "data: <html>\n\ndata: busy\n\ndata: later\n\n", sink);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(is_cut_off(r.error()));
+        CHECK_FALSE(is_retryable(r.error()));
+        CHECK(describe(r.error()).contains("malformed stream event"));
+        CHECK(describe(r.error()).contains("<html>")); // in its own words
+    }
+}
+
 TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and is cached",
           "[provider][stream]") {
     FakeTransport transport;
@@ -491,6 +569,24 @@ TEST_CASE("stream: a key is never sent over plain http to a remote host", "[prov
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().kind == ErrorKind::config);
     CHECK(transport.requests.empty());
+}
+
+TEST_CASE("stream: a server without a key on one's own network is asked in clear text",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("openrouter/text.sse");
+    auto at = chat_endpoint("http://192.168.1.20:11434/v1");
+    at.key.clear();
+    Provider p(at, {.transport = transport});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(hello(), sink)).has_value());
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].url == "http://192.168.1.20:11434/v1/chat/completions");
+    CHECK_FALSE(lol::net::find_header(transport.requests[0].headers, "authorization"));
+
+    p.set_key("k"); // it has one from now on
+    REQUIRE_FALSE(run(p.stream(hello(), sink)).has_value());
+    CHECK(transport.requests.size() == 1);
 }
 
 TEST_CASE("stream: a turn that outgrows its byte budget is stopped", "[provider][stream][slow]") {

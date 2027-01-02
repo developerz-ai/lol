@@ -45,9 +45,19 @@ $ git worktree list
 /home/me/shop                                  77f806e [main]
 /home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
-It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. Both can take minutes in a large project, so lol says what it is at. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session.
+It copies your ignored `.env` files there and runs your project's [setup command](#the-setup-command), if it finds one. Both can take minutes in a large project, so lol says what it is at. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session.
 
-**You need not clean up.** Once its pull request is merged (or after two weeks, if nobody ever committed anything in it) and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`, and empties that a day later:
+### The setup command
+A new worktree has what git has, without your installed packages. lol runs one command there, the first that your `CLAUDE.md` names as the setup, or else your `AGENTS.md`. It has to be written in one of these ways:
+
+- a list line that begins with "Setup:", "Setup command:", "Setup script:", "Bootstrap:" or "Install dependencies:", with one command in backticks: ``- Setup: `npm ci` ``;
+- a line in a code block under a heading with "commands", "setup" or "install" in it: a program called `setup` or `bootstrap` (`bin/setup`, `make setup`, `npm run setup`), or any command whose comment begins with "setup", "install" or "bootstrap": `npm ci  # install`;
+- the only line in the first code block under the heading "Setup".
+
+A block is read when it has no language, or `sh`, `bash`, `shell` or `zsh`; not one of `json` or `console`. The line runs in the shell the block names, and with a `[[` in `bash`; in `sh` when that is not installed. A line that is no plain command is not run: one with a prompt before it (`$ npm ci`), with a `<name>` or `[--option]` to fill in, or that only names a file. In the first and the last way one with a `$` is not run either. When lol finds none, it says so as it makes the worktree, and the agent has to find out by itself.
+
+### Cleaning up
+**You need not do it.** Once its pull request is merged (or after two weeks, if nobody ever committed anything in it) and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`, and empties that a day later:
 - What git has, and what the build makes again, goes. A file that is found nowhere else stays in the trash, and the [log](trouble.md#the-log) names it. The branch is never deleted.
 - What your tools make again goes with it: builds of CMake and Cargo, the `node_modules/` of npm, pnpm 10, yarn from 3 on and Bun, a Python virtual environment, caches. Bun needs its `bun.lock` in the commit, its global cache still there and the hoisted layout (workspaces get another one, unless `linker = "hoisted"` is under `[install]` in `bunfig.toml`). A virtual environment needs the exact version of each package in the commit, in `uv.lock` or `requirements.txt` beside it, and one at the same path in your main checkout.
 - A worktree with an ignored file that lol cannot tell from one of yours (a note, a patched package, an `export` in `bin/activate`, `dist/`) stays where it is, and the log says which file keeps it. When you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`.

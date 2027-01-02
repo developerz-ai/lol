@@ -98,13 +98,26 @@ url = "http://localhost:11434/v1"
 ```
 No key. Pick a model that can call tools, and give the server a context window big enough for agent work (Ollama's default is small; raise it on the server, e.g. `OLLAMA_CONTEXT_LENGTH`).
 
+### On another machine
+Without a key, plain `http://` works on your own network:
+```toml
+[ollama]
+url = "http://192.168.1.20:11434/v1"   # or http://nas.local:11434/v1
+```
+From inside a container, the machine it runs on is `http://host.docker.internal:11434/v1` (on Linux, start the container with `--add-host=host.docker.internal:host-gateway`). By default Ollama listens on its own machine only: start it with `OLLAMA_HOST=0.0.0.0`.
+
+Your own network means a private address (`10.…`, `172.16.…` to `172.31.…`, `192.168.…`), `host.docker.internal` or a name that ends in `.local`. Anybody on that network can read along. With a key, or to any other host, lol refuses plain `http://`. Use `https://`, or a tunnel, and then the URL with `localhost`:
+```bash
+ssh -N -L 11434:localhost:11434 192.168.1.20
+```
+
 ## vLLM
 ```toml
 [vllm]
 url = "http://localhost:8000/v1"
 key = "$VLLM_API_KEY"   # only if the server was started with --api-key
 ```
-Start the server with tool calling on (`vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`), or the model can't use lol's tools. On `localhost` lol starts from the settings local servers need; on another host it learns them from the first request the server refuses.
+Start the server with tool calling on (`vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`), or the model can't use lol's tools. On `localhost` lol starts from the settings local servers need; on another host it learns them from the first request the server refuses. [On another machine](#on-another-machine), a server with `--api-key` needs `https://` or a tunnel.
 
 ## Several providers at once
 Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key unless you name one of its models ([switch between them, or mix](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).

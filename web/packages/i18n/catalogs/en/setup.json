@@ -29,6 +29,7 @@
     "readyPlain": "Ready",
     "remove": "Take it off the list",
     "stranger": "This server shows another identity than before. Did you reinstall it?",
+    "strangerAgain": "Show the question again",
     "strangerNo": "No",
     "strangerSure": "The relay signs in to it with your key and gives it your provider keys. Only do this if you reinstalled it yourself.",
     "strangerWords": "If not, something may stand between the relay and your server: do not go on.",
@@ -42,6 +43,7 @@
   "intro": "Three things, then lol works on your servers. You can close this page at any point and go on later.",
   "join": {
     "button": "Join",
+    "joined": "You are on {name} now.",
     "known": "You are on this relay already.",
     "password": "Password of the relay",
     "passwordHint": "It is the last part of the link the relay printed.",
@@ -161,6 +163,7 @@
   },
   "server": {
     "addMany": "Add {count} servers",
+    "added": "Added: {names}",
     "another": "Add another server",
     "byBrought": "My key is there",
     "byBroughtWords": "Servers that know your key need nothing more. On any other, run this first.",

@@ -18,6 +18,12 @@ test('the face is the same on a dark ground and on a light one', () => {
   expect(ON_DARK.bars).not.toBe(ON_LIGHT.bars);
 });
 
+test('the icon is black and yellow, and nothing else', () => {
+  const svg = tile({ ground: INK, colours: ON_DARK, mouth: MOUTH });
+  expect(new Set(svg.match(/#[0-9a-f]{3,8}/gi))).toEqual(new Set([INK, SMILE]));
+  expect(tile(TAB).match(/#[0-9a-f]{3,8}/gi)).toEqual(svg.match(/#[0-9a-f]{3,8}/gi));
+});
+
 test('in a tab every edge of the mark is a whole pixel', () => {
   const svg = tile(TAB);
   expect(svg).toContain('translate(1 2)"');

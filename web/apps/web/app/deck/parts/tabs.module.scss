@@ -33,7 +33,7 @@
   color: t.role('fg-muted');
   cursor: pointer;
 
-  &:hover {
+  @include t.hover {
     background: t.role('fg', 0.11);
     color: t.role('fg-strong');
   }
@@ -69,7 +69,7 @@
     block-size: t.stroke(thick);
   }
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 
@@ -84,5 +84,7 @@
 
   @media (pointer: coarse) {
     min-block-size: t.touch(target);
+    // A shell at home is called `~`, and beside it stands its cross.
+    min-inline-size: t.touch(target);
   }
 }

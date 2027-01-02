@@ -20,6 +20,9 @@ struct Provider {
     std::string key; // the key spec: a literal, "$ENV_VAR" or "!command"; resolve with KeyResolver
     // At openrouter.ai: which of a model's hosts it is asked to prefer, as sort_at() reads it.
     std::string sort{};
+    // It stands between the marks of lol on the web, whose relay writes it anew with every change
+    // on its page: save() leaves it alone.
+    bool from_web = false;
 
     friend bool operator==(const Provider&, const Provider&) = default;
 };
@@ -59,12 +62,18 @@ inline constexpr std::string_view kEnvProfile = "env";
 [[nodiscard]] std::expected<Config, Error> load(const std::filesystem::path& file);
 
 // Writes the config atomically (temp file + rename), mode 0600, creating the parent dir 0700.
-// A `file` that is a symlink (a dotfiles repo) stays one: the file it names is written. The text
-// is rebuilt from the config, so the old file is kept beside it as <name>.bak (0600) first.
-// Providers are written in vector order. A config that would not load back as written (a provider
-// named like a profile) is refused before the file is touched.
+// A `file` that is a symlink (a dotfiles repo) stays one: the file it names is written, and the old
+// one kept beside it as <name>.bak (0600). Only what differs from the file is changed in it: its
+// comments and the lines of lol on the web stay. New providers come last; for another order, or a
+// table written in a way that cannot be changed in place, it is written anew, with those lines and
+// the comments that have a line of their own. Refused before the file is touched: a config that
+// would not load back as written (a provider named like a profile), and one that changes or drops
+// a provider that is from_web (see web_owns).
 [[nodiscard]] std::expected<void, Error> save(const std::filesystem::path& file,
                                               const Config& config);
+
+// Why a provider of lol on the web is not changed here, and what helps.
+[[nodiscard]] Error web_owns(const Provider& provider);
 
 // ~/.lol (from $HOME), and ~/.lol/config.toml.
 [[nodiscard]] std::expected<std::filesystem::path, Error> lol_home(const EnvLookup& env);

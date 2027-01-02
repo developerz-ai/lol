@@ -33,6 +33,7 @@ public:
             const std::scoped_lock lock(screen_.mutex_);
             screen_.form_.emplace(std::move(picks));
             screen_.begun_ = screen_.typing_;
+            screen_.seen_ = false;
             screen_.waits_ = waits;
             screen_.wait_again_locked();
         }
@@ -115,7 +116,7 @@ bool PicksScreen::key(ui::PicksKey key) {
 bool PicksScreen::answer(const std::string& line, bool elsewhere) {
     {
         const std::scoped_lock lock(mutex_);
-        if (!form_ || (!elsewhere && std::exchange(begun_, false))) {
+        if (!form_ || (!elsewhere && (std::exchange(begun_, false) || !seen_))) {
             return false;
         }
         form_->answer(line);
@@ -165,7 +166,8 @@ std::optional<PicksScreen::Open> PicksScreen::open() const {
     return out;
 }
 
-std::vector<std::string> PicksScreen::render(std::size_t width, const ui::Style& style) const {
+std::vector<std::string>
+PicksScreen::render(std::size_t width, std::size_t rows, const ui::Style& style) {
     const std::scoped_lock lock(mutex_);
     if (!form_) {
         return {};
@@ -173,7 +175,9 @@ std::vector<std::string> PicksScreen::render(std::size_t width, const ui::Style&
     const auto left = until_.transform([](auto until) {
         return std::chrono::ceil<std::chrono::seconds>(until - std::chrono::steady_clock::now());
     });
-    return form_->render(width, left, style);
+    auto shown = form_->render(width, rows, left, style);
+    seen_ = !shown.empty();
+    return shown;
 }
 
 } // namespace lol::app

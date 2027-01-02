@@ -29,7 +29,7 @@
     block-size: t.rem(15px);
   }
 
-  &:hover {
+  @include t.hover {
     color: t.role('fg-strong');
   }
 

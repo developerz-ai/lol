@@ -1,6 +1,8 @@
 @use '../../../../shared/tokens' as t;
 
 .file {
+  // What fits over the text depends on how wide somebody has made the side, and not on the window.
+  container-type: inline-size;
   min-inline-size: 0;
   min-block-size: 0;
   display: flex;
@@ -18,7 +20,7 @@
   padding-inline: t.space(3);
 
   // Three ways to look at it, and what to do with it, are more than fit beside a name there.
-  @include t.respond-down(sm) {
+  @container (inline-size < #{t.rem(640px)}) {
     flex-wrap: wrap;
     padding-block: t.space(1);
   }
@@ -44,10 +46,11 @@
   flex: 0 1000 auto;
   min-inline-size: 0;
   display: flex;
+  overflow: hidden;
   color: t.role('fg-muted');
 
   // Beside its actions there is no room for it.
-  @include t.respond-down(sm) {
+  @container (inline-size < #{t.rem(480px)}) {
     display: none;
   }
 }

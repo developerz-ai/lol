@@ -133,6 +133,29 @@ TEST_CASE("glob: brace groups match lazily, never multiplied out up front", "[ag
     CHECK(glob_match("{unbalanced", "{unbalanced"));
 }
 
+// Found by the fuzzer: with a `**` between them each alternative settled the rest of the pattern
+// anew, from each place in the path, so these 12 groups took longer than anybody waits.
+TEST_CASE("glob: what lies behind a brace group is settled once for its alternatives",
+          "[agent][glob]") {
+    std::string pattern;
+    for (int i = 0; i < 12; ++i) {
+        pattern += "**{,,b}";
+    }
+    CHECK_FALSE(lol::agent::glob_match_anchored(pattern + "x", std::string(60, 'a')));
+    CHECK(lol::agent::glob_match_anchored(pattern + "x", std::string(60, 'a') + "x"));
+}
+
+TEST_CASE("glob: what begins in an alternative can end behind its group", "[agent][glob]") {
+    using lol::agent::glob_match_anchored;
+    CHECK_FALSE(glob_match_anchored("{a,b}*", "x/y"));
+    CHECK(glob_match_anchored("{*,b}*", "x/y")); // a `**`
+    CHECK(glob_match_anchored("{a,**}/b", "x/y/b"));
+    CHECK(glob_match_anchored("{[a,b}c]", "c")); // the class `[ac]`
+    CHECK(glob_match_anchored("x{/,y}", "x/a")); // a directory owns what is below it
+    CHECK(glob_match_anchored("{{a,b},c}/{d,{e,f}}", "b/f"));
+    CHECK_FALSE(glob_match_anchored("{{a,b},c}/{d,{e,f}}", "b/c"));
+}
+
 TEST_CASE("glob: anchored matching has no basename rule", "[agent][glob]") {
     using lol::agent::glob_match_anchored;
     CHECK(glob_match_anchored("README.md", "README.md"));

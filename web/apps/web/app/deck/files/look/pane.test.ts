@@ -305,10 +305,27 @@ const panes = (it: Driver): void => {
     await it.until(() => it.button('Edit') !== undefined);
     await it.press('Edit');
     await it.type('dialog textarea', 'mine');
+    await it.type('dialog textarea', 'mine, für dich');
     await it.press('Rendered');
     await it.until(isDrawn('README.md'));
-    // What is rendered is the file of the server, so that is said there, too.
     expect(it.text('dialog [data-file] header')).toContain('Not saved');
+    // It is rendered as it was typed, and what it shows beside that is the server's.
+    const asked = it.asked('files.bytes').length;
+    const all = new TextEncoder().encode('mine, für dich');
+    const part = (at: number, length: number): string =>
+      btoa(String.fromCharCode(...all.subarray(at, at + length)));
+    for (const [at, length] of [
+      [0, 100],
+      [6, 3],
+    ] as const) {
+      expect(await shown?.read(`${DIR}/README.md`, { at, length })).toMatchObject({
+        ...{ bytes: part(at, length), size: all.length },
+      });
+    }
+    expect(it.asked('files.bytes')).toHaveLength(asked);
+    expect(await shown?.read(`${DIR}/photo.png`, { at: 0, length: 1 })).toMatchObject({
+      bytes: btoa('0+1'),
+    });
     await it.press('main.ts');
     await it.until(() => code() !== '');
     expect(it.text('dialog [data-file] header')).not.toContain('Not saved');

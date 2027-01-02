@@ -15,7 +15,7 @@ import {
   markShapes,
   ON_DARK,
   ON_LIGHT,
-  PAPER,
+  SMILE,
   scaled,
   TAB,
   tile,
@@ -73,11 +73,11 @@ const shapeOnly = (): string =>
     ...icon,
     ground: 'none',
     place: scaled(MASKED),
-    colours: { ...ON_DARK, face: PAPER, mouth: INK },
   })
     .replace('<g transform', '<mask id="m"><g transform')
-    .replace('</svg>', `</mask><rect width="16" height="16" fill="${PAPER}" mask="url(#m)"/></svg>`)
-    .replaceAll(`fill="${INK}"`, 'fill="#000"');
+    .replace('</svg>', `</mask><rect width="16" height="16" fill="#fff" mask="url(#m)"/></svg>`)
+    .replaceAll(`fill="${INK}"`, 'fill="#000"')
+    .replaceAll(`fill="${SMILE}"`, 'fill="#fff"');
 
 export const icons = (): readonly Drawing[] => [
   // Cut by iOS, so it goes to the edge: the framework makes the apple-touch-icons from it.

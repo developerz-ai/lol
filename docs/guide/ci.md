@@ -96,7 +96,7 @@ The action checks your repository out by itself. When your project needs more th
 | `cost` | what the run cost in USD; empty when the price is unknown |
 | `log` | a file with [every event of the run](scripts.md#json), there until the job ends |
 
-What lol reads from the environment on your machine, it reads from `env:` here: the provider's key ([any of the four variables](start.md#give-it-a-key)) and `GH_TOKEN`. For a router or another URL, write `~/.lol/config.toml` in a step before ([Providers](providers.md)).
+What lol reads from the environment on your machine, it reads from `env:` here: the provider's key ([any of the four variables](start.md#give-it-a-key)) and `GH_TOKEN`. A gateway that speaks Anthropic's or OpenAI's API needs its address as well: `ANTHROPIC_BASE_URL` beside `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_BASE_URL` beside `OPENAI_API_KEY`. For more than that, write `~/.lol/config.toml` in a step before ([Providers](providers.md)).
 
 ## Which token
 Without `GH_TOKEN`, lol works with the job's own token and the `permissions` you gave it. GitHub then holds back the checks of the pull requests it opens until a person approves them, so lol cannot see them pass and merges nothing.

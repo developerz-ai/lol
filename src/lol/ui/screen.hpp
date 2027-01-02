@@ -199,6 +199,8 @@ public:
     // Frame rows that fit under the live area's other parts right now (a picker sizes its list
     // to this so the selected row is never clipped).
     [[nodiscard]] std::size_t frame_room() const;
+    // The same for the rows of a question: all it has where lines come one under the other.
+    [[nodiscard]] std::size_t held_room() const;
 
 private:
     // How much of the requested preview, prompt block and frame fits the terminal; the requested

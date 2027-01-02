@@ -7,6 +7,8 @@
 #include "lol/config/env.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/index_git.hpp"
+#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -152,6 +154,22 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
     return true;
 }
 
+std::optional<std::string> let_git_in(const fs::path& root, const RunCommand& run, uid_t me) {
+    const auto of_another = [me](const fs::path& path) {
+        struct stat st{};
+        return ::stat(path.c_str(), &st) == 0 && st.st_uid != me;
+    };
+    if (!of_another(root) && !of_another(root / ".git")) {
+        return std::nullopt;
+    }
+    const auto asked = git(run, root, {"rev-parse", "--git-dir"});
+    if (!asked) { // the probe of the first request says it of the same git
+        log::warn("git in {}: {}", root.string(), asked.error().message);
+        return std::nullopt;
+    }
+    return tools::gitq::safe_directory_command(asked->err.shown());
+}
+
 namespace {
 
 // Makes `name` ignored in the worktree `tree` before a secret is copied there: a `.env`
@@ -241,6 +259,149 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
     return copied;
 }
 
+// The opening or closing line of a block of code. nullopt for any other line, also for code within
+// one that has three marks: "```npm ci```".
+struct Fence {
+    std::string_view marks; // ``` or ~~~, or more of them
+    std::string_view tag;   // the language, and what else stands there
+};
+
+std::optional<Fence> fence(std::string_view line) {
+    const auto marks = line.substr(0, line.find_first_not_of(line.substr(0, 1)));
+    const auto tag = trim(line.substr(marks.size()));
+    if (marks.size() < 3 || (marks.front() != '`' && marks.front() != '~') ||
+        (marks.front() == '`' && tag.contains('`'))) {
+        return std::nullopt;
+    }
+    return Fence{.marks = marks, .tag = tag};
+}
+
+// Who runs the lines of a block with this tag. Empty: nobody, as they are no commands (`json`) or
+// not commands alone (`console` has prompts and output).
+std::string_view shell_of(std::string_view tag) {
+    const auto name = lower(tag.substr(0, tag.find(' ')));
+    if (name == "bash") {
+        return "bash";
+    }
+    if (name == "zsh") {
+        return "zsh";
+    }
+    return name.empty() || name == "sh" || name == "shell" ? "sh" : "";
+}
+
+// `line` up to its comment, with an `x` for all that a shell takes as it stands: what is in quotes,
+// they themselves, and what is behind a backslash. nullopt: it goes on in the next line.
+std::optional<std::string> without_quoted(std::string_view line) {
+    std::string out{line};
+    char quote = '\0';
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const bool escapes = c == '\\' && quote != '\'';
+        if (escapes && i + 1 == out.size()) {
+            return std::nullopt;
+        }
+        if (quote == '\0' && !escapes && c != '"' && c != '\'') {
+            if (line.substr(i).starts_with(" #")) {
+                out.resize(i);
+            }
+            continue;
+        }
+        out[i] = 'x';
+        if (escapes) {
+            out[++i] = 'x';
+        } else if (quote == '\0') {
+            quote = c;
+        } else if (c == quote) {
+            quote = '\0';
+        }
+    }
+    return quote == '\0' ? std::optional{std::move(out)} : std::nullopt;
+}
+
+// Whether `command`, which has no comment any more, looks like a line for a shell. What does not,
+// fails there, and then `lol -w` does not open: what a block without a tag may hold as well (a
+// config file's `{`, `port: 80` and `port = 80`, a prompt's `$ ` and `me@host:~% `), how a program
+// is used (`<dir>`, `[--all]`), a file's name (`docs/setup.md`, `scripts/`), an agent's own command
+// (`/setup`), and one that goes on in the next line.
+bool is_command(std::string_view command) {
+    const auto bare = without_quoted(command);
+    if (!bare) {
+        return false;
+    }
+    if (bare->starts_with("[ ") || bare->starts_with("[[ ")) { // a test, and what depends on it
+        return bare->contains("] && ") || bare->contains("] || ");
+    }
+    const auto length = std::min(bare->find_first_of(" \t"), bare->size());
+    const auto rest = trim(std::string_view{*bare}.substr(length));
+    std::string first{command.substr(0, length)};
+    const auto quotes = std::erase_if(first, [](char c) { return c == '"' || c == '\''; });
+    if (first.empty() || first == "$" ||
+        (quotes > 0 && !first.contains('/') && !first.contains('=')) ||
+        (std::isalpha(static_cast<unsigned char>(first.front())) == 0 &&
+         !std::string_view{"./~_$("}.contains(first.front())) ||
+        std::string_view{":,$%>#"}.contains(first.back()) || rest.starts_with('=')) {
+        return false;
+    }
+    // Not a redirect (`<(`, `< seed.sql`), nor a test (`[ -f x ]`).
+    const auto angle = bare->substr(std::min(bare->find('<'), bare->size()));
+    if (angle.size() > 1 && std::isalpha(static_cast<unsigned char>(angle[1])) != 0 &&
+        angle.contains('>')) {
+        return false;
+    }
+    for (auto at = bare->find(" ["); at != std::string::npos; at = bare->find(" [", at + 1)) {
+        const auto square = std::string_view{*bare}.substr(at);
+        if (!square.starts_with(" [ ") && !square.starts_with(" [[ ")) {
+            return false;
+        }
+    }
+    if (first.starts_with('/') && first.rfind('/') == 0) {
+        return false;
+    }
+    if (!rest.empty()) {
+        return true;
+    }
+    const fs::path file{first};
+    const auto ending = file.extension();
+    return !first.contains('=') && file.has_filename() &&
+           !file.filename().native().starts_with('.') &&
+           (ending.empty() || ending == ".sh" || ending == ".bash" || first.starts_with("./"));
+}
+
+// Where only a word beside it says that `command` is the setup: one with a variable, or that clones
+// the project, is an example for a person.
+bool can_run(std::string_view command) {
+    return is_command(command) && !command.contains('$') && !command.starts_with("git clone");
+}
+
+// The command of a list line such as "- **Setup**: `npm ci` (once)"; empty when it is none. With a
+// second pair of backticks it is a sentence. "Install" alone is mostly the program itself, and
+// "Setup files" are no command.
+std::string_view listed_setup(std::string_view line) {
+    const auto colon = line.find(':');
+    const auto open = line.find('`');
+    const auto close = open == std::string_view::npos ? open : line.find('`', open + 1);
+    if (!(line.starts_with("- ") || line.starts_with("* ")) || close == std::string_view::npos ||
+        colon > open || line.find('`', close + 1) != std::string_view::npos ||
+        line.substr(colon + 1, open - colon - 1).find_first_not_of(" *_") !=
+            std::string_view::npos) {
+        return {};
+    }
+    auto label = line.substr(2, colon - 2);
+    label.remove_prefix(std::min(label.find_first_not_of(" *_"), label.size()));
+    label = label.substr(0, label.find_last_not_of(" *_") + 1);
+    const auto said = lower(label);
+    const bool names_it = said == "setup" || said == "setup command" || said == "setup script" ||
+                          said == "bootstrap" || said.starts_with("install dep");
+    const auto command = trim(line.substr(open + 1, close - open - 1));
+    return names_it && can_run(command) ? command : std::string_view{};
+}
+
+SetupCommand found_setup(std::string_view line, std::string_view shell) {
+    // `[[` is none of sh's, whatever the block says.
+    const bool needs_bash = shell == "sh" && without_quoted(line).value_or("").contains("[[ ");
+    return {.line = std::string{line}, .shell = std::string{needs_bash ? "bash" : shell}};
+}
+
 bool is_setup_line(std::string_view command, std::string_view comment) {
     const auto cmd = lower(command);
     const auto first = cmd.substr(0, cmd.find(' '));
@@ -300,33 +461,57 @@ std::expected<void, Error> check_worktree_name(std::string_view name,
     return {};
 }
 
-std::optional<SetupCommand> setup_command(std::string_view claude_md) {
-    bool bash = false;
-    bool in_commands = false;
-    bool in_fence = false;
-    std::istringstream lines{std::string{claude_md}};
+std::optional<SetupCommand> setup_command(std::string_view rules) {
+    std::string heading;
+    bool had_block = false; // of commands, under this heading
+    std::string open;       // the marks that opened the block this line is in
+    std::string shell;      // who runs its lines
+    std::size_t commands = 0;
+    std::string last; // of them, when can_run()
+    std::istringstream lines{std::string{rules}};
     for (std::string raw; std::getline(lines, raw);) {
         const auto line = trim(raw);
-        if (line.starts_with("```")) {
-            in_fence = !in_fence;
-            bash = lower(trim(line.substr(3))).starts_with("bash");
+        const auto marks = fence(line);
+        if (marks && open.empty()) {
+            open = marks->marks;
+            shell = shell_of(marks->tag);
+            commands = 0;
             continue;
         }
-        if (!in_fence && line.starts_with('#')) {
-            in_commands = lower(line).contains("command");
+        if (marks && marks->tag.empty() && marks->marks.starts_with(open)) {
+            // A later block holds what the first one's commands print, or another step.
+            if (heading == "setup" && !had_block && commands == 1 && !last.empty()) {
+                return found_setup(last, shell);
+            }
+            had_block = had_block || !shell.empty();
+            open.clear();
             continue;
         }
-        if (!in_commands || !in_fence || line.empty() || line.starts_with('#')) {
+        if (open.empty()) {
+            if (line.starts_with('#')) {
+                heading =
+                    lower(trim(line.substr(std::min(line.find_first_not_of('#'), line.size()))));
+                had_block = false;
+            } else if (const auto command = listed_setup(line); !command.empty()) {
+                return found_setup(command, "sh");
+            }
             continue;
         }
-        const auto hash = line.find(" #");
-        const auto command = trim(line.substr(0, hash));
-        const auto comment =
-            hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
-        if (!command.empty() && is_setup_line(command, comment)) {
+        if (shell.empty() || line.empty() || line.starts_with('#') ||
+            (!heading.contains("command") && !heading.contains("setup") &&
+             !heading.contains("install"))) {
+            continue;
+        }
+        const auto bare = without_quoted(line);
+        const auto end = bare ? bare->size() : line.size();
+        const auto command = trim(line.substr(0, end));
+        const auto comment = line.substr(std::min(end + 2, line.size()));
+        if (is_command(command) && is_setup_line(command, comment)) {
             // As written: the shell reads its quotes and its comment itself.
-            return SetupCommand{.line = std::string{line}, .shell = bash ? "bash" : "sh"};
+            return found_setup(line, shell);
         }
+        ++commands;
+        last = can_run(command) ? line : std::string_view{};
     }
     return std::nullopt;
 }
@@ -1035,15 +1220,19 @@ std::expected<Prepared, Error> prepare_worktree(const fs::path& start,
     if (fs::exists(*git_dir / kSetupDone)) {
         return out;
     }
-    const auto claude_md = out.wt.path / "CLAUDE.md";
-    if (!fs::exists(claude_md)) {
-        return out;
+    for (const auto* rules : {"CLAUDE.md", "AGENTS.md"}) {
+        if (out.setup || !fs::exists(out.wt.path / rules)) {
+            continue;
+        }
+        const auto text = read_file(out.wt.path / rules);
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        out.setup = setup_command(*text);
+        if (out.setup && tools::find_program(out.setup->shell).empty()) {
+            out.setup->shell = "sh"; // most lines are the same for it
+        }
     }
-    auto text = read_file(claude_md);
-    if (!text) {
-        return std::unexpected(text.error());
-    }
-    out.setup = setup_command(*text);
     if (out.setup) {
         out.wt.setup = out.setup->line;
         out.shared = !out.wt.created;

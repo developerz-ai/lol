@@ -48,6 +48,7 @@ constexpr std::array kShapes{
     "gate check: baseline: {e}"sv,
     "gate check: git: {e}"sv,
     "gate check: git diff: {e}"sv,
+    "git in {}: {e}"sv,
     "guard: {e}"sv,
     "heavy commands run without a slot: {e}"sv,
     "info/exclude: {e}"sv,

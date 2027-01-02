@@ -73,7 +73,7 @@ export function KeyBar(props: KeyBarProps): JSX.Element {
     return `${styles.word} ${props.sticky === 'once' ? styles.once : styles.locked}`;
   };
   return (
-    <div class={styles.bar} role="toolbar" aria-label={t('deck.keys.title')}>
+    <div class={styles.bar} data-edge-bar role="toolbar" aria-label={t('deck.keys.title')}>
       <Key label={t('term.keys.esc')} class={styles.word} onPress={() => props.onKey('esc')}>
         {t('term.keys.esc')}
       </Key>

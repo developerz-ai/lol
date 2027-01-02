@@ -1008,7 +1008,8 @@ TEST_CASE("app: init takes only a url a key may go to", "[app][init]") {
     CHECK(saved_url("127.0.0.1:8080") == "http://127.0.0.1:8080");
     CHECK(saved_url("https://localhost:8443") == "https://localhost:8443");
     CHECK(saved_url("http://llm.example").contains("clear text"));
-    CHECK(saved_url("http://192.168.1.7:8080").contains("clear text")); // as everywhere in lol
+    CHECK(saved_url("http://192.168.1.7.example:8080").contains("clear text"));
+    CHECK(saved_url("http://192.168.1.7:8080").starts_with("refused: ")); // with this key
     CHECK(saved_url("ftp://llm.example").contains("only http and https"));
     CHECK(saved_url("llm.example/\x1b[2J").starts_with("refused: "));
     // A word is no host: a key typed in its place must not reach a name server.
@@ -1395,4 +1396,73 @@ TEST_CASE("app: Ctrl-C at the hidden key prompt gives the terminal its echo back
     termios after{};
     REQUIRE(::tcgetattr(child.terminal(), &after) == 0);
     CHECK((after.c_lflag & ECHO) != 0);
+}
+
+TEST_CASE("app: init takes a server on one's own network without a key, never with one",
+          "[app][init]") {
+    ByUrl r;
+    std::vector<std::string> asked; // the keys that went out
+    r.list =
+        [&](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
+        asked.push_back(p.key);
+        return std::vector<std::string>{"glm-5.4"};
+    };
+    r.router.keys = {"good-key"}; // that it would give in clear text
+    SECTION("Enter is none; a bare address is http, as it has no certificate") {
+        r.user.answers = {"lab", "", ""};
+        REQUIRE(r.init("192.168.1.20:11434/v1").has_value());
+        CHECK(r.saved() == std::vector{provider("lab", "http://192.168.1.20:11434/v1", "")});
+        CHECK(asked == std::vector<std::string>{""});
+    }
+    SECTION("a key, or a variable with one, is refused before it goes out") {
+        r.user.answers = {"lab", "good-key", "", "$KEY", "", "-", ""};
+        REQUIRE(r.init("http://host.docker.internal:11434/v1").has_value());
+        CHECK(r.user.heard("the key is never sent in clear text"));
+        CHECK(r.user.heard("ssh -L 11434:localhost:11434 host.docker.internal"));
+        CHECK(asked == std::vector<std::string>{""});
+        CHECK(r.saved().at(0).key.empty());
+    }
+    CHECK(r.router.asked.empty()); // no sign-in was looked for: its key would come in clear text
+}
+
+TEST_CASE("app: a provider from lol on the web is changed on its page, not here", "[app][init]") {
+    ByUrl r;
+    const std::string text =
+        "# mine\n"
+        "# >>> lol on the web >>> written by your relay: change it there, not here\n"
+        "[router]\n"
+        "url = \"https://router.example.com\"\n"
+        "key = \"from-the-page\"\n"
+        "# <<< lol on the web <<<\n";
+    std::ofstream{r.file} << text;
+    const auto now = [&] {
+        std::ifstream in{r.file};
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    r.router.keys = {"good-key"};
+    SECTION("no sign-in that makes a key for nobody") {
+        for (const auto& done :
+             {r.connect("https://router.example.com", {}), r.init("https://router.example.com")}) {
+            REQUIRE_FALSE(done.has_value());
+            CHECK(done.error().exit == Exit::config);
+            CHECK(done.error().message.contains("router comes from lol on the web"));
+            CHECK(done.error().fix.contains("<another profile>"));
+        }
+        CHECK(r.router.keys.size() == 1);
+        CHECK(now() == text);
+    }
+    SECTION("one of your own beside it") {
+        REQUIRE(r.connect("https://router.example.com", "me").has_value());
+        CHECK(now() == text + "\n[me.router]\nurl = 'https://router.example.com'\n"
+                              "key = 'good-key'\n");
+    }
+    SECTION("in the menu") {
+        r.user.answers = {"r router", "d router", ""};
+        const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
+        REQUIRE(run_init(r.file, r.user.io(), fake_catalog(), ok).has_value());
+        CHECK(std::ranges::count_if(r.user.said, [](const auto& line) {
+                  return line.contains("router comes from lol on the web");
+              }) == 2);
+        CHECK(now() == text);
+    }
 }

@@ -1,41 +1,19 @@
 // A file that is typed in, in a real browser: that the field lies exactly under the painted words, what
 // one undo takes back, and that the caret stays in sight. No test without a browser can see any of it.
-import { afterAll, allowHost, e2eTest, expect, type PageLike, pressKey } from '@ultimat3/testing';
-import { startFake } from '../../../../../../packages/relay/dev/fake-relay';
+import { e2eTest, expect, type PageLike, pressKey } from '@ultimat3/testing';
+import { overFake } from '../../../../test/visit';
 
-let relay: ReturnType<typeof startFake> | undefined;
-afterAll(() => relay?.stop());
+const visit = overFake(0);
 
 const FIELD = `document.querySelector('dialog textarea')`;
 const VIEW = `document.querySelector('dialog [data-file] section')`;
 
 /** The page over the relay of this file, with a file open that differs from the last commit. */
 const start = async (page: PageLike) => {
-  const run = <T>(script: string) => page.evaluate(new Function(`return (${script})`) as () => T);
-  const until = async (what: string): Promise<void> => {
-    // `Date` stands still in a test.
-    const end = performance.now() + 4_000;
-    while (!(await run<boolean>(`Boolean(${what})`).catch(() => false))) {
-      if (performance.now() > end) expect.unreachable(`never: ${what}`);
-      await Bun.sleep(50);
-    }
-  };
+  const { run, until } = await visit(page);
   const type = async (text: string): Promise<void> => {
     for (const key of text) await pressKey(page, key);
   };
-  if (relay === undefined) {
-    relay = startFake({ port: 0, scenario: 'busy', join: false, pace: 0 });
-    allowHost(`127.0.0.1:${relay.port}`);
-    await page.goto('/auth/sso/github');
-    await until(`location.pathname === '/deck'`);
-    await run(`location.hash = '#/join/${encodeURIComponent(`http://127.0.0.1:${relay.port}`)}~x'`);
-    await until(`document.body.innerText.includes(':${relay.port}')`);
-    await run(`document.querySelector('h2 ~ div button').click()`);
-  } else {
-    // Each case has a window nobody was in before: it would open where the last one left it.
-    await page.goto('/deck');
-    await run(`sessionStorage.removeItem('lol.files')`);
-  }
   await until(`document.querySelector('a[href$="/demo2.3"]')`);
   await run(`document.querySelector('a[href$="/demo2.3"]').click()`);
   await until(`document.querySelector('[data-state="live"] .xterm-helper-textarea')`);
@@ -155,11 +133,90 @@ e2eTest(
     await until(`document.activeElement.nodeName === 'INPUT'`);
     await type('today.md');
     await pressKey(page, 'Enter');
+    // Nobody waits for the server before they write.
+    await type('# Hi, you');
     await until(`document.querySelector('dialog [data-file]').ariaLabel.endsWith('today.md')`);
-    await until(`document.activeElement === ${FIELD}`);
-    await type('# Hi');
-    expect(await run<string>(`${FIELD}.value`)).toBe('# Hi');
+    const own = `document.querySelector('dialog [data-file] textarea')`;
+    await until(`document.activeElement === ${own}`);
+    expect(await run<string>(`${own}.value`)).toBe('# Hi, you');
+    await type('!');
+    expect(await run<string>(`${own}.value`)).toBe('# Hi, you!');
     await save();
+  },
+);
+
+e2eTest(
+  'one undo takes back what was typed, or thrown away, also after a look at it',
+  async ({ page }) => {
+    const { run, until, type } = await start(page);
+    const value = () => run<string>(`${FIELD}.value`);
+    const press = (words: string) =>
+      run(`[...document.querySelectorAll('dialog [data-file] header button')]
+        .find((one) => one.textContent === '${words}').click()`);
+    const isTyping = `document.activeElement === ${FIELD}`;
+    await pressKey(page, 'e');
+    await until(isTyping);
+    const before = await value();
+    await type('mine ');
+    const typed = await value();
+    for (const [there, back] of [
+      ['Changes', 'Text'],
+      ['Read', 'Edit'],
+    ] as const) {
+      await press(there);
+      await until(`!${FIELD}.checkVisibility({ visibilityProperty: true })`);
+      await press(back);
+      await until(isTyping);
+      await pressKey(page, 'Control+z');
+      expect(await value()).not.toBe(typed);
+      await pressKey(page, 'Control+Shift+z');
+      expect(await value()).toBe(typed);
+    }
+    // From the changes as well: it leads to the text, where the undo is.
+    await press('Changes');
+    await until(`!${FIELD}.checkVisibility({ visibilityProperty: true })`);
+    await press('Discard');
+    await until(isTyping);
+    expect(await value()).toBe(before);
+    await pressKey(page, 'Control+z');
+    expect(await value()).toBe(typed);
+    await until(
+      `document.querySelector('dialog [data-file] header').innerText.includes('Not saved')`,
+    );
+    await press('Discard');
+    expect(await value()).toBe(before);
+  },
+);
+
+e2eTest(
+  'Ctrl+A marks the text of the file that is read, and nothing around it',
+  async ({ page }) => {
+    const { run, until } = await start(page);
+    const marked = () => run<string>('String(getSelection()).trimEnd()');
+    const text = await run<string>(`document.querySelector('dialog pre').textContent`);
+    await pressKey(page, 'Control+a');
+    expect(await marked()).toBe(text.trimEnd());
+    // From the tree as well, and not in a field, which has a text of its own.
+    await run(`document.querySelector('dialog [role="treeitem"][tabindex="0"]').focus()`);
+    await run('getSelection().removeAllRanges()');
+    await pressKey(page, 'Control+a');
+    expect(await marked()).toBe(text.trimEnd());
+    await run('getSelection().removeAllRanges()');
+    await pressKey(page, 'Control+p');
+    await until(`document.activeElement.getAttribute('role') === 'combobox'`);
+    await pressKey(page, 'Control+a');
+    expect(await run<number>('getSelection().toString().length')).toBeLessThan(20);
+    await pressKey(page, 'Escape');
+    // Of its changes the lines, and not the buttons among them.
+    await run(`[...document.querySelectorAll('dialog [data-file] header button')]
+    .find((one) => one.textContent === 'Changes').click()`);
+    await until(`document.querySelector('dialog [data-file] [data-is]')`);
+    await run(`document.querySelector('dialog [data-file] section').focus()`);
+    await pressKey(page, 'Control+a');
+    const lines = await marked();
+    expect(lines).toContain('export interface Window');
+    for (const word of ['Files', 'Go to line', 'unchanged lines'])
+      expect(lines).not.toContain(word);
   },
 );
 

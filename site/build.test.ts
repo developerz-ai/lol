@@ -179,7 +179,7 @@ test("the README's numbers, version, date and run are the newest in bench/histor
 test("the logo takes the colours of the page, and one drawn otherwise is an error", () => {
   const logo = inlineLogo(repoFile("docs/assets/logo-dark.svg"));
   expect(logo).toMatch(/^<svg [^>]*class="logo" aria-hidden="true">/);
-  expect(logo).not.toMatch(/#fafafc|<title>/);
+  expect(logo).not.toMatch(/<g fill="#|<title>/);
   expect(() => inlineLogo('<svg><path fill="red"/></svg>')).toThrow(/logo-dark.svg/);
 });
 

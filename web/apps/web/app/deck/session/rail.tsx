@@ -86,7 +86,10 @@ export function Rail(props: {
   const { session } = useSession();
   const now = useNow();
   const box = createMemo(() => deck.box(session().box));
-  const vitals = createMemo(() => deck.vitals(session().box));
+  /** Of one that is away they are old. */
+  const vitals = createMemo(() =>
+    box()?.state === 'online' ? deck.vitals(session().box) : undefined,
+  );
   onSettled(() => deck.watch(session().box));
   const prs = createMemo(() =>
     (now().prs.length > 0 ? now().prs : session().prs).filter((pr) => !isSamePr(pr, props.above)),

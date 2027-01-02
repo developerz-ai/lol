@@ -75,7 +75,7 @@ for (const { file, screen } of DEMOS) {
     test("ends with the merge, the report and what lol measured", () => {
       const end = shows(committed).join("\n");
       for (const text of ["#12 · discount codes · merged", "judge: met", "done · ", "verified", "#12 merged"]) expect(end).toContain(text);
-      expect(shows(committed)).toHaveLength(24);
+      expect(shows(committed)).toHaveLength(27);
     });
     test("loads and runs nothing, as GitHub shows it: one XML picture", () => {
       expect(committed).not.toMatch(/<(?:script|image|foreignObject|a)\b|@import|@font-face|url\(|\son\w+=/);

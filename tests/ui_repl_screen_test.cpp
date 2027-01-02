@@ -960,6 +960,108 @@ TEST_CASE("ui repl: Ctrl-R searches for what is typed after it, and takes no oth
     CHECK(window.shows(sent + prompt({"❯ a draft"})));
 }
 
+TEST_CASE("ui repl: a key that nobody bound does nothing", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    // Ctrl-V, Ctrl-Q, Ctrl-X, Ctrl-\, Ctrl-], Ctrl-^ and Ctrl-Space
+    using namespace std::string_view_literals;
+    constexpr auto kUnbound = "\x16\x11\x18\x1c\x1d\x1e\0"sv;
+    window.type(kUnbound);
+    window.type("\r"); // the prompt is as empty as it looks
+    window.type("cou" + std::string{kUnbound} + "nt");
+    REQUIRE(window.shows(prompt({"❯ count"})));
+    window.type("\r");
+    const V sent{"", "❯ count", "5 bytes"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("\x12" + std::string{kUnbound} + "c\x01\x05\x17\x0b\x0f\x14\nou\x1bOPn"); // Ctrl-R
+    REQUIRE(window.shows(sent + prompt({"history search❯ coun", "1. count", ""})));
+    window.type("\r");
+    CHECK(window.shows(sent + prompt({"❯ count"})));
+}
+
+TEST_CASE("ui repl: in the history search Ctrl-U clears and Ctrl-L draws it again", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("fix it\r");
+    window.type("ship it\r");
+    const V sent{"", "❯ fix it", "", "❯ ship it"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("\x12"
+                "fix");
+    REQUIRE(window.shows(sent + prompt({"history search❯ fix", "2. fix it", ""})));
+    window.type("\x0c");
+    window.type("\x15");
+    REQUIRE(window.shows(sent + prompt({"history search❯", "1. ship it", ""})));
+    window.type("\x7f"); // nothing of what was cleared comes back
+    window.type("it");
+    REQUIRE(window.shows(sent + prompt({"history search❯ it", "1. ship it", ""})));
+    window.type("\x0c");
+    window.type("\x12");
+    REQUIRE(window.shows(sent + prompt({"history search❯ it", "2. fix it", ""})));
+    window.type("\r");
+    CHECK(window.shows(sent + prompt({"❯ fix it"})));
+}
+
+TEST_CASE("ui repl: a second Esc right behind the first is the same Esc", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("\x1b\x1b"); // Alt-Esc is this, too
+    REQUIRE(window.shows(V{"[interrupt]"} + prompt({"❯"})));
+    window.type("\x1b\x1bhi"); // and the key behind it is no part of it
+    const V stopped{"[interrupt]", "[interrupt]"};
+    REQUIRE(window.shows(stopped + prompt({"❯ hi"})));
+    window.type("\x1b[27;3;27~"); // Alt-Esc of a terminal that tells it apart
+    REQUIRE(window.shows(stopped + prompt({"❯"})));
+}
+
+TEST_CASE("ui repl: Alt with a key, and an arrow that comes in two pieces, are what they were",
+          "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one two three\x1b"
+                "bX"); // Alt-b: a word back
+    REQUIRE(window.shows(prompt({"❯ one twoX three"})));
+    window.type(
+        "\x1b"
+        "d\x1b"
+        "d\x1b\rlast"); // Alt-d twice: the blank and the word are gone; Alt-Enter: a new line
+    REQUIRE(window.shows(prompt({"❯ one twoX", "  last"})));
+    window.type(
+        "\x1b\x1b[AY"); // Alt-↑ as macOS sends it, to the start: no Esc, which would clear it
+    REQUIRE(window.shows(prompt({"❯ Yone twoX", "  last"})));
+    for (const auto& [start, rest] : {std::pair{"\x1b[", "Ca"},       // →
+                                      std::pair{"\x1b\x1b[", "Bb"},   // Alt-↓: to the end
+                                      std::pair{"\x1b[1;", "5Hc"}}) { // Ctrl-Home: to the start
+        window.type(start);
+        std::this_thread::sleep_for(80ms); // a slow line
+        window.type(rest);
+    }
+    CHECK(window.shows(prompt({"❯ cYoane twoX", "  lastb"})));
+}
+
+TEST_CASE("ui repl: a draft that Ctrl-C cleared is a Ctrl-Z away, as after Esc", "[ui][pty]") {
+    const auto* const clears = GENERATE("\x1b", "\x03", "\x07"); // Esc, Ctrl-C, Ctrl-G
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    const V sent{"", "❯ one"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("a draft");
+    window.type(clears);
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("\x1a");
+    REQUIRE(window.shows(sent + prompt({"❯ a draft"})));
+    window.type(kUpKey);
+    REQUIRE(window.shows(sent + prompt({"❯ one"})));
+    window.type(clears); // an older line gives way to the draft
+    CHECK(window.shows(sent + prompt({"❯ a draft"})));
+}
+
 TEST_CASE("ui repl: a picture of several code points is one character on the prompt", "[ui][pty]") {
     Window window{12, 40};
     const auto prompt = [](const V& input) { return V{rule(40)} + input + V{rule(40), "status"}; };

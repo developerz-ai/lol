@@ -63,6 +63,8 @@ export interface Holding {
   readonly onSaved: (written: string) => void;
   /** It is no text, or too much of it. Answers whether somebody else says what it is. */
   readonly onNoText: (why: Problem) => boolean;
+  /** Types this over what somebody has typed, where they can: one undo has it back. */
+  readonly replace: (text: string) => void;
   /** Why it is not saved: no relay takes that much. */
   readonly tooLarge: () => Problem;
 }
@@ -78,7 +80,7 @@ const isSame = (a: Known, b: Known | undefined): boolean =>
 
 export const createHeld = (
   deck: Pick<Deck, 'call'>,
-  { box, path, near: begin, still, onSaved, onNoText, tooLarge }: Holding,
+  { box, path, near: begin, still, onSaved, onNoText, replace, tooLarge }: Holding,
 ): Held => {
   /** What it was the last time stands there until the server has said what it is. */
   const last = texts.of(box, path);
@@ -155,7 +157,12 @@ export const createHeld = (
         if (isQuiet && untrack(why)?.code !== 'changed') setWhy(undefined);
       }
       // Only for a text that is there in its place: a later answer may have been that the file is gone.
-      if (isTold && instead !== undefined && draftOf(box, path) === instead) keep(undefined);
+      if (isTold && instead !== undefined && draftOf(box, path) === instead) {
+        const now = untrack(known);
+        if (now !== undefined && now.ends !== null) replace(now.text);
+        // One that can only be read has no field to type in.
+        keep(undefined);
+      }
     } catch (error) {
       if (closed || saves !== before || turn < heard) return;
       const problem = problemOf(error);

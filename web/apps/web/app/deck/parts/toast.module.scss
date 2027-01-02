@@ -1,14 +1,8 @@
 @use '../../../shared/tokens' as t;
 
-// Clear of the bar under the thumb.
+// How high it stands the kit measures: clear of each `data-edge-bar`, the line to lol for one.
 .region {
   @include t.on-kit {
-    inset-block-end: calc(#{t.space(12)} + #{t.safe-area-inset(block-end)});
-
-    @include t.respond-to(md) {
-      inset-block-end: 0;
-    }
-
     ol {
       // The kit's name for the colour of a notice; each says its own.
       --toast-accent: #{t.role('line')};
@@ -47,7 +41,11 @@
 
   position: fixed;
   inset-inline: t.space(3);
-  inset-block-end: calc(#{t.space(16)} + #{t.safe-area-inset(block-end)});
+  // Nothing measures here: over a line to lol, where there is one, and over a keyboard.
+  inset-block-end: calc(
+    100dvh - #{t.seen()} - var(--seen-from, 0rem) + #{t.rem(112px)} +
+      #{t.safe-area-inset(block-end)}
+  );
   z-index: t.z(toast);
   display: flex;
   align-items: center;

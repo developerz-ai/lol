@@ -53,15 +53,44 @@
     @include inside;
 
     --dialog-max: #{t.rem(640px)};
+    // Below what is in it, also for a form that keeps its button there (`setup/form.module.scss`).
+    --sheet-end: #{t.space(5)};
 
-    // What it is in the middle of begins under the clock of a phone, or of a tablet.
-    inset-block-start: t.safe-area-inset(block-start);
+    // What it is in the middle of begins under the clock of a phone, or of a tablet, and ends where
+    // a keyboard does.
+    inset-block-start: calc(var(--seen-from, 0rem) + #{t.safe-area-inset(block-start)});
+    inset-block-end: calc(100dvh - #{t.seen()} - var(--seen-from, 0rem));
+    max-block-size: min(#{t.seen(0.88)}, #{t.rem(960px)});
+
+    // No room for its head and its button beside what is typed: the head goes by with that.
+    @include t.low {
+      max-block-size: calc(#{t.seen()} - #{t.space(2)});
+
+      > div {
+        overflow-y: auto;
+        // As high as the foot.
+        scroll-padding-block-end: t.rem(72px);
+      }
+
+      > div > div {
+        flex: none;
+        overflow: visible;
+      }
+
+      > div > footer {
+        position: sticky;
+        inset-block-end: 0;
+        background: t.role('surface-raised');
+      }
+    }
 
     // On a phone from the bottom, where the thumb is, as high as what is in it.
     @include t.respond-down(md) {
       inline-size: 100%;
       max-inline-size: none;
-      max-block-size: calc(100dvh - #{t.space(10)} - #{t.safe-area-inset(block-start)});
+      --sheet-end: calc(#{t.space(3)} + #{t.safe-area-inset(block-end)});
+
+      max-block-size: calc(#{t.seen()} - #{t.space(10)} - #{t.safe-area-inset(block-start)});
       margin: auto 0 0;
       border-inline: 0;
       border-block-end: 0;
@@ -73,7 +102,7 @@
 
       // The last of it comes clear of the bar one swipes home with.
       > div > :last-child {
-        @include t.safe-area-padding(block-end, t.space(3));
+        padding-block-end: var(--sheet-end);
       }
 
       // Under a thumb both buttons are as wide as they can be.
@@ -107,12 +136,12 @@
 
     inline-size: calc(100% - 2 * var(--rim));
     max-inline-size: none;
-    block-size: calc(100dvh - 2 * var(--rim) - #{t.safe-area-inset(block-start)});
+    block-size: calc(#{t.seen()} - 2 * var(--rim) - #{t.safe-area-inset(block-start)});
     max-block-size: none;
 
     @include t.respond-down(md) {
       inline-size: 100%;
-      block-size: calc(100dvh - var(--rim) - #{t.safe-area-inset(block-start)});
+      block-size: calc(#{t.seen()} - var(--rim) - #{t.safe-area-inset(block-start)});
     }
 
     > div {
@@ -147,6 +176,12 @@
       display: flex;
       padding: 0;
       overflow: hidden;
+    }
+
+    > div > :last-child {
+      --sheet-end: #{t.safe-area-inset(block-end)};
+
+      background: t.role('surface');
     }
   }
 }

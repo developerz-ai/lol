@@ -1026,6 +1026,66 @@ TEST_CASE("install.sh finds a directory in the binary's place before it download
     CHECK(test::listing(f.bin / "lol").empty());
 }
 
+TEST_CASE("install.sh that is told no shell writes where a bash in a container reads, too",
+          "[update][slow]") {
+    // Failure first: `docker run` sets no SHELL, and the bash it starts reads ~/.bashrc alone.
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    for (const bool bash : {true, false}) {
+        INFO("a ~/.bashrc " << bash);
+        const Fixture f;
+        const auto line = std::format("\nexport PATH=\"{}:$PATH\"\n", f.bin.string());
+        if (bash) {
+            test::write_file(f.home / ".bashrc", "# mine\n", 0644);
+        }
+        for (int i = 0; i < 2; ++i) { // the second time both have it
+            REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "SHELL="}) == 0);
+            INFO(f.output());
+            CHECK(test::read_file(f.home / ".profile") == line);
+            CHECK(f.output().contains(std::format("{} find lol ({}/.{}); for this one, run: ",
+                                                  bash ? "new shells" : "new login shells",
+                                                  f.home.string(),
+                                                  bash ? "bashrc" : "profile")));
+        }
+        if (bash) {
+            CHECK(test::read_file(f.home / ".bashrc") == "# mine\n" + line);
+        } else {
+            CHECK_FALSE(std::filesystem::exists(f.home / ".bashrc"));
+        }
+    }
+}
+
+TEST_CASE("install.sh that is told no shell writes one startup file though the other is read-only",
+          "[update][slow]") {
+    // Failure first: it gave up at a read-only ~/.profile, so bash did not find lol either.
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto profile = f.home / ".profile";
+    const auto bashrc = f.home / ".bashrc";
+    const bool no_profile = GENERATE(true, false);
+    const auto& locked = no_profile ? profile : bashrc;
+    const auto& open = no_profile ? bashrc : profile;
+    test::write_file(locked, "# mine\n", 0444);
+    test::write_file(open, "# mine\n", 0644);
+    if (::access(locked.c_str(), W_OK) == 0) {
+        SKIP("root writes through mode 0444");
+    }
+    REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1", "SHELL="}) == 0);
+    INFO(f.output());
+    const auto line = std::format("export PATH=\"{}:$PATH\"", f.bin.string());
+    CHECK(test::read_file(locked) == "# mine\n");
+    CHECK(test::read_file(open) == std::format("# mine\n\n{}\n", line));
+    CHECK(f.output().contains(std::format("{} find lol ({}); for this one, run: {}",
+                                          no_profile ? "new shells" : "new login shells",
+                                          open.string(),
+                                          line)));
+    CHECK(f.output().contains(
+        std::format("cannot write {}: add the line to it yourself; ", locked.string())));
+}
+
 TEST_CASE("install.sh writes the PATH line where zsh reads it", "[update][slow]") {
     if (!have("curl")) {
         SKIP("needs curl");

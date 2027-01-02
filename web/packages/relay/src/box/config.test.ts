@@ -46,6 +46,15 @@ test('every other byte of the file stays, whatever is around the block', () => {
   expect(withProviders(first, []).text).toBe(mine);
 });
 
+// Only what the relay writes. That lol keeps these two lines, which it does from v1.20.0 on, is in
+// `tests/config_parse_test.cpp`; an older one saves the file without them.
+test('it writes the two marks that lol looks for', () => {
+  const { text } = withProviders('', [provider('a')]);
+  const lines = text.trim().split('\n');
+  expect(lines[0]).toStartWith('# >>> lol on the web >>>');
+  expect(lines.at(-1)).toBe('# <<< lol on the web <<<');
+});
+
 test('a provider the user wrote there wins', () => {
   const mine = '["work" . router]\nurl = "https://mine.example.com"\n[a]\n[a.b]\nkey = "x"\n';
   const made = withProviders(mine, [provider('work.router'), provider('a.b'), provider('a')]);
