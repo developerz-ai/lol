@@ -236,7 +236,9 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     contains("prompts/judge.md", "**What is there already**");
     // A missing key: the agent was told never to end on "blocked", and its judge let it pass.
     contains("prompts/commands/goal.md", "once what needs no answer is done and committed");
-    contains("prompts/judge.md", "one gap: \"end with `ask` for <it>\"");
+    // Told to ask for the key itself, a run refused four rounds long: system.md forbids that.
+    contains("prompts/judge.md", "one gap: \"end with `ask`, naming <it>\"");
+    contains("prompts/judge.md", "no run asks for a secret's value");
     // "ci is red every other time": one of two flaky tests was looped, the suite ran once.
     contains("prompts/system.md", "loop what the user sees red, the whole suite or job");
     contains("prompts/judge.md", "what the user sees fail, the whole suite or command, ran many");

@@ -342,10 +342,11 @@ Result<Db> Db::open(const fs::path& path, std::chrono::milliseconds busy_wait) {
             std::error_code ec;
             impl->wal_is_new = !fs::exists(impl->wal(), ec) && !ec; // SQLite makes it below
             // Before its first table, or only a VACUUM can change it: then free pages go back to
-            // the disk in steps (Maintenance::database). Without a sync, which the first request
-            // would wait for: the file holds nothing yet, and the next commit syncs this page too.
+            // the disk in steps (Maintenance::database). This alone without a sync, which the first
+            // request would wait for: the switch to WAL below syncs the page it wrote.
             if (impl->db.execAndGet("PRAGMA page_count").getInt() == 0) {
-                impl->db.exec("PRAGMA synchronous = OFF; PRAGMA auto_vacuum = INCREMENTAL");
+                impl->db.exec("PRAGMA synchronous = OFF; PRAGMA auto_vacuum = INCREMENTAL;"
+                              "PRAGMA synchronous = FULL");
             }
             impl->db.exec(std::string(kPragmas));
             if (auto migrated = migrate(impl->db, path); !migrated) {

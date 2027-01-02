@@ -263,12 +263,11 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
         REQUIRE(heavy::holders(db));
     }
     REQUIRE(typed::of_session(db, old, 1024));
-    REQUIRE(places::note(db, paths.home.string()));
-    REQUIRE(kv::set(
-        db, "place:/gone", kv::get(db, "place:" + paths.home.string()).value().value_or("")));
-    REQUIRE(kv::erase(db, "place:" + paths.home.string()));
-    CHECK(places::adopt(db, paths.home.string(), paths.locks()).value() == "/gone");
-    REQUIRE(places::sessions_of_gone(db, 5));
+    REQUIRE(places::move_session(db, id, "/gone", "/gone", "/gone"));
+    REQUIRE(places::note(db, id, paths.home.string()));
+    CHECK(places::adopt(db, paths.home.string(), paths.locks()).value() ==
+          std::vector<std::string>{"/gone"});
+    REQUIRE(places::sessions_of_gone(db, paths.home.string(), 5));
     REQUIRE(places::move_session(db, id, "/r1", "/r1", "/r1"));
     write_file(paths.cache / "old.log", "x"); // the open sessions' messages are asked for it
     for (const auto& job : Maintenance(db, paths, clock.now()).run({})) {

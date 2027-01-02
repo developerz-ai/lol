@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::tools {
@@ -64,6 +65,9 @@ fetch_landed(GhRunner& gh, const Repo& repo, const std::string& sha, const std::
 struct Watcher {
     explicit Watcher(const Ctx& ctx);
 
+    Watcher(GhRunner& runner, boost::asio::any_io_executor on, std::shared_ptr<Reminders> to)
+        : gh(&runner), executor(std::move(on)), main(std::move(to)) {}
+
     GhRunner* gh;
     boost::asio::any_io_executor executor;
     std::shared_ptr<Reminders> main;
@@ -74,6 +78,18 @@ struct Watcher {
 // wakes main once, green and none are silent. `merged` names the commit. What the result of the
 // call says about it, a line; empty when GitHub named no commit, or this one was watched already.
 [[nodiscard]] std::string watch_merge(const PrFacts& merged, const Watcher& watcher);
+
+// Looks at a PR from now on that waits for nothing but a person's review, in the background and far
+// apart: news wakes main, once for what comes together. `s` is how main is shown it now. What the
+// result says about it, a sentence; empty when this lol does not stay open (ForgeState::on_review).
+[[nodiscard]] std::string
+watch_review(const Status& s, const Watcher& watcher, const std::filesystem::path& cwd);
+
+// Goes on with what an earlier lol on this session watched. Nothing where watch_review does none.
+void watch_reviews_again(const Watcher& watcher, const ReviewsKept& kept);
+
+// An agent is shown this status: its verdict and its reviews are no news to such a watch.
+void note_shown(ForgeState& state, const Status& s);
 
 // Every review thread of the PR: 100 per page, following cursors to the end (a repeated cursor or
 // more than 50 pages is an error, never a short list), deduped by id.
@@ -89,7 +105,7 @@ fetch_threads(GhRunner& gh,
 // What lol reads of a review, as GraphQL fields.
 inline constexpr std::string_view kReviewFields =
     "authorAssociation author { __typename login } viewerDidAuthor state body commit { oid } "
-    "comments(first: 1) { nodes { replyTo { id } } }";
+    "comments(first: 1) { nodes { replyTo { id } } } id";
 
 // Every review of the PR, oldest first. `newest` is the last page as another query read it
 // (`reviews(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { kReviewFields } }`); the

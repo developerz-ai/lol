@@ -2,6 +2,7 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/guards/shell.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/tools/line_codes.hpp"
 
 #include <algorithm>
@@ -66,6 +67,7 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
     std::vector<Command> out;
     std::size_t begin = 0;
     std::size_t opens = 0; // since the last command
+    std::size_t runs = 0;
     std::size_t closes = 0;
     const auto cut = [&](std::size_t end, Then then) {
         auto command = line.substr(begin, end - begin);
@@ -74,6 +76,7 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
             out.push_back({.text = command,
                            .then = then,
                            .opens = std::exchange(opens, 0),
+                           .runs = std::exchange(runs, 0),
                            .closes = std::exchange(closes, 0)});
         } else if (!out.empty() && out.back().then == Then::next) {
             out.back().then = then; // `a # why`, `a;`: what follows comes only now
@@ -95,6 +98,8 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
             ++i;
         } else if (quote != 0) {
             quote = c == quote ? '\0' : quote;
+        } else if (c == '$' && next == '\'') {
+            i = guards::ansi_end(line, i);
         } else if (c == '"' || c == '\'') {
             quote = c;
         } else if (c == '#' && (i == 0 || std::string_view{" \t\n;&|("}.contains(line[i - 1]))) {
@@ -143,6 +148,7 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
             begin = i + 1;
         } else if (c == '(') {
             ++opens;
+            runs += i > 0 && std::string_view{"$<>"}.contains(line[i - 1]) ? 1U : 0U;
         } else if (c == ')') {
             ++closes;
         }
@@ -152,6 +158,10 @@ std::vector<Command> commands_of(std::string_view line, bool nest) {
     }
     cut(line.size(), Then::end);
     return out;
+}
+
+bool one_of(std::string_view word, std::initializer_list<std::string_view> any) {
+    return std::ranges::contains(any, word);
 }
 
 // What each `( … )` a line is in has as its own, the line's first. A new one starts with a copy.
@@ -165,14 +175,6 @@ template <typename T>
 void leave(std::vector<T>& shells, const Command& command) {
     // `case x in a)` opens none.
     shells.resize(shells.size() - std::min(command.closes, shells.size() - 1));
-}
-
-// The number that is all of `text`.
-std::optional<int> number(std::string_view text) {
-    int n = 0;
-    const auto [at, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
-    return ec == std::errc{} && at == text.data() + text.size() && !text.empty() ? std::optional{n}
-                                                                                 : std::nullopt;
 }
 
 std::vector<std::string_view> rows_of(std::string_view text) {
@@ -338,6 +340,9 @@ Words words_of(std::string_view command) {
             } else {
                 word += c;
             }
+        } else if (c == '$' && command.substr(i).starts_with("$'")) {
+            i = guards::ansi_end(command, i, &word);
+            open = true;
         } else if (c == '"' || c == '\'') {
             quote = c;
             open = true;
@@ -386,6 +391,9 @@ std::span<const std::string> program_of(std::span<const std::string> words) {
     while (!words.empty()) {
         const std::string_view word = words.front();
         std::size_t skip = 1;
+        if (word == "command" && words.size() > 1 && one_of(words[1], {"-v", "-V"})) {
+            break; // it asks for a program and runs none
+        }
         if (const auto found = std::ranges::find(kRunners, word, &Runner::name);
             found != kRunners.end()) {
             runner = &*found;
@@ -425,15 +433,57 @@ bool starts(std::span<const std::string> words, std::initializer_list<std::strin
            std::ranges::equal(words.first(with.size()), with, std::equal_to<std::string_view>{});
 }
 
+std::optional<int> number(std::string_view text) {
+    int n = 0;
+    const auto [at, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    return ec == std::errc{} && at == text.data() + text.size() && !text.empty() ? std::optional{n}
+                                                                                 : std::nullopt;
+}
+
 std::string_view printed_by(std::string_view result) {
     const auto row = result.find('\n');
-    return row == result.npos ? std::string_view{} : result.substr(row + 1);
+    auto printed = row == result.npos ? std::string_view{} : result.substr(row + 1);
+    const auto last = printed.rfind('\n') + 1; // npos + 1 is 0
+    if (printed.substr(last).starts_with("[cwd is ") && printed.ends_with(']')) {
+        printed = printed.substr(0, std::max<std::size_t>(last, 1) - 1);
+    }
+    return printed;
+}
+
+std::string by_program(std::string_view command) {
+    std::string out;
+    std::size_t done = 0; // of `command`, in `out`
+    const auto drop = [&](std::size_t from, std::size_t to) {
+        out += command.substr(done, from - done);
+        done = to;
+    };
+    for (const auto& c : commands_of(command)) {
+        auto at = static_cast<std::size_t>(c.text.data() - command.data());
+        const auto end = at + c.text.size();
+        const auto words = words_of(c.text);
+        const auto own = words.size() - program_of(words).size();
+        for (std::size_t k = 0; k <= own && k < words.size(); ++k) {
+            const auto& word = words[k];
+            at = command.find(word, at);
+            if (at >= end) {
+                break; // quoted
+            }
+            const auto behind = command.find_first_not_of(' ', at + word.size());
+            if (k == own && std::string_view{"/~$"}.contains(word[0])) {
+                drop(at, at + word.rfind('/') + 1); // npos + 1 is 0
+            } else if (k < own && word.contains('=') && word.contains('/') && behind < end) {
+                drop(at, behind);
+            }
+            at += word.size();
+        }
+    }
+    return out + std::string{command.substr(done)};
 }
 
 std::string as_written(std::span<const Command> commands, std::size_t first, std::size_t last) {
     std::string out;
     for (auto i = first; i <= last; ++i) {
-        auto text = one_line(commands[i].text);
+        auto text = by_program(one_line(commands[i].text));
         // one_line() leaves the end of `url=$(gh pr create)` out, as it does that of `(cd a; b)`.
         const auto open = std::ranges::count(text, '(') - std::ranges::count(text, ')');
         if (text.size() > kWritten) {
@@ -445,6 +495,26 @@ std::string as_written(std::span<const Command> commands, std::size_t first, std
         out += i < last ? between(commands[i].then) : "";
     }
     return out;
+}
+
+std::string without_runs(std::string_view command) {
+    std::string out;
+    while (true) {
+        const auto at = command.find("$(");
+        out += command.substr(0, at);
+        if (at == command.npos) {
+            return out;
+        }
+        int open = 0;
+        auto end = at + 1;
+        for (; end < command.size(); ++end) {
+            open += command[end] == '(' ? 1 : command[end] == ')' ? -1 : 0;
+            if (open == 0) {
+                break;
+            }
+        }
+        command.remove_prefix(std::min(end + 1, command.size()));
+    }
 }
 
 std::string
@@ -592,6 +662,112 @@ void LineExits::tell(List& list, int code) const {
     list.before = !piped || code == 0 ? std::optional{code} : std::nullopt;
 }
 
+void LineExits::doubt(std::span<const Words> words) {
+    enum class Is : std::uint8_t {
+        shell,  // `( … )`
+        runs,   // `x=$( … )`: the command ends as it does
+        inside, // `echo $( … )`, whose end is lost
+        group,  // `{ …; }`
+        loop,   // `for d in a b`
+        maybe,  // nobody knows whether it runs, or its end is lost: an `if`, a function
+    };
+
+    struct Block {
+        Is is = Is::maybe;
+        std::size_t first = 0;
+        bool shell = false; // it ends with a `)`
+    };
+
+    constexpr auto kNone = std::string::npos;
+    doubts_.assign(commands_.size(), kNone);
+    std::vector<Block> open;
+    // The innermost `( … )`, or other block, ends at command `at`.
+    const auto close = [&](bool shell, std::size_t at, Then behind) {
+        const auto its = std::ranges::find_last_if(open, [shell](const Block& b) {
+                             return shell == b.shell;
+                         }).begin();
+        if (its == open.end()) {
+            return; // the `)` of `case x in a)`
+        }
+        const auto is = its->is;
+        const auto first = its->first;
+        open.erase(its);
+        const auto before = first > 0 ? commands_[first - 1].then : Then::next;
+        const bool goes_on = behind == Then::next || behind == Then::background;
+        const bool piped = behind == Then::pipe && !pipefail_[at];
+        auto from = first; // up to where a 0 from behind it says nothing
+        if (is == Is::maybe || is == Is::inside || before == Then::if_failed ||
+            (before == Then::if_ok && goes_on) || (!shell && piped) ||
+            (is == Is::loop && behind == Then::if_ok)) {
+            from = at + 1;
+        } else if (is == Is::runs || piped || behind == Then::if_ok) {
+            // `set -e` stops nothing in there: its end is that of its last list.
+            for (auto i = first; i + (shell ? 0 : 1) < at; ++i) {
+                const auto then = commands_[i].then;
+                from = then == Then::if_ok || then == Then::pipe ? from : i + 1;
+            }
+        }
+        for (auto i = first; i < from; ++i) {
+            doubts_[i] = std::min(doubts_[i], at);
+        }
+    };
+    const bool leaves = std::ranges::any_of(words, [](const Words& w) {
+        const auto program = program_of(w);
+        return starts(program, {"break"}) || starts(program, {"continue"}) ||
+               std::ranges::contains(w, "nullglob");
+    });
+    for (std::size_t i = 0; i < commands_.size(); ++i) {
+        const auto& [text, then, opens, runs, closes] = commands_[i];
+        const auto& w = words[i];
+        const auto named = text.find("()");
+        const bool defined = named != text.npos && words_of(text.substr(0, named)).size() == 1;
+        bool function = defined; // `name() {`
+        bool turned = false;     // `! { …; }`
+        for (std::size_t k = function ? 1 : 0; k < w.size(); ++k) {
+            const std::string_view word = w[k];
+            if (word == "function") {
+                function = true;
+                ++k; // its name
+            } else if (word == "!") {
+                turned = true;
+            } else if (word == "{") {
+                open.push_back({.is = function || turned ? Is::maybe : Is::group, .first = i});
+                function = turned = false;
+            } else if (one_of(word, {"if", "while", "until", "case", "select"})) {
+                open.push_back({.is = Is::maybe, .first = i});
+            } else if (word == "for") {
+                // One over words that stand there runs for each of them.
+                const bool sure = !leaves && w.size() > k + 3 && w[k + 2] == "in" &&
+                                  text.find_first_of("$`") == text.npos;
+                open.push_back({.is = sure ? Is::loop : Is::maybe, .first = i});
+            } else if (one_of(word, {"fi", "done", "esac", "}"})) {
+                close(false, i, then);
+            } else if (!one_of(word, {"then", "do", "else", "elif", "time"})) {
+                break;
+            }
+        }
+        for (std::size_t n = defined ? 1 : 0; n < opens; ++n) {
+            if (n + runs < opens) {
+                open.push_back(
+                    {.is = function || turned ? Is::maybe : Is::shell, .first = i, .shell = true});
+                continue;
+            }
+            // `x=$(make test)` ends as the check does, `echo $(make test)` does not. Nor does `make
+            // -j$(nproc)` as `nproc`, but then it is the check.
+            const auto outer = without_runs(text);
+            const auto all = words_of(outer);
+            const bool assigns = program_of(all).empty();
+            const bool checks = tools::is_heavy(outer, {});
+            open.push_back({.is = assigns ? Is::runs : Is::inside,
+                            .first = checks ? i + 1 : i,
+                            .shell = true});
+        }
+        for (std::size_t n = defined ? 2 : 1; n <= closes; ++n) {
+            close(true, i, n == closes ? then : Then::end);
+        }
+    }
+}
+
 void LineExits::split() {
     std::vector<Words> words;
     words.reserve(commands_.size());
@@ -602,7 +778,8 @@ void LineExits::split() {
         return std::ranges::any_of(
             words, [&](const Words& w) { return !w.empty() && std::ranges::contains(any, w[0]); });
     };
-    // `set -e` stops at no command of a condition, nor in a branch that is not taken.
+    // `set -e` stops at no command of a condition, nor in a branch that is not taken. Of such a
+    // block further in the line, doubt() knows.
     const bool straight = !starts_with_any({"if", "while", "until", "case"});
 
     struct Options {
@@ -653,6 +830,7 @@ void LineExits::split() {
         list.last = commands_.size();
         lists_.push_back(list);
     }
+    doubt(words);
 }
 
 // `x; echo "exit $?"` and `x; rc=$?; …; echo "rc=$rc"`: the line prints the code of its list `x`.
@@ -662,10 +840,12 @@ void LineExits::read_printed(int exit, std::string_view output) {
         Echo echo;
         bool piped; // `${PIPESTATUS[0]}`: of the first command of its pipe
         bool ends_line;
+        std::size_t reader; // the command that has the code
     };
 
     std::vector<Asked> asked;
     const auto learn = [this](const Asked& a, int code) {
+        a.list->printed = a.reader;
         if (!a.piped) {
             tell(*a.list, code);
             return;
@@ -684,7 +864,8 @@ void LineExits::read_printed(int exit, std::string_view output) {
             Asked a{.list = &list,
                     .echo = {},
                     .piped = code == kPiped,
-                    .ends_line = reader + 1 == commands_.size()};
+                    .ends_line = reader + 1 == commands_.size(),
+                    .reader = reader};
             if (auto echo = echo_of(words, code)) {
                 a.echo = std::move(*echo);
                 asked.push_back(std::move(a));
@@ -705,7 +886,9 @@ void LineExits::read_printed(int exit, std::string_view output) {
                 a.ends_line = i + 1 == commands_.size();
                 if (a.ends_line && later.size() == 2 && later[0] == "exit" &&
                     std::ranges::contains(spelled, later[1])) {
-                    learn(a, exit);
+                    if (exit != 0 || !may_end_before_last(exit)) { // `[ -f x ] || exit 0; …`
+                        learn(a, exit);
+                    }
                     break;
                 }
                 auto echo = echo_of(later, spelled[0]);
@@ -759,11 +942,13 @@ std::optional<int> LineExits::of(std::size_t i) const {
         return std::nullopt;
     }
     // Its code decides a condition, or is turned around: the line's own says nothing of it.
-    const auto words = words_of(commands_[i].text);
-    if (!words.empty() &&
-        std::ranges::contains(
-            std::to_array<std::string_view>({"!", "if", "elif", "while", "until"}), words[0])) {
-        return std::nullopt;
+    for (const auto& word : words_of(commands_[i].text)) {
+        if (one_of(word, {"!", "if", "elif", "while", "until"})) {
+            return std::nullopt;
+        }
+        if (!one_of(word, {"do", "then", "else", "{", "time"})) {
+            break;
+        }
     }
     const auto last_pipe = pipe_first(list->last - 1);
     const bool piped = commands_[i].then == Then::pipe;
@@ -782,8 +967,11 @@ std::optional<int> LineExits::of(std::size_t i) const {
     } else if (told && (list->exit == 0 || !shared)) {
         code = list->exit;
     }
+    // What printed the code ran in the same block, or the block may have been left out.
+    const bool doubted =
+        doubts_[i] != std::string::npos && (list->printed == 0 || list->printed > doubts_[i]);
     const bool may_not_have_run =
-        i < list->skipped || (list->after_other && pipe_first(i) == list->first);
+        doubted || i < list->skipped || (list->after_other && pipe_first(i) == list->first);
     return may_not_have_run && code == 0 ? std::nullopt : code;
 }
 

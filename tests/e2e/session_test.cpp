@@ -909,3 +909,30 @@ TEST_CASE("session: what was used while lol.db took nothing is in the bill once 
     REQUIRE(at.executeStep());
     CHECK(at.getColumn(0).getInt64() == asked); // each has its own time, not that of the save
 }
+
+TEST_CASE("session: a usage table that cannot be written costs no message and stores none twice",
+          "[app][e2e]") {
+    const ScriptedModel::Turn looks{Call{"a", "read", R"({"path":"calc.sh"})"}};
+    const Rig r({looks, {report("FIRST-END")}, looks, {report("SECOND-END")}});
+    auto session = open_session(r.repo.root());
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    // What a read error under it does: SQLite undoes the whole transaction the insert is in.
+    REQUIRE(db->exec("CREATE TRIGGER broken BEFORE INSERT ON usage "
+                     "BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END"));
+    REQUIRE(session->run_line("FIRST-LINE").exit == app::Exit::done);
+    REQUIRE(session->run_line("SECOND-LINE").exit == app::Exit::done);
+    const auto id = session->id();
+    session.reset();
+    std::string stored;
+    const auto messages = store::messages::list(*db, id).value();
+    for (const auto& message : messages) {
+        stored += message.content_json;
+    }
+    for (const std::string_view once : {"FIRST-LINE", "FIRST-END", "SECOND-LINE", "SECOND-END"}) {
+        INFO(once);
+        const auto at = stored.find(once);
+        REQUIRE(at != std::string::npos);
+        CHECK(stored.find(once, at + once.size()) == std::string::npos);
+    }
+}

@@ -539,7 +539,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::keep_warm(const 
         base.kind = is_2xx(response->status) ? ErrorKind::broken : ErrorKind::http;
         base.status = static_cast<int>(response->status);
         base.body = redact(std::move(response->body), endpoint);
-        if (base.status == 400) {
+        // `max_tokens: 0` is what the request before it did not have. Any other 400 (no credit, a
+        // spend cap) is no refusal of this, and ends with its cause, not in a week.
+        if (base.status == 400 && base.body.contains("max_tokens")) {
             const std::scoped_lock lock(mutex_);
             auto& learned = learned_for(request.model, request.stands_for);
             learned.quirks.keep_warm = false;

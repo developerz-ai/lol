@@ -44,7 +44,8 @@ public:
         std::string whole{}; // and as it was run
         std::string line{};  // the bash call it was on, whole
         int exit = 0;
-        bool suite = false; // CheckFact::suite
+        bool suite = false;  // CheckFact::suite
+        bool absent = false; // CheckFact::absent
         std::chrono::milliseconds took{};
         Standing standing{};
         std::uint64_t as_of = 0; // Ran::as_of, or that of a later look

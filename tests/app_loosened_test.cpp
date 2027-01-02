@@ -1,6 +1,7 @@
 // What a run did to the checks that grade it, told apart from what it took in: real git, two
 // people. A teammate's change blamed on the run ends with the agent putting merged work back.
 #include "lol/app/loosened.hpp"
+#include "lol/app/new_hosts.hpp"
 
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
@@ -21,6 +22,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace asio = boost::asio;
@@ -71,7 +74,8 @@ git config gpg.program "$PWD/../signer" && git config user.signingkey k &&
     void starts(std::chrono::system_clock::time_point at = std::chrono::system_clock::now()) {
         start_.commit = said("me", "git rev-parse HEAD");
         start_.at = at;
-        before_ = block_on(lol::app::loosened_since(shell_, root("me"), start_.commit));
+        before_ = lol::app::loosened_by(
+            block_on(lol::app::tree_change(shell_, root("me"), start_.commit)));
         REQUIRE(before_.has_value());
     }
 
@@ -96,7 +100,26 @@ git config gpg.program "$PWD/../signer" && git config user.signingkey k &&
 
     // What lol tells about the run now, a row each.
     [[nodiscard]] std::string rows(std::size_t most = lol::app::kLoosenedJudged) {
-        return block_on(lol::app::loosened_rows(shell_, root("me"), start_, before_, most));
+        return lol::app::loosened_rows(
+            block_on(lol::app::run_change(shell_, root("me"), start_)), before_, most);
+    }
+
+    // The rows, whom the code calls, and how often git walked the files for the two.
+    std::tuple<std::string, std::string, std::size_t> both_told() {
+        const auto real = said(".", "command -v git");
+        sh(".",
+           std::format("mkdir -p bin && printf '#!/bin/sh\\necho \"$*\" >> {0}/git.log\\nexec "
+                       "{1} \"$@\"\\n' > bin/git && chmod +x bin/git",
+                       dir_.path().string(),
+                       real));
+        std::string path = (dir_ / "bin").string() + ":/usr/bin:/bin";
+        const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+        const auto change = block_on(lol::app::run_change(shell_, root("me"), start_));
+        auto hosts = block_on(
+            lol::app::new_hosts(shell_, root("me"), change, std::optional(lol::app::Hosts{})));
+        const auto walks =
+            said(".", "grep -E ' diff -U0 |^ls-files .*--others' git.log | grep -vc ' HEAD$'");
+        return {lol::app::loosened_rows(change, before_), std::move(hosts), std::stoul(walks)};
     }
 
     [[nodiscard]] std::string said(const std::string& dir, const std::string& command) const {
@@ -166,6 +189,20 @@ std::string expects(char file, int which, int to) {
 const std::string kOneOfA = "- tests/a.py:7 1 existing assertion changed or removed";
 
 } // namespace
+
+TEST_CASE("loosened: one look at the change tells the checks and the hosts", "[app]") {
+    // Before: a diff and a list of the new files for each, and git walks every file for both.
+    Team team;
+    team.starts();
+    team.run(expects('a', 3, 21));
+    team.run("echo 'curl https://open-rates.api/v6' > send.sh && printf "
+             "'import pytest\\n@pytest.mark.skip\\ndef test_new(): pass\\n' > tests/test_new.py");
+    const auto [rows, hosts, walks] = team.both_told();
+    CHECK(rows.contains(kOneOfA));
+    CHECK(rows.contains("- tests/test_new.py:2 test"));
+    CHECK(hosts == "New hosts in the code: open-rates.api (send.sh:1)");
+    CHECK(walks == 2); // one diff of the working tree, one list; HEAD's reads no file
+}
 
 TEST_CASE("loosened: a check the merged base changed is not the run's", "[app][slow]") {
     Team team;

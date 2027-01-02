@@ -46,9 +46,9 @@ class GhRunner;
 
 struct BashOptions {
     std::chrono::milliseconds default_silence{120'000};
-    // A shorter silence_ms is raised to this: taken for a poll interval, 1000 killed a `pip
-    // install` that had not printed yet.
-    std::chrono::milliseconds min_silence{10'000};
+    // A shorter silence_ms is not used: taken for a poll interval, 1000 killed a `pip install` that
+    // had not printed yet.
+    std::chrono::milliseconds min_silence{120'000};
     // What silence is measured with (JobSpec::clock).
     std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{

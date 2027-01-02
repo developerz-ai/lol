@@ -4308,7 +4308,10 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3:free", "judge").empty());
     // A spawner's choice always wins, off included: said, since left out it would think anyway.
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "worker:1", provider::Reasoning::low) == "low");
-    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off) == "none");
+    // To this one as its least level: it cannot stop. OpenRouter's list has it `"mandatory": true`,
+    // for whichever host serves it, and its docs say not to send such a model `none`, as the model
+    // rejects it (Reasoning tokens § Discovering per-model reasoning options, 2027-01-02).
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off) == "low");
 
     // `/effort`: main and the workers think that much, from the next request on.
     const std::string glm = "openrouter/z-ai/glm-5.3";
@@ -4318,7 +4321,7 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     CHECK(sent_reasoning(glm + ":free", "main").empty()); // it cannot think
     CHECK(sent_reasoning(glm, "worker:1", R::low) == "low");
     hub.set_effort(R::off);
-    CHECK(sent_reasoning(glm, "main") == "none");
+    CHECK(sent_reasoning(glm, "main") == "low");   // mandatory, as above
     CHECK(sent_reasoning(glm, "judge") == "high"); // a judge keeps at least its own
     CHECK(sent_reasoning(glm, "review:src/net") == "high");
     // Over high: for main and the workers alone, and only as far as the model goes.

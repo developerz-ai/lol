@@ -84,7 +84,8 @@ constexpr std::array<Vendor, 8> kVendors{{
 }};
 
 // "GLM-5.4, GLM-5.3 and GLM-5.3-Flash use forced thinking and cannot be disabled" (docs.z.ai,
-// thinking mode, 2027-01-02). A later one says so with a 400.
+// thinking mode, 2027-01-02), and OpenRouter's list has them as `"mandatory": true`, whoever
+// serves them. A later one says so with a 400.
 constexpr std::array<std::string_view, 2> kAlwaysThink{"glm-5.3", "glm-5.4"};
 
 bool host_is(std::string_view host, std::string_view domain) {

@@ -67,7 +67,7 @@ $ echo $?
 The `next:` line, on stderr, is the command that goes on with this run, with the same caps, also when other runs have finished in the project since. With `--json` it is `continue` in the `done` event, too. After exit 2 the lines before it say what is wrong (`lol: …`) and what to do (`fix: …`), with `--json` as without.
 
 ## When it needs you
-When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It stops with exit 4 and prints what it needs:
+When the task needs something only you have (a key, a service, a decision the repo cannot settle), `lol -p` does not guess. It does and commits what needs no answer, then stops with exit 4 and prints what it needs (a key by its name; lol never asks for its value):
 ```
 $ lol -p "deploy the docs site" </dev/null
 Needs input: lol stopped to ask.

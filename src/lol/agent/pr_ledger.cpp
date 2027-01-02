@@ -75,8 +75,12 @@ bool same_commit(std::string_view a, std::string_view b) {
     return n >= 7 && a.substr(0, n) == b.substr(0, n);
 }
 
+std::string_view state_shown(const PrEntry& e) {
+    return e.in_review && e.state == "open" ? "waits for review" : std::string_view(e.state);
+}
+
 std::string ledger_line(const PrEntry& e) {
-    std::string out = std::format("#{} {}", e.number, e.state.empty() ? "open" : e.state);
+    std::string out = std::format("#{} {}", e.number, e.state.empty() ? "open" : state_shown(e));
     if (!e.base.empty()) {
         out += " base=" + e.base;
     }
@@ -172,6 +176,14 @@ void PrLedger::upsert(const PrEntry& entry) {
     }
     if (notify) {
         notify(merged_now);
+    }
+}
+
+void PrLedger::note_review(int number, bool waits) {
+    const std::scoped_lock lock(mu_);
+    const auto it = std::ranges::find(entries_, number, &PrEntry::number);
+    if (it != entries_.end()) {
+        it->in_review = waits;
     }
 }
 

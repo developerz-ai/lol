@@ -93,6 +93,12 @@ private:
     std::vector<double> spends_;
 };
 
+// What one look at the change tells the judge.
+struct JudgedChange {
+    std::string loosened{}; // the checks that grade the run, a row each (Evidence::loosened)
+    std::string hosts{};    // whom the code calls now (Evidence::hosts)
+};
+
 struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
@@ -105,11 +111,8 @@ struct Judging {
     // Did the user type something that no round has read yet? Asked at a `met`, where the run would
     // end without it; unset: a line that late is the next message (the REPL).
     std::function<bool()> user_waits{};
-    // What the run did so far to the checks that grade it, a row each (Evidence::loosened). Asked
-    // before each verdict of a run that changed something.
-    std::function<boost::asio::awaitable<std::string>()> loosened{};
-    // The hosts it put into the code so far (Evidence::hosts), asked for beside that.
-    std::function<boost::asio::awaitable<std::string>()> hosts{};
+    // Asked before each verdict of a run that changed something.
+    std::function<boost::asio::awaitable<JudgedChange>()> change{};
     // The data files in the checkout that changed since the run began, a row each
     // (Evidence::data). Asked before every verdict: one that git ignores is in no diff.
     std::function<boost::asio::awaitable<std::string>()> data{};

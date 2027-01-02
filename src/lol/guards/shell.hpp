@@ -29,6 +29,11 @@ struct Redir {
     bool literal = false; // a here-document with a quoted delimiter
 };
 
+// Where `$'…'` at text[i] ends, on its last quote; the end of `text` when there is none. `said`
+// gets what it stands for, but a character by its Unicode number (`\u00e9`) as it is written.
+[[nodiscard]] std::size_t
+ansi_end(std::string_view text, std::size_t i, std::string* said = nullptr);
+
 // What stands between a command and the next one.
 enum class Link : std::uint8_t { next, and_then, or_else, pipe, background };
 

@@ -98,6 +98,7 @@ asio::awaitable<std::expected<std::string, Failed>> attempt(GhRunner& gh,
                                                             const std::filesystem::path& cwd) {
     const auto& f = look.status.facts;
     gh.state().note_merging(f.url);
+    gh.state().end_review(f.url); // else it takes this merge for somebody's
     // Never --delete-branch: gh would then also delete the local branch and switch the user's
     // checkout; the remote branch goes in a call of its own once GitHub says merged.
     std::vector<std::string> argv{"pr", "merge", std::to_string(f.number)};
@@ -224,6 +225,7 @@ delete_head(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
 // A merge asked for twice, or somebody (the merge queue) was faster.
 asio::awaitable<ToolResult>
 merged_before(GhRunner& gh, std::int64_t pr, const PrFacts& f, const Ctx& ctx) {
+    gh.state().end_review(f.url);
     const auto done = co_await read_back(gh, pr, ctx.cwd);
     const auto merge_sha = done ? str_at(*done, {"mergeCommit", "oid"}) : std::string();
     std::string receipt;
@@ -262,6 +264,22 @@ std::string users_command(const PrFacts& f, const Decision& d, bool own) {
                        named);
 }
 
+// Changes somebody requested are all that is left: only who did can lift that, once they are made.
+// What is said about the wait for them; empty when lol does not wait. Not as an admin, for whom a
+// missing review is no end (decision 007), nor for a login that may not merge at all.
+asio::awaitable<std::string> held_by_reviewer(GhRunner& gh, const Status& s, const Ctx& ctx) {
+    const auto& f = s.facts;
+    if (!gh.state().on_review || s.decision.verdict != Verdict::threads ||
+        f.unresolved_threads > 0) {
+        co_return std::string();
+    }
+    const auto repo = co_await repo_info(gh, ctx.cwd);
+    if (!repo || (repo->viewer_permission != "WRITE" && repo->viewer_permission != "MAINTAIN")) {
+        co_return std::string();
+    }
+    co_return "\n" + watch_review(s, Watcher(ctx), ctx.cwd);
+}
+
 // What every attempt to merge goes through, right before it: the PR as GitHub has it now is green,
 // still at the head of the look before (when there was one), holds the base's tip, and nobody's
 // words wait to be read. The result that ends the merge here; nullopt: try it. `refused`: what
@@ -280,6 +298,7 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     }
     look.text = (co_await settle_status(gh, *s, ctx.cwd)).text;
     look.status = std::move(*s);
+    note_shown(gh.state(), look.status);
     const auto& f = look.status.facts;
     const auto verdict = look.status.decision.verdict;
     if (f.state == "MERGED") {
@@ -289,10 +308,12 @@ gate(GhRunner& gh, std::int64_t pr, Look& look, const std::string& refused, cons
     const bool behind_only = verdict == Verdict::unmergeable && f.merge_state == "BEHIND" &&
                              !f.draft && f.mergeable == "MERGEABLE";
     if (f.state != "OPEN" || (verdict != Verdict::green && !behind_only)) {
-        co_return stop(std::format("not merged: PR #{} is not green\n{}{}",
+        const auto watched = co_await held_by_reviewer(gh, look.status, ctx);
+        co_return stop(std::format("not merged: PR #{} is not green\n{}{}{}",
                                    pr,
                                    look.text,
-                                   users_command(f, look.status.decision, of_project(ctx))));
+                                   users_command(f, look.status.decision, of_project(ctx)),
+                                   watched));
     }
     if (!head.empty() && f.head_sha != head) {
         co_return stop(std::format("not merged: the head moved from {} to {} meanwhile\n{}",
@@ -439,13 +460,18 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
                                        look.text));
         }
         if (role != "ADMIN") {
+            const auto watched = look.status.facts.review_decision == "REVIEW_REQUIRED"
+                                     ? watch_review(look.status, Watcher(ctx), ctx.cwd)
+                                     : std::string();
             co_return fail(std::format(
-                "blocked: needs admin: GitHub still holds {} against a green head ({}). Report the "
-                "block; nothing else to try\n{}",
+                "blocked: {}: GitHub still holds {} against a green head ({}). {}; nothing else to "
+                "try\n{}",
+                watched.empty() ? std::string_view("needs admin") : kWaitsForReview,
                 rule,
                 !repo          ? "the permission could not be read: " + repo.error()
                 : role.empty() ? std::string("the gh login is of unknown role, not ADMIN")
                                : std::format("the gh login is {}, not ADMIN", role),
+                watched.empty() ? "Report the block" : watched,
                 look.text));
         }
         if (auto forced = co_await attempt(*gh, look, method, true, ctx.cwd); !forced) {

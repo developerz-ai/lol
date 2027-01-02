@@ -56,6 +56,7 @@
 #include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/code_index.hpp"
+#include "lol/tools/forge/gh.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
@@ -90,10 +91,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-namespace lol::tools::forge {
-class ProcessGhRunner;
-}
 
 namespace lol::app {
 
@@ -543,8 +540,7 @@ private:
     // these, and the report names them. The checks it loosened (09 § No gate loosening), whom the
     // code talks to now, and its commits that stayed here, unless the user wants them to.
     [[nodiscard]] RunStart run_start(const Running& now) const;
-    [[nodiscard]] boost::asio::awaitable<std::string> loosened(const Running& now);
-    [[nodiscard]] boost::asio::awaitable<std::string> hosts(const Running& now);
+    [[nodiscard]] boost::asio::awaitable<agent::JudgedChange> judged_change(const Running& now);
     [[nodiscard]] boost::asio::awaitable<std::string> unpushed(const Running& now);
     // The report of a run that stopped to ask. `said`: what it reported before that.
     [[nodiscard]] static std::string asks_report(const std::vector<agent::Question>& asked,
@@ -591,6 +587,9 @@ private:
 
     // Called when something arrives for main; tells the waker unless a run hears it.
     void news();
+    // A PR begins to wait for a person's review, or no longer does: for the ledger, and a line on
+    // the screen where main does not hear of it. Any thread.
+    void in_review(const tools::forge::InReview& pr);
     void listen_for_news();
 
     [[nodiscard]] std::expected<Helpers, Error> make_helpers();
@@ -667,6 +666,8 @@ private:
     [[nodiscard]] std::expected<store::Session, Error> choose_resumed();
     // Takes over the sessions this directory had under the name it had before, and says so.
     void adopt_moved();
+    // Of the open session: which directory it works in. Under db_mutex_.
+    void note_place();
     // `lol -c` from elsewhere in the repo goes on in the directory the session ran in, where its
     // history's relative paths point; when that is gone, main is told the directory changed.
     void follow_session_cwd(const store::Session& row);
@@ -714,9 +715,8 @@ private:
     void none_under_way();
     // Keeps `row` for lol.db, and writes it at once unless saves fail already. Under db_mutex_.
     void record_usage(store::UsageRow row);
-    // Writes `used_` and `title_`. Under db_mutex_.
-    store::Result<void> write_due();
-    // The same by themselves, not with a save.
+    // Writes `used_` and `title_`, in a transaction of their own; what fails stays for the next
+    // time. Under db_mutex_.
     void save_due();
     // What the user is told when saving begins to fail, and when it works again: hours of work that
     // would be lost with lol went on without a word. Under db_mutex_; to be said without it.
@@ -734,7 +734,7 @@ private:
         std::chrono::system_clock::time_point at;
     };
 
-    // What lol.db has not taken yet, for the next save; under db_mutex_.
+    // What lol.db has not taken yet, for after the next save; under db_mutex_.
     std::vector<Used> used_;
     std::string title_;
     // Lines not stored yet. A lock of its own, held for no call: the REPL's thread never waits for
@@ -992,6 +992,7 @@ private:
     std::string message_;                  // set_message()'s; guarded by agent_mutex_
     std::optional<LastReport> last_;       // guarded by agent_mutex_
     std::string plan_;                     // note_plan()'s; guarded by agent_mutex_
+    tools::forge::ReviewsKept reviews_;    // of the lol before, for this one to go on with
     std::vector<std::string> under_way_;   // WorkState's; guarded by agent_mutex_
     // Of the current request, kept between two, where background agents still work, and stored: the
     // next plain line goes on with it. Guarded by agent_mutex_.

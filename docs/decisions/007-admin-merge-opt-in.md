@@ -28,4 +28,11 @@
 - lol still goes past a red or pending check, an open thread or requested changes on nobody's word. A user who wants such a PR merged does it themselves, `!gh pr merge 7 --squash` at the prompt: their own command, which no model types. The refusal names it.
 - Two ways to say it to lol were built and taken out before they shipped. Reading English took "I don't want you to merge it although it is red" for a yes. One exact line, `merge #7 although it is red`, was safe to read, but it gave lol a door past its own gates that the user never needed, as they have `gh`.
 
+**Changed 2027-01-02.** lol goes on when the review comes.
+- Where a review is required and the user is no admin, the run ended at `blocked: needs admin`. The colleague approved an hour later, lol sat open in its terminal, and nothing happened until the user came back and typed "go on". Most teams work that way, so most runs did not end in a merge.
+- An open lol now watches such a PR, without a model, and goes on by itself when a person of the repository has approved it, asked for changes or commented ([15 § 3b](../idea/15-contracts.md#3b-forge-pr-and-pr_write-built-in-github-via-gh)). The report still says that the PR waits.
+- The bar for a merge is the same. Nobody is waited for where GitHub requires no review, an admin's merge goes past a missing one as before, and `lol -p` still ends with the report: nobody would see it sit there for days.
+- Only who can write to the repository wakes it: on a public one, anybody could otherwise spend the user's money with a comment.
+- No flag: who wants to take it from there closes lol, or presses Esc when it goes on.
+
 2026-12-15

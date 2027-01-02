@@ -57,14 +57,16 @@ public:
         REQUIRE(head.has_value());
         start_.commit = head->out.substr(0, head->out.find('\n'));
         start_.at = std::chrono::system_clock::now();
-        before_ = block_on(lol::app::hosts_since(shell_, dir_ / "me", start_.commit, limits));
+        before_ = lol::app::hosts_of(
+            block_on(lol::app::tree_change(shell_, dir_ / "me", start_.commit)), limits);
     }
 
     // Did it read all there was?
     [[nodiscard]] bool knows_the_start() const { return before_.has_value(); }
 
     [[nodiscard]] std::string line() {
-        return block_on(lol::app::new_hosts(shell_, dir_ / "me", start_, before_, limits_));
+        const auto change = block_on(lol::app::run_change(shell_, dir_ / "me", start_));
+        return block_on(lol::app::new_hosts(shell_, dir_ / "me", change, before_, limits_));
     }
 
 private:

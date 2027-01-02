@@ -459,11 +459,10 @@ std::shared_ptr<Session::PendingGate> Session::look_at_gate(ProcessShell& shell)
         asio::make_strand(io_),
         [](ProcessShell& git, fs::path cwd) -> asio::awaitable<GateBefore> {
             auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd);
-            auto loosened = co_await loosened_since(git, cwd, commit);
-            auto hosts = co_await hosts_since(git, std::move(cwd), commit);
+            const auto change = co_await tree_change(git, std::move(cwd), commit);
             co_return GateBefore{.commit = std::move(commit),
-                                 .loosened = std::move(loosened),
-                                 .hosts = std::move(hosts)};
+                                 .loosened = loosened_by(change),
+                                 .hosts = hosts_of(change)};
         }(shell, cwd_),
         [gate](const std::exception_ptr& error, GateBefore value) {
             if (error) { // it stays "git did not answer"
@@ -500,9 +499,8 @@ Session::record_start(Unfinished& run,
     auto user_work = co_await agent::record_user_work(git, cwd_);
     auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd_);
     if (commit != found.commit) { // committed while the model thought: not this run's doing
-        found.loosened = co_await loosened_since(git, cwd_, commit);
-        found.hosts = co_await hosts_since(git, cwd_, commit);
-        found.commit = commit;
+        const auto change = co_await tree_change(git, cwd_, commit);
+        found = {.commit = commit, .loosened = loosened_by(change), .hosts = hosts_of(change)};
     }
     const bool goes_on = !run.start_commit.empty();
     // What it committed before it stopped is its work, too. Commits since then are not, and a
@@ -1043,8 +1041,7 @@ asio::awaitable<agent::RunResult> Session::drive(Running& now,
         .report = &now.reported,
         .running = [this] { return background_work(); },
         .user_waits = [this] { return launch_.run.headless && inbox_->user_waits(); },
-        .loosened = [this, &now] { return loosened(now); },
-        .hosts = [this, &now] { return hosts(now); },
+        .change = [this, &now] { return judged_change(now); },
         .data =
             [this, &now] {
                 const auto& run = now.work.run.so_far;

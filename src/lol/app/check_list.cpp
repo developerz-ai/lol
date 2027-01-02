@@ -28,6 +28,12 @@ bool no_program(int exit) {
     return exit == 126 || exit == 127;
 }
 
+// What a check is called in a row: `/home/me/env/bin/pytest -q` is `pytest -q`, or the place would
+// fill the row and its name be what is cut.
+std::string name_of(std::string_view check) {
+    return std::string{agent::first_line(by_program(check), kNameLength)};
+}
+
 // Whether `line` runs `command`: `bin/check src` does run `bin/check`, `bin/check-it` does not.
 bool runs(std::string_view line, std::string_view command) {
     constexpr std::string_view kBetween = " \t;&|()";
@@ -190,9 +196,7 @@ bool CheckList::ran(const CheckFact& check, Ran ran) {
 
 void CheckList::other(const CheckFact& run, std::uint64_t started) {
     if (run.exit && (!other_ || other_->started <= started)) {
-        other_ = {.run = {.command = std::string{agent::first_line(run.command, kNameLength)},
-                          .exit = *run.exit},
-                  .started = started};
+        other_ = {.run = {.command = name_of(run.command), .exit = *run.exit}, .started = started};
     }
 }
 
@@ -211,11 +215,12 @@ std::vector<CheckList::Check> CheckList::checks() const {
     out.reserve(entries_.size());
     for (const auto& e : entries_) {
         if (e.check.exit) {
-            out.push_back({.command = std::string{agent::first_line(e.check.command, kNameLength)},
+            out.push_back({.command = name_of(e.check.command),
                            .whole = e.check.command,
                            .line = e.ran.line,
                            .exit = *e.check.exit,
                            .suite = e.check.suite,
+                           .absent = e.check.absent,
                            .took = e.ran.took,
                            .standing = e.standing,
                            .as_of = e.ran.as_of,
@@ -227,9 +232,8 @@ std::vector<CheckList::Check> CheckList::checks() const {
 
 std::vector<PastCheck> CheckList::hidden() const {
     const auto told = [](const Entry& e) {
-        return PastCheck{.command = std::string{agent::first_line(e.check.command, kNameLength)},
-                         .exit = -1,
-                         .hidden_by = e.check.hidden_by};
+        return PastCheck{
+            .command = name_of(e.check.command), .exit = -1, .hidden_by = e.check.hidden_by};
     };
     std::vector<PastCheck> out;
     const Entry* last = nullptr;
@@ -274,7 +278,7 @@ std::string what_runs(std::string_view command) {
                                                                    "--tb=short",
                                                                    "-count=1"};
     std::string out;
-    for (const auto& word : words_of(command)) {
+    for (const auto& word : words_of(by_program(command))) {
         if (std::ranges::find(kHowItIsTold, std::string_view{word}) == kHowItIsTold.end()) {
             out += " " + word;
         }
@@ -370,7 +374,7 @@ std::vector<std::string> told_once(std::vector<Untold> checks) {
 } // namespace
 
 PastCheck cut_off(std::string_view command, std::chrono::milliseconds after) {
-    return {.command = std::string{agent::first_line(command, kNameLength)},
+    return {.command = name_of(command),
             .exit = kCutOff,
             .hidden_by = "stopped after " +
                          ui::show::duration(std::chrono::floor<std::chrono::seconds>(after))};
@@ -437,7 +441,7 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
     const CheckList::Check* no_run = nullptr;
     for (const auto& check : checks) {
         const auto still = check.standing.still;
-        if (no_program(check.exit)) {
+        if (check.absent || no_program(check.exit)) {
             no_run = &check;
         } else if (still == Still::holds) {
             (check.exit == 0 ? out.verified : out.failed)

@@ -419,13 +419,7 @@ Result<std::string> Maintenance::sessions() {
         // The repo (or the cwd outside a repo) no longer exists: nothing can resume there. Unless
         // its parent is gone too (a disk not mounted, a moved home), or it may come back or be
         // somewhere else (restored, renamed): its sessions go once none was used for 30 days.
-        if (!places::gone(scope)) {
-            if (auto noted = places::note(*db_, scope); !noted) {
-                return std::unexpected(noted.error());
-            }
-            continue;
-        }
-        if (!exists(fs::path{scope}.parent_path().string())) {
+        if (!places::gone(scope) || !exists(fs::path{scope}.parent_path().string())) {
             continue;
         }
         auto left = sessions::latest(*db_, scope);
@@ -447,7 +441,7 @@ Result<std::string> Maintenance::sessions() {
             gone += removed->size();
         }
     }
-    if (auto forgotten = places::forget_empty(*db_); !forgotten) {
+    if (auto forgotten = places::forget_deleted(*db_); !forgotten) {
         return std::unexpected(forgotten.error());
     }
     return std::format("pruned {} sessions, dropped {} of deleted dirs", pruned, gone);

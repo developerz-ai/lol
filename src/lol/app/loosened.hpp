@@ -1,10 +1,7 @@
 #pragma once
 
-#include "lol/app/gate_baseline.hpp"
-#include "lol/app/shell.hpp"
+#include "lol/app/tree_change.hpp"
 #include "lol/guards/guards.hpp"
-
-#include <boost/asio/awaitable.hpp>
 
 #include <cstddef>
 #include <filesystem>
@@ -23,10 +20,9 @@ struct Loosened {
     std::filesystem::path top{};             // the checkout, which the files are named from
 };
 
-// What the tree loosens against `commit` (09 § No gate loosening), nullopt when git does not say.
-// The diff is scanned file by file as git streams it, however large; the new files one at a time.
-[[nodiscard]] boost::asio::awaitable<std::optional<Loosened>>
-loosened_since(ProcessShell& shell, std::filesystem::path cwd, std::string commit);
+// What `change` loosens, its new files included, each scanned by itself; nullopt when git did not
+// say what it is.
+[[nodiscard]] std::optional<Loosened> loosened_by(const std::optional<TreeChange>& change);
 
 // Files in the report: a codemod that skips a thousand tests is told in a screenful.
 inline constexpr std::size_t kLoosenedShown = 40;
@@ -35,17 +31,15 @@ inline constexpr std::size_t kLoosenedWhenCut = 3;
 // To the judge, who asks about each file.
 inline constexpr std::size_t kLoosenedJudged = 400;
 
-// What the run loosened since `start`, a `- file:line what` row each, at most `most` and then how
+// What the run's `change` loosened, a `- file:line what` row each, at most `most` and then how
 // many more: not what it took in with a merge, a pull or a rebase (gate_baseline), nor what
 // `before` holds, the tree's own at the start. A coverage floor counts from where the user had put
 // it, committed or not. `Cannot tell what this run changed …` when git did
 // not record which changes are the run's. Empty when it is nothing, or git does not answer
 // (nullopt: nor did it then).
-[[nodiscard]] boost::asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
-                                                                std::filesystem::path cwd,
-                                                                RunStart start,
-                                                                std::optional<Loosened> before,
-                                                                std::size_t most = kLoosenedJudged);
+[[nodiscard]] std::string loosened_rows(const RunChange& change,
+                                        const std::optional<Loosened>& before,
+                                        std::size_t most = kLoosenedJudged);
 
 // Those rows for a reader: a line for each file, the files with a check that is off first, at most
 // `most` of them and then how many more. It opens with the worst in the file, then says the rest,

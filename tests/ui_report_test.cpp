@@ -70,6 +70,8 @@ TEST_CASE("ui report: a narrow head keeps what a reader wants first", "[ui]") {
     r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "open"}};
     CHECK(report_head(r, 45, Style{}) == "done · 1 PR merged · 1 open · 41m · $6.10 ·…");
     CHECK(render_report(r, 45, Style{}).back() == report_head(r, 45, Style{}));
+    r.prs.back().state = "waits for review"; // as open as any
+    CHECK(report_head(r, 45, Style{}).starts_with("done · 1 PR merged · 1 open · "));
 }
 
 TEST_CASE("ui report: a PR that waits for a person says where it is", "[ui]") {

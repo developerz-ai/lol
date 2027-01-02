@@ -290,140 +290,140 @@ defmodule App.Worker do
 end
 === notes.md
 def not_code():
-=== names
-Shape
-Point
-SHAPE_MAX
-SHAPE_AREA
-Corner
-Points
-shape_id
-Drawable
-Bits
-area
-empty
+=== index
+Shape	src/shapes/shape.hpp:10 Shape
+Point	src/shapes/shape.hpp:6 Point
+SHAPE_MAX	src/shapes/shape.hpp:2 SHAPE_MAX
+SHAPE_AREA	src/shapes/shape.hpp:3 SHAPE_AREA
+Corner	src/shapes/shape.hpp:16 Corner
+Points	src/shapes/shape.hpp:17 Points
+shape_id	src/shapes/shape.hpp:18 shape_id
+Drawable	src/shapes/shape.hpp:19 Drawable
+Bits	src/shapes/shape.hpp:20 Bits
+area	app/models/cache.py:5 area	src/shapes/shape.cpp:9 Circle::area	src/shapes/shape.cpp:20 area
+empty	src/shapes/shape.hpp:14 empty
 draw
-shapes
-geo::shapes
-shapes::Shape
+shapes	src/shapes/shape.cpp:2 geo::shapes	src/shapes/shape.hpp:4 geo::shapes
+geo::shapes	src/shapes/shape.cpp:2 geo::shapes	src/shapes/shape.hpp:4 geo::shapes
+shapes::Shape	src/shapes/shape.hpp:10 Shape
 Circle
-~Circle
-Circle::area
-Circle::~Circle
-Shape::area
-Shape::empty
+~Circle	src/shapes/shape.cpp:12 Circle::~Circle
+Circle::area	src/shapes/shape.cpp:9 Circle::area
+Circle::~Circle	src/shapes/shape.cpp:12 Circle::~Circle
+Shape::area	app/models/cache.py:5 area	src/shapes/shape.cpp:20 area
+Shape::empty	src/shapes/shape.hpp:14 empty
 kSides
-helper
+helper	src/shapes/shape.cpp:5 helper
 helper_of
-clamp_to
-names_of
+clamp_to	src/shapes/shape.cpp:14 clamp_to
+names_of	src/shapes/shape.cpp:23 names_of
 collect
 most
-mutex
-mutex_init
-mutex_lock
-__mutex_lock_slow
-mutex_trylock
-mutex_state
+mutex	include/legacy.h:2 mutex
+mutex_init	include/legacy.h:5 mutex_init
+mutex_lock	include/legacy.h:10 mutex_lock
+__mutex_lock_slow	include/legacy.h:7 __mutex_lock_slow
+mutex_trylock	include/legacy.h:14 mutex_trylock
+mutex_state	include/legacy.h:17 mutex_state
 LOCKED
 lock
-CRLF_MAX
-crlf_open
-MAX_ROWS
-DEFAULT
+CRLF_MAX	src/windows.c:1 CRLF_MAX
+crlf_open	src/windows.c:2 crlf_open
+MAX_ROWS	app/models/store.py:1 MAX_ROWS
+DEFAULT	app/models/store.py:2 DEFAULT
 lower
-Store
+Store	app/models/store.py:6 Store
 LIMIT
-__init__
-get
-_read
-open_store
-inner
-Cache
-Cache.get
-Store.get
-Cache::get
-Options
-Handler
-Mode
-Wire
-ApiClient
+__init__	app/models/store.py:9 __init__
+get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+_read	app/models/store.py:15 _read
+open_store	app/models/store.py:19 open_store
+inner	app/models/store.py:20 inner
+Cache	app/models/cache.py:1 Cache
+Cache.get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Store.get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Cache::get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Options	web/src/api.ts:1 Options
+Handler	cmd/server/main.go:7 Handler	web/src/api.ts:4 Handler
+Mode	web/src/api.ts:5 Mode
+Wire	web/src/api.ts:6 Wire
+ApiClient	web/src/api.ts:7 ApiClient
 constructor
-create
-loadAll
-rows
-toRow
-local
-VERSION
-main
-$emit
+create	web/src/api.ts:15 create
+loadAll	web/src/api.ts:19 loadAll
+rows	php/Mailer.php:5 rows
+toRow	web/src/api.ts:23 toRow
+local	web/src/api.ts:24 local
+VERSION	web/src/api.ts:27 VERSION
+main	cmd/server/main.go:18 main	web/src/api.ts:28 main
+$emit	web/src/store.js:1 $emit
 emit
 _cache
-pick$
+pick$	web/src/store.js:5 pick$
 pick
-walkAll
-Table
-size
-render
+walkAll	web/src/store.js:6 walkAll
+Table	web/src/store.js:9 Table
+size	web/src/store.js:11 size
+render	web/src/store.js:14 render
 bundled
 declared
-Server
-Serve
-ErrClosed
-defaultPort
-run
-parser
-Parser
-Token
-Visit
-visit
+Server	cmd/server/main.go:3 Server
+Serve	cmd/server/main.go:14 Serve
+ErrClosed	cmd/server/main.go:11 ErrClosed
+defaultPort	cmd/server/main.go:12 defaultPort
+run	cmd/server/main.go:22 run
+parser	crates/core/src/lib.rs:1 parser
+Parser	crates/core/src/lib.rs:2 Parser
+Token	crates/core/src/lib.rs:5 Token
+Visit	crates/core/src/lib.rs:6 Visit
+visit	crates/core/src/lib.rs:7 visit
 new
-next_token
-token_of
-MAX_DEPTH
-COUNTER
-Result
-c_entry
-Main
-add
-listOf
-toString
-Greeter
-Pair
-User
-Registry
-greet
-shout
-Billing
-Invoice
-initialize
-charge!
+next_token	crates/core/src/lib.rs:13 next_token
+token_of	crates/core/src/lib.rs:17 token_of
+MAX_DEPTH	crates/core/src/lib.rs:20 MAX_DEPTH
+COUNTER	crates/core/src/lib.rs:21 COUNTER
+Result	crates/core/src/lib.rs:22 Result
+c_entry	crates/core/src/lib.rs:23 c_entry
+Main	java/src/Main.java:1 Main
+add	java/src/Main.java:2 add
+listOf	java/src/Main.java:5 listOf
+toString	java/src/Main.java:9 toString
+Greeter	java/src/Main.java:13 Greeter
+Pair	java/src/Main.java:15 Pair
+User	kotlin/App.kt:1 User
+Registry	kotlin/App.kt:2 Registry
+greet	kotlin/App.kt:3 greet
+shout	kotlin/App.kt:5 shout
+Billing	lib/billing.rb:1 Billing
+Invoice	lib/billing.rb:2 Invoice
+initialize	lib/billing.rb:3 initialize
+charge!	lib/billing.rb:6 charge!
 charge
-paid?
+paid?	lib/billing.rb:9 paid?
 paid
-total=
+total=	lib/billing.rb:13 total=
 total
-Error
-Billing::Error
-Mailer
-deliver
-Sends
-send_all
-build_all
-clean
-run-tests
+Error	lib/billing.rb:17 Billing::Error
+Billing::Error	lib/billing.rb:17 Billing::Error
+Mailer	php/Mailer.php:2 Mailer
+deliver	php/Mailer.php:3 deliver
+Sends	php/Mailer.php:8 Sends
+send_all	php/Mailer.php:10 send_all
+build_all	bin/build.sh:2 build_all
+clean	bin/build.sh:5 clean
+run-tests	bin/build.sh:8 run-tests
 tests
-trim
-split
-M.split
-deposit
-Account:deposit
-App.Worker
-Worker
-start_link
-loop
-valid?
-expect
+trim	lua/util.lua:1 trim
+split	lua/util.lua:4 M.split
+M.split	lua/util.lua:4 M.split
+deposit	lua/util.lua:6 Account:deposit
+Account:deposit	lua/util.lua:6 Account:deposit
+App.Worker	ex/worker.ex:1 App.Worker
+Worker	ex/worker.ex:1 App.Worker
+start_link	ex/worker.ex:2 start_link
+loop	ex/worker.ex:4 loop
+valid?	ex/worker.ex:6 valid?
+expect	ex/worker.ex:7 expect
 not_code
 no_such_name
 Foo::

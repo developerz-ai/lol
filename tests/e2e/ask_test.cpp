@@ -430,7 +430,8 @@ TEST_CASE("e2e: lol -p that reports a missing key as blocked is sent back, and e
              "ask",
              R"({"questions":[{"q":"Where is DEPLOY_TOKEN?","options":["I set it now","skip the deploy"]}]})"}},
          {Say{report("GUESSED")}}});
-    model.judge({ScriptedModel::not_met("end with `ask` for DEPLOY_TOKEN"), ScriptedModel::met()});
+    model.judge(
+        {ScriptedModel::not_met("end with `ask`, naming DEPLOY_TOKEN"), ScriptedModel::met()});
     Repl world{model};
     const auto ran = world.world().run(world.root(), {"-p", "fix the readme, then deploy"});
     REQUIRE(ran.has_value());

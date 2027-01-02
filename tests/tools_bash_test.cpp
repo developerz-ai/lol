@@ -257,7 +257,7 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     std::filesystem::create_directories(h.dir / "sub");
     const auto red = h.call(bash_tool(), cmd("./check.sh; cd sub; false"));
     CHECK(red.content.starts_with("exit=1 ("));
-    CHECK(red.content.ends_with("[exit codes: check.sh 3; cd 0; false 1]"));
+    CHECK(red.content.contains("[exit codes: check.sh 3; cd 0; false 1]\n[cwd is now "));
     CHECK(h.cwd.filename() == "sub");
     (void)h.call(bash_tool(), cmd("cd .."));
     // Stopped by `set -e`, the rest never ran.
@@ -399,10 +399,13 @@ TEST_CASE("bash: a cd out of the repo lasts one command, and is said", "[tools][
         h.call(write_tool(), {{"path", "README.md"}, {"content", "in the repo\n"}}).is_error);
     CHECK(slurp(h.dir, "README.md") == "in the repo\n");
     CHECK_FALSE(std::filesystem::exists(elsewhere / "README.md"));
-    // Inside the repo a cd stays, and costs no word.
-    const auto moved = h.call(bash_tool(), cmd("cd sub"));
-    CHECK_FALSE(moved.content.contains("cwd"));
+    // Inside the repo a cd stays, and only the call that moved says so: `cd docs && ls`, and the
+    // `make test` of the next call found no Makefile.
+    const auto moved = h.call(bash_tool(), cmd("cd sub; echo ok"));
+    CHECK(moved.content.ends_with("\nok\n[cwd is now " + (h.dir / "sub").string() +
+                                  ", for the later calls too]"));
     CHECK(h.cwd.filename() == "sub");
+    CHECK_FALSE(h.call(bash_tool(), cmd("cd ../sub && cd .")).content.contains("cwd"));
     (void)h.call(bash_tool(), cmd("cd /"));
     CHECK(h.cwd.filename() == "sub"); // back where it was, not at the root
 }
@@ -1611,33 +1614,28 @@ TEST_CASE("a background command given silence_ms is still killed for silence",
     CHECK(notes[0].find("[killed by lol: silence") != std::string::npos);
 }
 
-TEST_CASE("a silence_ms too short to mean a silence is raised, and the result says so",
-          "[tools][bash]") {
+TEST_CASE("a silence_ms too short to mean a silence is not used, without a word", "[tools][bash]") {
     // 1000, meant as a poll interval, killed a background `pip install` before it had printed.
-    lol::test::FakeSteadyClock clock;
     lol::test::ToolHarness h;
-    h.services.bash.clock = clock.fn();
-    h.services.bash.min_silence = 4 * kQuiet;
+    h.services.bash.min_silence = 20 * kQuiet;
     h.services.bash.fast_fail_window = milliseconds(1);
     auto args = cmd("sleep 30");
     args["background"] = true;
     args["silence_ms"] = kQuiet.count();
+    const auto server = h.call(bash_tool(), args);
+    REQUIRE(server.content.starts_with("task bg_1 started"));
+    CHECK_FALSE(server.content.contains("silence_ms"));
+    args = cmd("sleep 0.5; echo done"); // silent for five times as long as it asks for
+    args["silence_ms"] = kQuiet.count();
     const auto r = h.call(bash_tool(), args);
-    REQUIRE(r.content.starts_with("task bg_1 started"));
-    CHECK(r.content.contains("[silence_ms 100 raised to 400: "));
-    for (int looks = 0; looks < 3; ++looks) {
-        clock.advance(kQuiet);
-        const auto seen = clock.reads();
-        REQUIRE(lol::test::run_until(h.io, [&] { return clock.reads() > seen; }));
-    }
+    CHECK(r.content.starts_with("exit=0 ("));
+    CHECK(r.content.ends_with("\ndone"));
     CHECK(h.tasks.running() == 1);
 
-    CHECK_FALSE(
-        h.call(bash_tool(), {{"command", "true"}, {"silence_ms", 400}}).content.contains("raised"));
     // 0 is "none given": the default, not a kill at once.
     CHECK(h.call(bash_tool(), {{"command", "true"}, {"silence_ms", 0}})
               .content.starts_with("exit=0"));
-    CHECK(BashOptions{}.min_silence == std::chrono::seconds(10));
+    CHECK(BashOptions{}.min_silence == BashOptions{}.default_silence);
 }
 
 TEST_CASE("each session's background tasks log to their own files", "[tools][bash][concurrency]") {

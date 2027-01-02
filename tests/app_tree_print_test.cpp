@@ -22,9 +22,11 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <random>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -361,6 +363,106 @@ TEST_CASE("app tree: a submodule with changes of its own is not known", "[app]")
     }
     write_file(r.root / "lib/README.md", "changed\n");
     CHECK(r.why_not() == "a submodule has changes of its own");
+}
+
+TEST_CASE("app tree: what changed beside a submodule is not taken for a change of its own",
+          "[app]") {
+    // Before: any file that still differed after the look was blamed on the submodule, and the
+    // agent's own notes are left out of it, so a checkout that tracks some in tmp/ had no print.
+    Repo r;
+    const auto lib = test::make_repo(r.run, r.dir / "other", false);
+    r.git({"-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.string(), "lib"});
+    r.write("tmp/notes.md", "one\n");
+    r.git({"add", "-f", "tmp/notes.md"});
+    r.commit("a submodule, and notes");
+    const auto before = r.read();
+    r.write("tmp/notes.md", "other\n");
+    CHECK(r.since(before).empty());
+    r.write("a.txt", "1\n");
+    CHECK(r.since(before) == Files{"a.txt"});
+}
+
+TEST_CASE("app tree: the print is the tree `git add -A` would write, on a random walk", "[app]") {
+    // The look adds what differs by name: a name that it misses, or that git passes over, would
+    // make the print an old one.
+    Repo r;
+    const auto seed = GENERATE(1U, 2U, 3U);
+    std::mt19937 dice(seed);
+    const auto pick = [&dice](std::size_t n) { return dice() % n; };
+    const std::vector<std::string> names{"a.txt",
+                                         "b.txt",
+                                         "d",
+                                         "d/x",
+                                         "d/y.c",
+                                         "e/f/g",
+                                         "-dash",
+                                         "[a]*",
+                                         ":top",
+                                         "sp ace",
+                                         "new\nline",
+                                         "ünï",
+                                         "x.log",
+                                         "clone",
+                                         "link/in",
+                                         "tmp/note"};
+    const auto by_git = [&r] {
+        const std::vector<std::string> argv{
+            "sh",
+            "-c",
+            "cp -p .git/index .git/copy && export GIT_INDEX_FILE=.git/copy && "
+            "git add -A -- . ':(exclude,glob)tm[p]' ':(exclude,glob)tm[p]/**' && git write-tree"};
+        const auto ran = run_command(argv, r.root);
+        REQUIRE(ran.has_value());
+        INFO(ran->err.shown());
+        REQUIRE(ran->exit == 0);
+        return ran->out.substr(0, ran->out.find('\n'));
+    };
+    std::string done;
+    for (int step = 0; step < 14; ++step) {
+        for (auto changes = 1 + pick(3); changes > 0; --changes) {
+            const auto& name = names[pick(names.size())];
+            const auto at = r.root / name;
+            std::error_code ec; // a step that does not fit the files as they are is none
+            const auto what = pick(9);
+            done += std::format("{} {}; ", what, name);
+            switch (what) {
+            case 0:
+                fs::remove_all(at, ec);
+                break;
+            case 1:
+                fs::rename(at, r.root / names[pick(names.size())], ec);
+                break;
+            case 2:
+                (void)run_command(std::vector<std::string>{"git", "add", "-Af", "--", name},
+                                  r.root);
+                break;
+            case 3:
+                (void)run_command(
+                    std::vector<std::string>{"git", "rm", "-rq", "--cached", "--", name}, r.root);
+                break;
+            case 4:
+                (void)run_command(std::vector<std::string>{"git", "add", "-N", "--", name}, r.root);
+                break;
+            case 5:
+                fs::permissions(at, fs::perms::owner_exec, fs::perm_options::add, ec);
+                break;
+            case 6:
+                fs::remove_all(r.root / "link", ec);
+                fs::create_directory_symlink("d", r.root / "link", ec);
+                break;
+            case 7:
+                r.write(".gitignore", pick(2) == 0 ? "*.log\nd/\n" : "*.txt\n");
+                break;
+            default:
+                fs::remove_all(at, ec);
+                fs::create_directories(at.parent_path(), ec);
+                std::ofstream(at) << pick(100);
+            }
+        }
+        INFO(done);
+        const auto want = by_git(); // names the walk's own copy: no file of the checkout
+        CHECK(r.read().tree == want);
+    }
 }
 
 TEST_CASE("app tree: where git cannot tell, it says why in plain words", "[app]") {

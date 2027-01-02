@@ -63,7 +63,7 @@ public:
     [[nodiscard]] bool keeps_warm(const Request& request);
 
     // The request that Request::keep_warm asks for: a reply without a word, whose usage says what
-    // was read. A 400 ends keeps_warm() for this model: nothing else of it is new to the host.
+    // was read. A 400 that names `max_tokens` ends keeps_warm() for this model.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
     keep_warm(const Request& request);
 

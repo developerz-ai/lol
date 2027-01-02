@@ -58,6 +58,17 @@ TEST_CASE("unfinished: the last report and a plan nobody has built are kept", "[
     CHECK(work_state_from("{}").last == LastReport{});
 }
 
+TEST_CASE("unfinished: the PRs that wait for a review are kept, with what main was told", "[app]") {
+    WorkState state;
+    state.reviews = {.prs = {"https://github.com/acme/widget/pull/12"},
+                     .told = {{"IC_1", "2026-12-14T12:00:00Z"}, {"PRR_1", ""}}};
+    const auto back = work_state_from(to_json(state)).reviews;
+    CHECK(back.prs == state.reviews.prs);
+    CHECK(back.told == state.reviews.told);
+    state.reviews.prs.clear(); // what was told is of use with one alone
+    CHECK_FALSE(to_json(state).contains("reviews"));
+}
+
 TEST_CASE("unfinished: that a part of the cost was lol's own estimate is kept", "[app]") {
     CHECK(work_state_from(to_json(WorkState{.run = std::nullopt, .estimated = true})).estimated);
     const auto exact = to_json(WorkState{});

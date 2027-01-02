@@ -3,7 +3,6 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
-#include "lol/store/places.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
@@ -1131,20 +1130,4 @@ TEST_CASE("maintenance: copies of lists in a format no lol here reads any more g
         INFO(key);
         CHECK(kv::get(f.db, key).value() == "x");
     }
-}
-
-TEST_CASE("maintenance: retention remembers which directory each session's is", "[store]") {
-    Fixture f;
-    const auto work = f.dir.path() / "work";
-    const auto repo = make_repo(work / "shop");
-    const auto id = f.session_in(repo); // by a lol that noted nothing
-    REQUIRE(f.maintenance.sessions());
-    fs::rename(repo, work / "shop-api");
-    CHECK(places::adopt(f.db, (work / "shop-api").string(), f.paths.locks()).value() ==
-          repo.string());
-    CHECK(sessions::get(f.db, id).value().scope == (work / "shop-api").string());
-    // Without a session nothing of it stays.
-    REQUIRE(sessions::remove(f.db, id));
-    REQUIRE(f.maintenance.sessions());
-    CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM kv WHERE key LIKE 'place:%'").getInt() == 0);
 }

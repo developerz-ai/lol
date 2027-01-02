@@ -1585,6 +1585,33 @@ TEST_CASE("router: a host without that request gets none, and one that refuses i
         w.ask();
         CHECK(w.hour(2));
     }
+    SECTION("no credit, a spend cap, or a 400 of another matter: nothing learnt, nobody told") {
+        // Failure first: after a top-up every long wait wrote the context anew, for a week.
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{4});
+        const auto refusal = GENERATE(as<std::string>{},
+                                      fixture("anthropic/400-credit.http").body,
+                                      R"({"type":"error","error":{"type":"invalid_request_error",)"
+                                      R"("message":"You have reached your specified API usage )"
+                                      R"(limits. You will regain access on 2027-02-01."}})",
+                                      fixture("anthropic/400-content.http").body);
+        CAPTURE(refusal);
+        w.transport.push(response(400, refusal));
+        CHECK(w.keep() == Usage{});
+        CHECK(w.claude.quirks_for("claude-opus-5-5").keep_warm);
+        CHECK(w.kv.values.empty());
+        // The next request of the agent's meets it, and that one is told.
+        CHECK(w.listener.usage.size() == 1);
+        CHECK(w.listener.answers.size() == 1);
+        CHECK(w.listener.failovers.empty());
+        CHECK(w.listener.parks.empty());
+        CHECK(w.listener.skips.empty());
+        CHECK(w.listener.again.empty());
+        w.ask();
+        w.clock.advance(std::chrono::minutes{4});
+        w.reads();
+        CHECK(w.keep().cache_read == 150'000);
+    }
     SECTION("down for now: no refusal, and not asked on") {
         WarmWorld w;
         w.clock.advance(std::chrono::minutes{4});

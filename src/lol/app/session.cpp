@@ -22,6 +22,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/config.hpp"
@@ -737,6 +738,12 @@ std::expected<void, Error> Session::open_tools() {
     gh_->use([this] { return scrubber_.operator->(); }); // a renewed key replaces it
     gh_->state().wait_first /= test_clock_speed();
     gh_->state().wait_max /= test_clock_speed();
+    gh_->state().review_first /= test_clock_speed();
+    gh_->state().review_max /= test_clock_speed();
+    if (!launch_.run.headless) { // who stays open goes on when a person has reviewed a PR
+        gh_->state().home = repo_root_.empty() ? cwd_ : repo_root_;
+        gh_->state().on_review = [this](const tools::forge::InReview& pr) { in_review(pr); };
+    }
 
     heavy_ = std::make_unique<HeavyQueue>(paths_.db(),
                                           (repo_root_.empty() ? cwd_ : repo_root_).string(),
@@ -1073,6 +1080,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             }
         });
     listen_for_news();
+    tools::forge::watch_reviews_again(
+        {*gh_, io_.get_executor(), main_tools_.toolbox->reminders("main")}, reviews_);
     if (auto_staff_on_ && staff_board_->wants_picks()) {
         ask_picks();
     }
@@ -1180,7 +1189,26 @@ std::vector<std::string> Session::still_running() const {
             out.push_back(std::move(task.description));
         }
     }
+    for (const auto& url : gh_->state().in_review()) {
+        out.push_back(std::format("waiting for a review of #{}", url.substr(url.rfind('/') + 1)));
+    }
     return out;
+}
+
+void Session::in_review(const tools::forge::InReview& pr) {
+    auto& ledger = facts_->ledger();
+    const auto number = static_cast<int>(pr.pr);
+    // Another repository can have the same number.
+    if (const auto known = ledger.find(number);
+        known && (known->url.empty() || known->url == pr.url)) {
+        ledger.note_review(number, pr.state == tools::forge::kWaitsForReview);
+        if (pr.state == "merged" || pr.state == "closed") {
+            ledger.upsert({.number = number, .head_sha = pr.head_sha, .state = pr.state});
+        }
+    }
+    if (!pr.said.empty()) {
+        fanout_.on_notice(pr.said);
+    }
 }
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {

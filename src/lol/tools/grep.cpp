@@ -2,15 +2,15 @@
 // Both engines yield GrepFindings and share one renderer, so the model sees one format. rg's output
 // is streamed and rg is killed once it is far past max; the fallback reads its files side by side
 // and stops at max. `def` and `refs` go through the code graph where there is one
-// (tools/grep_graph.hpp), else through lol's own symbol index (tools/index.hpp).
+// (tools/grep_graph.hpp), else through lol's own table of definitions (tools/definitions.hpp).
 
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/code_index.hpp"
+#include "lol/tools/definitions.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/grep_graph.hpp"
-#include "lol/tools/index.hpp"
 #include "lol/tools/index_git.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/process.hpp"
@@ -1371,69 +1371,14 @@ repository_of(const search::GrepQuery& q, const Ctx& ctx) {
     co_return co_await gitq::toplevel(std::move(dir), ctx);
 }
 
-// The symbol index of the tree the search runs in, brought up to date: in a repo, tracked files by
-// blob id and changed or untracked ones by their bytes; outside one, every source file under the
-// search root by its bytes. Each tree has its own index and cache file. Returns the index and the
-// directory its paths are relative to.
-struct Indexed {
-    std::shared_ptr<symbols::Index> index;
-    std::filesystem::path base;
-};
-
-asio::awaitable<std::expected<Indexed, std::string>> symbol_index(
-    const search::GrepQuery& q, const std::optional<std::filesystem::path>& repo, const Ctx& ctx) {
-    std::error_code ec;
-    std::filesystem::path base =
-        repo.value_or(std::filesystem::is_directory(q.root, ec) ? q.root : q.root.parent_path());
-    std::optional<gitq::RepoFiles> files;
-    if (repo) {
-        auto listed = co_await gitq::repo_files(base, ctx);
-        if (!listed) {
-            co_return std::unexpected(std::move(listed.error()));
-        }
-        files = std::move(*listed);
-    }
-    std::vector<symbols::Source> sources;
-    if (files) {
-        auto skip = ctx.scratch_dir.lexically_relative(base).generic_string();
-        if (skip.starts_with("..") || skip == ".") {
-            skip.clear();
-        }
-        sources = symbols::sources_of(*files, skip);
-    }
-    auto index = symbols::index_for(
-        ctx.scratch_dir / "index" /
-        std::format("symbols-{:016x}.tsv", hash_bytes(base.lexically_normal().native())));
-    const auto& pool = ctx.services.blocking;
-    co_await offload(pool, [&](std::stop_token stop) {
-        if (!files) {
-            (void)search::walk(
-                search::WalkOptions{
-                    .root = base,
-                    .skip = {q.scratch},
-                    .rules = search::rules_for(base),
-                    .keep =
-                        [](std::string_view rel) { return symbols::language_of(rel).has_value(); },
-                    .pool = pool,
-                    .stop = stop},
-                [&](const search::WalkEntry& e) {
-                    sources.push_back(symbols::Source{.path = std::string(e.rel), .oid = {}});
-                    return true;
-                });
-        }
-        return index->refresh(base, sources, pool, stop);
-    });
-    co_return Indexed{.index = std::move(index), .base = std::move(base)};
-}
-
 struct Definitions {
     std::vector<search::Site> sites; // absolute, by path, line
     std::size_t namesakes = 0;       // left out: of the last name, and not known to be of `name`
 };
 
 // Where `name` is defined, inside the search root and the glob. `known`: by the graph, which tells
-// `A.close` from `B.close`; this index falls back to every `close`.
-Definitions definitions_of(const symbols::Index& index,
+// `A.close` from `B.close`; `hits` are of every `close` where none is spelled with its class.
+Definitions definitions_of(const std::vector<symbols::Hit>& hits,
                            const std::filesystem::path& base,
                            const search::GrepQuery& q,
                            std::string_view name,
@@ -1445,7 +1390,7 @@ Definitions definitions_of(const symbols::Index& index,
     }
     const bool told = !known.empty() && ulsp::last_name(name) != name;
     Definitions out{.sites = std::move(known)};
-    for (const auto& hit : index.find(name)) {
+    for (const auto& hit : hits) {
         search::Site site{.path = (base / hit.path).lexically_normal(), .line = hit.line};
         if (!scope.holds(site.path) || have.contains({site.path, site.line})) {
             continue;
@@ -1578,16 +1523,16 @@ asio::awaitable<ToolResult> symbol_lookup(
             known = co_await definitions_in_graph(q, name, top, ctx);
         }
     }
-    auto indexed = co_await symbol_index(q, *repo, ctx);
-    if (!indexed) {
-        co_return fail(indexed.error());
+    const auto sources = co_await symbols::sources_of(q, *repo, ctx);
+    if (!sources) {
+        co_return fail(sources.error());
     }
-    const auto& [index, base] = *indexed;
-    const auto [defs, namesakes] = definitions_of(*index, base, q, name, std::move(known));
+    const auto hits = co_await symbols::find_definitions(*sources, name, ctx);
+    const auto [defs, namesakes] = definitions_of(hits, sources->base, q, name, std::move(known));
     if (!refs) {
         if (defs.empty()) {
             std::string near;
-            for (const auto& n : index->near_names(name, 3)) {
+            for (const auto& n : co_await symbols::near_names(*sources, name, 3, ctx)) {
                 near += std::format("{}grep {{def: \"{}\"}}", near.empty() ? "" : ", ", n);
             }
             co_return ok(std::format(

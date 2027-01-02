@@ -26,7 +26,7 @@ Type to search the list: in the whole titles, also where the list shows only the
 
 **lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
 
-**Rename or move the project, and its sessions come along.** The next `lol` in the new place says `… was …: its sessions are here now`. When lol cannot be sure that it is the same project (it was copied, or moved to another disk), it leaves them where they are; `lol -c` then lists the last sessions of directories that are gone, each with the line that goes on with it here:
+**Rename or move the project, and its sessions come along.** The next `lol` in the new place says `… was …: its sessions are here now`. When lol is not sure of a session, it leaves it where it is: after a copy, a move to another disk, another name for a directory above the project, or when the session is from before v1.21 and you have not gone on with it since. Where it finds none to go on with, `lol -c` lists the last sessions of directories that are gone, each with the line that goes on with it here:
 ```
 $ lol -c
 lol: no session to resume here. Was this directory renamed? These ran in one that is gone:

@@ -763,19 +763,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         collected->sent_back = sent_back;
-        if (judging->loosened && collected->changed()) {
-            auto rows = co_await on_behalf(agent, judging->loosened());
+        if (judging->change && collected->changed()) {
+            auto told = co_await on_behalf(agent, judging->change());
             if (agent.cancelled()) {
                 co_return cancelled();
             }
-            collected->loosened = rows ? std::move(*rows) : "unknown: " + rows.error();
-        }
-        if (judging->hosts && collected->changed()) {
-            auto line = co_await on_behalf(agent, judging->hosts());
-            if (agent.cancelled()) {
-                co_return cancelled();
-            }
-            collected->hosts = std::move(line).value_or(""); // the callback logs why
+            collected->loosened = told ? std::move(told->loosened) : "unknown: " + told.error();
+            collected->hosts = told ? std::move(told->hosts) : std::string{};
         }
         if (judging->data) {
             auto rows = co_await on_behalf(agent, judging->data());

@@ -37,6 +37,7 @@ constexpr std::size_t kOtherGoalShown = 80; // of what another lol here works on
 constexpr std::size_t kTypedKept = std::size_t{256} << 10U;
 // Of what lol.db does not take. A reply after these is added to an earlier one of its model.
 constexpr std::size_t kUsedKept = 10'000;
+constexpr std::size_t kGoneShown = 5; // sessions of a directory that is gone
 
 Ledger::Totals sum_of(const std::vector<store::UsageTotal>& bill) {
     Ledger::Totals all;
@@ -45,6 +46,19 @@ Ledger::Totals sum_of(const std::vector<store::UsageTotal>& bill) {
                                    .cost_usd = used.cost_usd};
     }
     return all;
+}
+
+// A line for each, with what goes on with it here.
+std::string by_number(std::span<const store::Session> sessions) {
+    std::string out;
+    for (const auto& s : sessions) {
+        out += std::format("\n  lol --resume={}{}  {}  {}",
+                           cli::kSessionId,
+                           s.id,
+                           s.scope,
+                           s.title.empty() ? s.model : s.title);
+    }
+    return out;
 }
 
 } // namespace
@@ -310,6 +324,7 @@ std::expected<void, Error> Session::open_record() {
         if (auto mine = std::move(created->lock)) {
             lock_.emplace(std::move(*mine));
         }
+        note_place();
         return {};
     }
     // Resuming, before this lol holds its lock.
@@ -337,6 +352,7 @@ std::expected<void, Error> Session::open_record() {
             log::warn("session place: {}", moved.error().message);
         }
     }
+    note_place();
     // Where it runs now (follow_session_cwd), so that the row tells the truth.
     if (still->cwd != cwd_.string() || still->branch != branch) {
         if (auto placed = store::sessions::set_place(*db_, session_id_, cwd_.string(), branch);
@@ -416,6 +432,7 @@ std::expected<void, Error> Session::open_record() {
         saved_last_id_ = stored->back().id;
     }
     plan_ = std::move(work.plan);
+    reviews_ = std::move(work.reviews);
     if (unfinished_) {
         unfinished_->under_way = work.under_way;
     }
@@ -699,6 +716,8 @@ void Session::set_message(std::string line) {
 WorkState Session::work_state() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
     state.estimated = ledger_->session().estimated;
+    // `lol -c -p` watches none, and keeps them for who does.
+    state.reviews = launch_.run.headless ? reviews_ : gh_->state().reviews_kept();
     {
         const std::scoped_lock lock(agent_mutex_);
         state.message = message_;
@@ -909,29 +928,28 @@ void Session::record_usage(store::UsageRow row) {
     }
 }
 
-store::Result<void> Session::write_due() {
-    auto txn = store::Txn::begin(*db_);
-    if (!txn) {
-        return std::unexpected(txn.error());
-    }
-    if (!title_.empty()) {
-        if (auto ok = store::sessions::set_title(*db_, session_id_, title_); !ok) {
-            return ok;
-        }
-    }
-    for (const auto& [row, at] : used_) {
-        if (auto ok = store::usage::record(*db_, row, at); !ok) {
-            return ok;
-        }
-    }
-    return txn->commit();
-}
-
 void Session::save_due() {
     if (used_.empty() && title_.empty()) {
         return;
     }
-    if (auto ok = write_due(); !ok) {
+    const auto write = [this]() -> store::Result<void> {
+        auto txn = store::Txn::begin(*db_);
+        if (!txn) {
+            return std::unexpected(txn.error());
+        }
+        if (!title_.empty()) {
+            if (auto ok = store::sessions::set_title(*db_, session_id_, title_); !ok) {
+                return ok;
+            }
+        }
+        for (const auto& [row, at] : used_) {
+            if (auto ok = store::usage::record(*db_, row, at); !ok) {
+                return ok;
+            }
+        }
+        return txn->commit();
+    };
+    if (auto ok = write(); !ok) {
         if (used_.empty()) {
             log::warn("session title: {}", ok.error().message);
         } else {
@@ -943,40 +961,48 @@ void Session::save_due() {
     title_.clear();
 }
 
+void Session::note_place() {
+    const auto here = store::scope_of(cwd_.string(), repo_root_.string());
+    if (auto noted = store::places::note(*db_, session_id_, here); !noted) {
+        log::warn("session place: {}", noted.error().message);
+    }
+}
+
 void Session::adopt_moved() {
     std::vector<std::string> scopes{store::scope_of(cwd_.string(), repo_root_.string())};
     if (typed_repo_ != scopes.front()) { // a worktree: its checkout has the typed lines
         scopes.push_back(typed_repo_);
     }
     for (const auto& scope : scopes) {
-        const auto was = [&] {
+        std::vector<std::string> told;
+        {
             const std::scoped_lock lock(db_mutex_);
-            return store::places::adopt(*db_, scope, paths_.locks());
-        }();
-        if (!was) {
-            log::warn("session place: {}", was.error().message);
-        } else if (*was) {
-            say_opening(std::format("{} was {}: its sessions are here now", scope, **was));
+            const auto names = store::places::adopt(*db_, scope, paths_.locks());
+            if (!names) {
+                log::warn("session place: {}", names.error().message);
+                continue;
+            }
+            for (const auto& was : *names) {
+                told.push_back(std::format("{} was {}: its sessions are here now", scope, was));
+                if (const auto left = store::sessions::latest(*db_, was); left && !left->empty()) {
+                    told.back() +=
+                        ". These stayed there (open, or of a lol before v1.21):" +
+                        by_number(std::span{*left}.first(std::min(left->size(), kGoneShown)));
+                }
+            }
         }
+        std::ranges::for_each(told, [this](const auto& line) { say_opening(line); });
     }
 }
 
 std::string Session::of_gone_dirs() {
-    constexpr std::size_t kShown = 5;
+    const auto here = store::scope_of(cwd_.string(), repo_root_.string());
     const std::scoped_lock lock(db_mutex_);
-    const auto found = store::places::sessions_of_gone(*db_, kShown);
+    const auto found = store::places::sessions_of_gone(*db_, here, kGoneShown);
     if (!found || found->empty()) {
         return {};
     }
-    std::string out = ". Was this directory renamed? These ran in one that is gone:";
-    for (const auto& s : *found) {
-        out += std::format("\n  lol --resume={}{}  {}  {}",
-                           cli::kSessionId,
-                           s.id,
-                           s.scope,
-                           s.title.empty() ? s.model : s.title);
-    }
-    return out;
+    return ". Was this directory renamed? These ran in one that is gone:" + by_number(*found);
 }
 
 bool Session::save_history() {
@@ -1013,21 +1039,10 @@ bool Session::save_messages(const provider::Messages& history,
     const auto now = std::chrono::system_clock::now();
     auto last_id = saved_last_id_;
     auto as_sent = compacted_ || saved_as_sent_;
-    bool wrote_due = false;
     const auto save = [&]() -> store::Result<void> {
         auto txn = store::Txn::begin(*db_);
         if (!txn) {
             return std::unexpected(txn.error());
-        }
-        // What lol.db did not take before. On a damaged page of its own it must not cost the
-        // conversation: then it waits on.
-        if (!used_.empty() || !title_.empty()) {
-            const auto due = write_due();
-            wrote_due = due.has_value();
-            if (!due &&
-                (due.error().code == store::Code::full || due.error().code == store::Code::busy)) {
-                return due;
-            }
         }
         // A line typed after an Esc joins the unanswered user message, which is already stored.
         const bool extended = saved_messages_ > 0 && saved_messages_ <= history.size() &&
@@ -1101,10 +1116,6 @@ bool Session::save_messages(const provider::Messages& history,
         tell();
         return false; // the next save retries from the same place
     }
-    if (wrote_due) {
-        used_.clear();
-        title_.clear();
-    }
     saved_last_id_ = last_id;
     saved_as_sent_ = as_sent;
     if (work) {
@@ -1113,6 +1124,9 @@ bool Session::save_messages(const provider::Messages& history,
     saved_messages_ = history.size();
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;
+    // Each in a transaction of its own: some errors undo the whole one they happen in, and neither
+    // may cost the conversation.
+    save_due();
     store_typed();
     tell();
     return true;

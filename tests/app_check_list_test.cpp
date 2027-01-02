@@ -859,6 +859,39 @@ TEST_CASE("app checks: a name that is cut says so, at a word when it can", "[app
     CHECK(named_so("make " + std::string(90, 'x')) == "make " + std::string(71, 'x') + "…");
 }
 
+TEST_CASE("app checks: a check is named by its program, wherever that lies", "[app]") {
+    // 25 of 61 rows of `verified` ended inside the path of a Python.
+    const auto row = [](std::string_view line, std::string_view said = "exit=0 (3 ms)") {
+        Rig r;
+        r.end(r.start("bash", {{"command", line}}), std::string{said});
+        r.facts->look({});
+        const auto rows = r.facts->check_rows();
+        return rows.verified.empty() ? rows.unknown.front() : rows.verified.front();
+    };
+    const std::string env = "/srv/scratch/e93a4c11-2b6f-4d5e-8f1a-0c9d7b6a5e43/venv";
+    CHECK(row(env + "/bin/python -m pytest tests/ -q") == "python -m pytest tests/ -q");
+    CHECK(row("cd app && PYTHONPATH=" + env + "/lib CI=1 timeout 60 ~/.local/bin/pytest 2>&1") ==
+          "cd app && CI=1 timeout 60 pytest");
+    CHECK(row("\"$VENV/bin/python\" -m pytest") == "\"python\" -m pytest");
+    CHECK(row("$VENV/bin/python -m pytest") == "python -m pytest");
+    CHECK(row("./bin/check src") == "./bin/check src"); // of the repository
+    CHECK(row(env + "/bin/python -m pytest | tail -5") ==
+          "python -m pytest (result hidden: | tail -5)");
+}
+
+TEST_CASE("app checks: a runner that is not installed is no red check", "[app]") {
+    Rig r;
+    const std::string said = "exit=1 (3 ms)\n/usr/bin/python3: No module named pytest";
+    r.end(r.start("bash", {{"command", "python3 -m pytest"}}), said);
+    r.facts->look({});
+    CHECK(r.facts->check_rows().failed.empty());
+    CHECK(r.facts->check_rows().unknown == Names{"python3 -m pytest did not run (exit 1)"});
+    r.bash("python3 -m unittest");
+    r.facts->look({});
+    CHECK(r.facts->check_rows().unknown.empty());
+    CHECK(r.facts->check_rows().verified == Names{"python3 -m unittest"});
+}
+
 TEST_CASE("app checks: a check the stop cut off is told once, until it has run again", "[app]") {
     Rig r;
     r.start("bash", {{"command", "cd app && make test > log 2>&1"}});

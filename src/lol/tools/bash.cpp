@@ -44,6 +44,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -493,25 +494,101 @@ Weight weigh_one(const Words& w) {
     return task_run(w, p);
 }
 
+// What looks, and programs beside it that never touch a file of the checkout: see proves_nothing().
+// These of them do, always or with one of the options (a letter: also among others, `sed -ni`).
+struct Writer {
+    std::string_view name;
+    std::string_view options{};
+};
+
+constexpr auto kWriters = std::to_array<Writer>({
+    {.name = "source"},
+    {.name = "."},
+    {.name = "tee"},
+    {.name = "mkdir"},
+    {.name = "rmdir"},
+    {.name = "rm"},
+    {.name = "cp"},
+    {.name = "mv"},
+    {.name = "ln"},
+    {.name = "touch"},
+    {.name = "chmod"},
+    {.name = "chown"},
+    {.name = "tar"},
+    {.name = "unzip"},
+    {.name = "wget"},
+    {.name = "scp"},
+    {.name = "rsync"},
+    {.name = "docker"},
+    {.name = "podman"},
+    {.name = "curl", .options = "o O --output --remote-name --remote-name-all"},
+    {.name = "fd", .options = "x X --exec --exec-batch"},
+    {.name = "find", .options = "-delete -exec -execdir -ok -okdir -fprint -fprintf -fls"},
+    {.name = "sed", .options = "i --in-place"},
+    {.name = "sort", .options = "o --output"},
+    {.name = "tree", .options = "o"},
+    {.name = "yq", .options = "i --inplace"},
+});
+
+// The verbs of git that leave the files of the checkout as they are.
+constexpr auto kGitKeeps = std::to_array<std::string_view>(
+    {"add",    "blame",  "branch",  "cat-file", "commit",    "config",   "describe",
+     "diff",   "fetch",  "grep",    "log",      "ls-files",  "ls-tree",  "merge-base",
+     "push",   "reflog", "remote",  "rev-list", "rev-parse", "shortlog", "show",
+     "status", "tag",    "version", "show-ref", "ls-remote", "notes",    "check-ignore"});
+
 } // namespace
 
 bool proves_nothing(std::string_view program) {
     // The shell's own, what looks, what moves files, other processes, other machines.
     static constexpr auto kOthers = std::to_array<std::string_view>(
-        {"for",      "case",     "done",     "fi",     "esac",   "}",       "cd",       "pushd",
-         "popd",     "set",      "unset",    "exit",   "true",   "false",   ":",        "echo",
-         "printf",   "export",   "readonly", "read",   "source", ".",       "test",     "[",
-         "[[",       "wait",     "sleep",    "cat",    "head",   "tail",    "less",     "grep",
-         "egrep",    "rg",       "ls",       "tree",   "find",   "fd",      "sed",      "awk",
-         "sort",     "uniq",     "tr",       "cut",    "column", "nl",      "wc",       "seq",
-         "date",     "tee",      "diff",     "cmp",    "stat",   "file",    "du",       "df",
-         "jq",       "yq",       "which",    "type",   "env",    "pwd",     "basename", "dirname",
-         "realpath", "readlink", "uname",    "git",    "gh",     "glab",    "mkdir",    "rmdir",
-         "rm",       "cp",       "mv",       "ln",     "touch",  "chmod",   "chown",    "tar",
-         "unzip",    "ps",       "pgrep",    "pkill",  "kill",   "killall", "lsof",     "ss",
-         "curl",     "wget",     "ssh",      "scp",    "rsync",  "nc",      "ping",     "dig",
-         "psql",     "docker",   "podman",   "kubectl"});
+        {"for",      "case",     "done",     "fi",      "esac",   "}",       "cd",       "pushd",
+         "popd",     "set",      "unset",    "exit",    "true",   "false",   ":",        "echo",
+         "printf",   "export",   "readonly", "read",    "source", ".",       "test",     "[",
+         "[[",       "wait",     "sleep",    "cat",     "head",   "tail",    "less",     "grep",
+         "egrep",    "rg",       "ls",       "tree",    "find",   "fd",      "sed",      "awk",
+         "sort",     "uniq",     "tr",       "cut",     "column", "nl",      "wc",       "seq",
+         "date",     "tee",      "diff",     "cmp",     "stat",   "file",    "du",       "df",
+         "jq",       "yq",       "which",    "type",    "env",    "pwd",     "basename", "dirname",
+         "realpath", "readlink", "uname",    "git",     "gh",     "glab",    "mkdir",    "rmdir",
+         "rm",       "cp",       "mv",       "ln",      "touch",  "chmod",   "chown",    "tar",
+         "unzip",    "ps",       "pgrep",    "pkill",   "kill",   "killall", "lsof",     "ss",
+         "curl",     "wget",     "ssh",      "scp",     "rsync",  "nc",      "ping",     "dig",
+         "psql",     "docker",   "podman",   "kubectl", "hash",   "command"}); // `command -v`
     return std::ranges::contains(kOthers, program);
+}
+
+bool changes_no_file(std::span<const std::string> command) {
+    if (command.empty()) {
+        return true;
+    }
+    const auto program = base_of(command[0]);
+    if (program == "git") {
+        std::size_t at = 1;
+        while (at < command.size() && command[at].starts_with('-')) {
+            at += one_of(command[at], {"-C", "-c"}) ? 2U : 1U;
+        }
+        return at >= command.size() || std::ranges::contains(kGitKeeps, command[at]);
+    }
+    if (program == "gh" || program == "glab") { // they talk to the forge, but for these
+        return std::ranges::none_of(command, [](std::string_view word) {
+            return one_of(word, {"checkout", "clone", "fork", "download", "sync", "develop"});
+        });
+    }
+    const auto* const writer = std::ranges::find(kWriters, program, &Writer::name);
+    if (!proves_nothing(program) || (writer != kWriters.end() && writer->options.empty())) {
+        return false;
+    }
+    const auto asks = [writer](std::string_view word) {
+        const auto name = word.substr(0, word.find('='));
+        const bool letters = name.starts_with('-') && !name.starts_with("--");
+        return std::ranges::any_of(
+            std::views::split(writer->options, ' '), [name, letters](const auto part) {
+                const std::string_view option(part);
+                return option.size() == 1 ? letters && name.contains(option) : option == name;
+            });
+    };
+    return writer == kWriters.end() || std::ranges::none_of(command.subspan(1), asks);
 }
 
 Weight weigh(std::string_view command, std::span<const std::string> gate_commands) {
@@ -642,12 +719,16 @@ bool may_check(const Words& command, std::span<const std::string> gate_commands)
 
 // Several commands, and one of them may be a check: how each ended is worth a row.
 bool may_hide_a_check(std::string_view line, std::span<const std::string> gate_commands) {
-    const auto commands = guards::command_words(line);
+    const auto parsed = guards::parse_commands(line);
     const auto one_may = [gate_commands](const Words& words) {
         const auto from = static_cast<std::ptrdiff_t>(guards::command_index(words));
         return may_check({words.begin() + from, words.end()}, gate_commands);
     };
-    return commands.size() > 1 && std::ranges::any_of(commands, one_may);
+    return parsed.commands.size() > 1 &&
+           (std::ranges::any_of(parsed.commands, one_may) ||
+            std::ranges::any_of(parsed.inside, [&one_may](const std::string& lines) {
+                return std::ranges::any_of(guards::simple_commands(lines), one_may);
+            }));
 }
 
 // `pipe_codes`: a line whose last pipe had more than one command also says how each of them ended,
@@ -920,6 +1001,11 @@ ToolResult finished(const Job& job, Ctx& ctx) {
     auto text = render_job(job);
     if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
         if (in_repo(*r.cwd, ctx.repo_root)) {
+            // `cd docs && ls`: a `make test` of the next call found no Makefile, and nothing had
+            // said why.
+            if (std::error_code ec; !std::filesystem::equivalent(*r.cwd, ctx.cwd, ec)) {
+                text += std::format("\n[cwd is now {}, for the later calls too]", r.cwd->string());
+            }
             ctx.cwd = *r.cwd;
         } else {
             // A relative path in any later call means the repo: a `write README.md` after a `cd
@@ -1121,19 +1207,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
 
     // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
     auto silence = background ? milliseconds(0) : svc.bash.default_silence;
-    std::string raised;
-    const auto asked = args.contains("silence_ms") ? args.at("silence_ms").as_int64() : 0;
-    const bool own_silence = asked > 0; // 0: none given
-    if (own_silence) {
-        silence = std::max(milliseconds(asked), svc.bash.min_silence);
-        if (silence.count() != asked) {
-            raised =
-                std::format("\n[silence_ms {} raised to {}: it is no poll interval, it kills a "
-                            "command that is silent and idle for so long]",
-                            asked,
-                            silence.count());
-        }
-    }
+    const milliseconds asked(args.contains("silence_ms") ? args.at("silence_ms").as_int64() : 0);
+    // A short one was taken for a poll interval or a time limit. It is not used, and no word is
+    // said of it: 61 calls of 9 runs had one, and each word of ours cost the model as many.
+    const bool own_silence = asked.count() > 0 && asked >= svc.bash.min_silence;
+    silence = own_silence ? asked : silence;
     const auto id = background ? svc.tasks.next_id()
                                : (ctx.call_id.empty() ? svc.tasks.next_id() : ctx.call_id);
     JobSpec spec{
@@ -1186,8 +1264,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     }
 
     const bool waits_for_line = args.contains("until");
-    const auto with_kept = [&kept, &raised, waited_in_queue, &job](ToolResult r) {
-        r.content += raised;
+    const auto with_kept = [&kept, waited_in_queue, &job](ToolResult r) {
         if (!kept.empty()) {
             r.content = kept + "\n" + r.content;
         }
@@ -1332,7 +1409,7 @@ Tool bash_tool() {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "silence_ms": {"type": "integer", "description": "a kill limit; default 120000, background: none"},
+                "silence_ms": {"type": "integer", "description": "a kill limit, 120000 or more; background: none"},
                 "background": {"type": "boolean"},
                 "until": {"type": "string"},
                 "description": {"type": "string", "description": "a few words: what it does"}

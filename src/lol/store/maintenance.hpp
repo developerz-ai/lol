@@ -65,7 +65,7 @@ public:
 
     // Retention per repo (the week's, then the latest 4; unfinished judged runs of the last 14 days
     // aside); drops sessions unused for 30 days whose repo dir (or cwd outside a repo) is gone
-    // while its parent is there. Notes which directory each of the others is (places::note).
+    // while its parent is there.
     [[nodiscard]] Result<std::string> sessions();
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir, except what a live
     // session (one a lol holds open) names in its messages: a spill its model may still read.

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "lol/agent/user_work.hpp"
-#include "lol/app/gate_baseline.hpp"
 #include "lol/app/shell.hpp"
+#include "lol/app/tree_change.hpp"
 #include "lol/guards/hosts.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -18,14 +18,11 @@ namespace lol::app {
 
 using Hosts = std::vector<guards::HostUse>;
 
-// The hosts that what is not committed on top of `commit` names, new files included, and those it
-// takes out (line 0): at the start of a run, the user's own. nullopt: git does not say, or there
-// are more new files than `limits` lets it read, since the run's first change waits for this.
-[[nodiscard]] boost::asio::awaitable<std::optional<Hosts>>
-hosts_since(ProcessShell& shell,
-            std::filesystem::path cwd,
-            std::string commit,
-            agent::UserWorkLimits limits = {});
+// The hosts that `change` names, new files included, and those it takes out (line 0): at the start
+// of a run, the user's own. nullopt: git did not say, or there are more new files than `limits`
+// lets it read, since the run's first change waits for this.
+[[nodiscard]] std::optional<Hosts> hosts_of(const std::optional<TreeChange>& change,
+                                            agent::UserWorkLimits limits = {});
 
 // `New hosts in the code: open-rates.api (rates.py:3); removed: rates.internal`: the hosts of
 // strangers that the run put into the code, in the tree or only in a commit, and that the
@@ -35,8 +32,8 @@ hosts_since(ProcessShell& shell,
 // when there is none, or git does not say (nullopt: nor did it then).
 [[nodiscard]] boost::asio::awaitable<std::string> new_hosts(ProcessShell& shell,
                                                             std::filesystem::path cwd,
-                                                            RunStart start,
-                                                            std::optional<Hosts> before,
+                                                            const RunChange& change,
+                                                            const std::optional<Hosts>& before,
                                                             agent::UserWorkLimits limits = {});
 
 } // namespace lol::app

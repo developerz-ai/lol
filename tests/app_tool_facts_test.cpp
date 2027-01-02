@@ -4,6 +4,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -464,7 +465,21 @@ TEST_CASE("app facts: a check knows what else its line may have changed, and whe
           Case{"make build && make test", true, true},
           Case{"set -e; make test > log 2>&1; rc=$?; tail -3 log; exit $rc", true, true},
           Case{"git pull && make test", false, true},
-          Case{"make test && git push", true, false},
+          Case{"make test && git push", true, true}, // the files stay as they are
+          Case{"ls -la && git status --short; make test 2>&1 | tail -3; git log | head -3",
+               true,
+               true},
+          Case{"make test && git add -A && git commit -qm \"$(date)\"", true, true},
+          Case{"make test; command -v tox; sed -n 3p a.py 2>/dev/null; find . -name '*.py' >&2",
+               true,
+               true},
+          Case{"make test && git pull", true, false},
+          Case{"make test && git -C sub checkout main", true, false},
+          Case{"make test; sed -i.bak s/a/b/ a.py", true, false},
+          Case{"make test; find . -name '*.pyc' -delete", true, false},
+          Case{"make test; git commit -m \"$(./gen.sh)\"", true, false},
+          Case{"make test; gh pr checkout 7", true, false},
+          Case{"make test; cat a > b", true, false},
           Case{"make test; echo done > log", true, false},
           Case{"make test; x=$(./gen.sh)", true, false},
           Case{"make build && ./gen.sh && make test", false, false}}) {
@@ -520,6 +535,178 @@ TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[
             CHECK_FALSE(check.exit.has_value());
         }
     }
+}
+
+TEST_CASE("app facts: a 0 from behind a block is no green of a check in it", "[app]") {
+    // Each of these ends with 0 while `make test` fails, or never runs.
+    for (const std::string_view line :
+         {// The line may have been over before the check, whoever asked for its code.
+          "[ -f a ] || exit 0; make test; rc=$?; echo done; exit $rc",
+          "command -v x >/dev/null || exit 0\nmake test > log 2>&1; rc=$?; tail -3 log; exit $rc",
+          "[ -f a ] || { echo skip; exit 0; }; make test; rc=$?; exit $rc",
+          // Left out as a whole.
+          "[ -d b ] || (mkdir -p b; make test)",
+          "[ -d b ] || (cd b && make test)",
+          "set -e; [ -d b ] || { mkdir b; make test; }",
+          "set -e; [ -d b ] && { echo b; make test; echo ok; }; echo done",
+          "set -e; [ -d b ] && (make test; echo ok); echo done",
+          "[ -d b ] || (cd b && make test); echo \"exit $?\"",
+          // `set -e` stops at no condition, wherever it stands.
+          "set -e; for d in a b; do if make test; then echo ok; else echo red; fi; done",
+          "set -e; { if make test; then echo ok; fi; }",
+          "set -e; f() { if make test; then echo ok; fi; }; f",
+          "set -e; for i in 1; do until make test; do break; done; done",
+          "! (echo a; make test)",
+          "set -e; ! { echo a; make test; }",
+          // A loop over nothing, one that is left, a function that nobody calls.
+          "set -e; for d in $(ls); do make test; done",
+          "set -e; for d in $(ls)\ndo\n  make test\ndone\necho ok",
+          "set -e; for d in *.x; do [ -e $d ] || continue; make test; done",
+          "set -e; f() { make test; }; echo ok",
+          "set -e; function f { make test; }; echo ok",
+          // In `$(…)` it is not on, and a pipe hides what ends in front of it.
+          "set -e; out=$(make test 2>&1; echo \"rc=$?\"); echo \"$out\" | tail -3",
+          "set -e; { make test; } 2>&1 | tail -20",
+          "set -e; { make test; echo done; } | tail -5",
+          "set -e; { make test; echo done; } && echo ok",
+          "echo $(make test)",
+          "export OUT=$(make test)",
+          "echo $(cd a && make test)"}) {
+        CAPTURE(line);
+        for (const auto* const said : {"exit=0 (3 ms)",
+                                       "exit=0 (3 ms)\nexit 0",
+                                       "exit=0 (3 ms)\n[exit codes of the pipe: 2 0]"}) {
+            CAPTURE(said);
+            const auto facts = check_facts(shell(line), result(said));
+            REQUIRE_FALSE(facts.empty());
+            CHECK(facts.front().exit != 0);
+        }
+    }
+}
+
+TEST_CASE("app facts: to look for a tool is no check", "[app]") {
+    // `failed  command -v tox (exit 1)` stood in the report of a good run.
+    for (const auto* const look : {"command -v tox",
+                                   "command -V make",
+                                   "type pytest",
+                                   "which ctest",
+                                   "hash make",
+                                   "command -v tox || command -v nox"}) {
+        CAPTURE(look);
+        CHECK(check_facts(shell(look), result("exit=1 (3 ms)")).empty());
+        CHECK_FALSE(other_run(shell(look), result("exit=1 (3 ms)")));
+    }
+    CHECK(ends(check_facts(shell("command -v tox && command tox"), result("exit=2 (3 ms)"))) ==
+          Ends{{"command -v tox && command tox", 2}});
+}
+
+TEST_CASE("app facts: a runner that is not installed checked nothing", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"python3 -m pytest -q", "/usr/bin/python3: No module named pytest"},
+             {"cd a && python3 -m pytest 2>&1",
+              "/usr/bin/python3: No module named pytest\n[cwd is now /a]"},
+             {"poetry run pytest", "Command not found: pytest"},
+             {"uv run pytest", "error: Failed to spawn: `pytest`\n  Caused by: No such file"},
+             {"cargo nextest run", "error: no such command: `nextest`\n"}}) {
+        CAPTURE(line);
+        const auto facts = check_facts(shell(line), result(std::format("exit=1 (3 ms)\n{}", said)));
+        REQUIRE(facts.size() == 1);
+        CHECK(facts.front().exit == 1);
+        CHECK(facts.front().absent);
+    }
+    // A test that lacks a module is red.
+    for (const auto* const said :
+         {"E   ModuleNotFoundError: No module named 'flask'", "1 failed"}) {
+        CHECK_FALSE(
+            check_facts(shell("python3 -m pytest"), result(std::format("exit=1 (3 ms)\n{}", said)))
+                .front()
+                .absent);
+    }
+}
+
+TEST_CASE("app facts: a green check that its line vouches for stays green", "[app]") {
+    for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"npm test && npm run build", ""},
+             {"cd x && make test", ""},
+             {"make test 2>&1 | tail -5", "[exit codes of the pipe: 0 0]"},
+             {"cd x && make test 2>&1 | tail -3 && echo ok",
+              "[exit codes: cd 0 && make 0 | tail 0 && echo 0]"},
+             {"(cd x && make test)", ""},
+             {"(cd x && make test) | tail -5", "[exit codes of the pipe: 0 0]"},
+             {"set -euo pipefail\ncd x\nmake test 2>&1 | tail -3\necho ok", ""},
+             {"set -euo pipefail; { make test; } 2>&1 | tail -3; echo ok", ""},
+             {"set -e; for d in a b; do make test; done; echo ok", ""},
+             {"set -e; for d in $(ls); do echo $d; done; make test; echo ok", ""},
+             {"set -e; f() { echo a; }; f; make test; echo ok", ""},
+             {"set -e; cd x; (cd y; make test); echo ok", ""},
+             {"out=$(make test)", ""},
+             {"out=$(cd a && make test) && echo ok", ""},
+             {"out=$(echo a; make test)", ""},
+             {"make -j$(nproc) test", ""},
+             {"if [ -d x ]; then make test; echo \"exit $?\"; fi", "exit 0"},
+             {"f() { make test; echo \"exit $?\"; }; f", "exit 0"},
+             {"[ -f a ] || exit 1; make test; rc=$?; echo done; exit $rc", "done"}}) {
+        CAPTURE(line);
+        const auto facts = check_facts(shell(line), result(std::format("exit=0 (3 ms)\n{}", said)));
+        REQUIRE_FALSE(facts.empty());
+        CHECK(facts.front().exit == 0);
+    }
+}
+
+TEST_CASE("app facts: a check inside quotes is told, by its own name", "[app]") {
+    struct Case {
+        std::string_view line;
+        std::string_view result;
+        Ends facts;
+        std::string hidden_by{};
+    };
+
+    for (const auto& c : {
+             Case{"out=\"$(make test 2>&1)\"; echo \"$out\" | tail -5",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}},
+                  "out=\"$(make test 2>&1)\"; echo \"$out\""},
+             Case{"echo \"result: $(make test 2>&1 | tail -1)\"",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}},
+                  "echo \"result: $(make test 2>&1 | tail -1)\""},
+             Case{"OUT=\"$(make test 2>&1)\" && echo ok || echo \"$OUT\"",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}},
+                  "OUT=\"$(make test 2>&1)\" && echo ok"},
+             Case{"git commit -m \"$(make test)\"",
+                  "exit=0 (3 ms)",
+                  {{"make test", {}}},
+                  "git commit -m \"$(make test)\""},
+             Case{"cd app && echo \"$(cd lib; echo \"`make test`\")\"",
+                  "exit=0 (3 ms)",
+                  {{"cd app/lib && make test", {}}},
+                  "cd app && echo \"$(cd lib; echo \"`make test`\")\""},
+             // An assignment ends as what it runs last, and the bash tool's row has its code.
+             Case{"out=\"$(make build; cd app && make test 2>&1)\"",
+                  "exit=2 (3 ms)",
+                  {{"make build", {}}, {"cd app && make test", 2}},
+                  "out=\"$(make build; cd app && make test 2>&1)\""},
+             Case{"out=\"$(make test 2>&1)\"; echo \"$out\" | tail -5",
+                  "exit=0 (3 ms)\nred\n[exit codes: out= 2; echo 0 | tail 0]",
+                  {{"make test", 2}}},
+             Case{"set -e; out=\"$(make test)\"; echo \"$out\"",
+                  "exit=0 (3 ms)",
+                  {{"make test", 0}}},
+             Case{"true || out=\"$(make test)\"",
+                  "exit=0 (3 ms)\n[exit codes: true 0 || out= -]",
+                  {}},
+             // Text is none.
+             Case{"git commit -m \"$(cat <<'EOF'\nmake test\nEOF\n)\"", "exit=0 (3 ms)", {}},
+             Case{"echo '$(make test)' \"\\$(make test)\"", "exit=0 (3 ms)", {}},
+         }) {
+        CAPTURE(c.line, c.result);
+        const auto facts = check_facts(shell(c.line), result(std::string{c.result}));
+        CHECK(ends(facts) == c.facts);
+        CHECK((facts.empty() ? "" : facts.front().hidden_by) == c.hidden_by);
+    }
+    CHECK(dirs_checked_in(shell("cd app && echo \"$(make test)\"")) ==
+          std::vector<std::string>{"app"});
 }
 
 TEST_CASE("app facts: what hides the end of a check is told with it", "[app]") {

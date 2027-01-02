@@ -1931,12 +1931,13 @@ asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error
         const auto dropped = drop_oldest_images(history_, error.request_bytes / 2, kTooManyBytes);
         if (dropped > 0) {
             forget_gone(was);
-            services_.observer.on_notice(
-                std::format("{}: {}; going on without the {} oldest picture{}",
-                            spec_.name,
-                            provider::describe(error),
-                            dropped,
-                            dropped == 1 ? "" : "s"));
+            services_.observer.on_notice(std::format(
+                "{}: {} MB is more than the provider takes at once; going on without the {} "
+                "oldest picture{}",
+                spec_.name,
+                (error.request_bytes + 999'999) / 1'000'000,
+                dropped,
+                dropped == 1 ? "" : "s"));
             co_return std::nullopt;
         }
     }

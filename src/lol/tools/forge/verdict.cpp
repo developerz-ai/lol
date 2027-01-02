@@ -258,6 +258,30 @@ bool wants_answer(const ConversationComment& c, std::string_view opener) {
            !c.id.empty() && c.author != opener;
 }
 
+// Adds `review` to those of `f` that ask for something, or takes back what an approval settles.
+void note_review(const json::value& review,
+                 std::string_view body,
+                 std::string_view opener,
+                 PrFacts& f) {
+    const bool bot = !bot_login(review).empty();
+    const auto author = str_at(review, {"author", "login"});
+    const auto state = str_at(review, {"state"});
+    if (state == "APPROVED") {
+        std::erase_if(f.reviews,
+                      [&author](const Review& r) { return r.changes && r.author == author; });
+        return;
+    }
+    const bool changes = state == "CHANGES_REQUESTED";
+    const auto words = visible_text(body);
+    const bool asks = changes || (!bot && state == "COMMENTED" && !words.empty());
+    if (asks && author != opener && (bot || is_insider(str_at(review, {"authorAssociation"})))) {
+        f.reviews.push_back({.id = str_at(review, {"id"}),
+                             .author = author,
+                             .said = first_words(words, f.known),
+                             .changes = changes});
+    }
+}
+
 // Reads what was written on this PR into `f`: which bots will not review this head, which were here
 // at all, and who said something outside threads. Returns the reviews that are nothing but a
 // refusal or a placeholder.
@@ -275,11 +299,15 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     const auto refused = [&f](const std::string& login, std::string why) {
         f.refusals.emplace_back(login, std::move(why));
     };
+    const auto opener = str_at(pr, {"author", "login"});
     std::set<ReviewOf> real;
     std::set<ReviewOf> empty;
     for (const auto& r : nodes_of(pr, "said")) {
         const auto login = bot_login(r);
         const auto body = str_at(r, {"body"});
+        if (!is_mine(r)) {
+            note_review(r, body, opener, f);
+        }
         if (login.empty()) {
             hear(r, body);
             continue;
@@ -303,7 +331,6 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
     const auto& comments = nodes_of(pr, "comments");
     auto conversation = conversation_of(comments);
     mark_answered(conversation);
-    const auto opener = str_at(pr, {"author", "login"});
     f.unanswered = unanswered_of(conversation, opener, f.known);
     for (std::size_t i = 0; i < comments.size(); ++i) {
         const auto& c = comments[i];
@@ -717,7 +744,8 @@ Decision decide(const PrFacts& f, TimePoint now) {
                 .reason = std::format(
                     "{} requested changes, and no thread is open: do what the review asks (pr "
                     "{{action: \"threads\"}}), push, ask for another look (`gh pr edit {} "
-                    "--add-reviewer <login>`), and report whom it waits for",
+                    "--add-reviewer <login>`), then pr_write {{action: \"merge\"}}, which says how "
+                    "it goes on, and report whom it waits for",
                     f.changes_by.empty() ? std::string("a reviewer") : join(f.changes_by),
                     f.number)};
     }

@@ -1,5 +1,6 @@
 #include "lol/app/new_hosts.hpp"
 
+#include "lol/app/lines.hpp"
 #include "lol/app/log.hpp"
 #include "lol/tools/fs.hpp"
 
@@ -25,79 +26,22 @@ namespace asio = boost::asio;
 
 namespace {
 
-using Change = guards::HostScanner::Change;
-
 constexpr std::size_t kNamed = 5;                       // in the line
-constexpr std::size_t kLineMax = std::size_t{1} << 20U; // a longer one is data
 constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a new file
-
-// Whole lines of what git writes in pieces.
-class Lines {
-public:
-    explicit Lines(std::function<void(std::string_view)> on_line) : on_line_(std::move(on_line)) {}
-
-    void feed(std::string_view chunk) {
-        for (auto eol = chunk.find('\n'); eol != chunk.npos; eol = chunk.find('\n')) {
-            keep(chunk.substr(0, eol));
-            on_line_(partial_);
-            partial_.clear();
-            chunk.remove_prefix(eol + 1);
-        }
-        keep(chunk);
-    }
-
-private:
-    void keep(std::string_view text) {
-        partial_ += text.substr(0, kLineMax - std::min(kLineMax, partial_.size()));
-    }
-
-    std::function<void(std::string_view)> on_line_;
-    std::string partial_;
-};
-
-// What `git diff <from> [<to>]` changes; without `to`, up to the working tree.
-asio::awaitable<std::expected<Change, std::string>>
-changed(ProcessShell& shell, fs::path cwd, std::string from, std::string to) {
-    guards::HostScanner scanner;
-    Lines lines([&scanner](std::string_view line) { scanner.line(line); });
-    std::vector<std::string> argv{
-        "git", "diff", "--no-color", "-U0", "--no-ext-diff", "--no-renames", std::move(from)};
-    if (!to.empty()) {
-        argv.push_back(std::move(to));
-    }
-    const auto ran = co_await shell.stream(
-        std::move(argv), std::move(cwd), [&lines](std::string_view chunk) { lines.feed(chunk); });
-    if (!ran) {
-        co_return std::unexpected(ran.error());
-    }
-    co_return scanner.finish();
-}
 
 struct NewFiles {
     std::vector<guards::HostUse> uses{};
     bool whole = true; // every one was read
 };
 
-// The same for the files git does not track yet, which its diff leaves out.
-asio::awaitable<std::expected<NewFiles, std::string>>
-in_new_files(ProcessShell& shell, fs::path cwd, agent::UserWorkLimits limits) {
+// Those of the files git does not track yet, which its diff leaves out.
+NewFiles in_new_files(const TreeChange& change, agent::UserWorkLimits limits) {
     const auto until = std::chrono::steady_clock::now() + limits.time;
-    const auto listed = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
-                                           "git ls-files -z --others --exclude-standard",
-                                           std::move(cwd));
-    if (!listed || listed->exit_code != 0) {
-        co_return std::unexpected(listed ? listed->output : listed.error());
-    }
-    NewFiles out{.whole = !listed->truncated};
-    const std::string_view all = listed->output;
-    const auto eol = std::min(all.find('\n'), all.size());
-    const fs::path root{all.substr(0, eol)};
-    // Past the cap the last name may be cut: only whole ones are read.
-    const auto names = all.substr(eol, all.rfind('\0') - eol);
-    for (const auto part : std::views::split(names.substr(names.empty() ? 0 : 1), '\0')) {
-        const std::string_view name{part};
+    NewFiles out{.whole = change.every_fresh};
+    const auto& root = change.top;
+    for (const auto& name : change.fresh) {
         std::error_code ec;
-        if (name.empty() || !guards::may_call_hosts(name) ||
+        if (!guards::may_call_hosts(name) ||
             !fs::is_regular_file(fs::symlink_status(root / name, ec))) {
             continue;
         }
@@ -116,12 +60,11 @@ in_new_files(ProcessShell& shell, fs::path cwd, agent::UserWorkLimits limits) {
         for (const auto line : std::views::split(*text, '\n')) {
             ++at;
             for (auto& host : guards::hosts_in(name, std::string_view(line))) {
-                out.uses.push_back(
-                    {.host = std::move(host), .file = std::string(name), .line = at});
+                out.uses.push_back({.host = std::move(host), .file = name, .line = at});
             }
         }
     }
-    co_return out;
+    return out;
 }
 
 // Finds whole host names, in any case, in a text that comes in pieces.
@@ -238,41 +181,25 @@ std::string joined(const std::vector<std::string>& names) {
 
 asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shell,
                                                               fs::path cwd,
-                                                              RunStart start,
+                                                              const RunChange& change,
                                                               const Hosts& before,
                                                               agent::UserWorkLimits limits) {
-    const auto baseline = co_await gate_baseline(shell, cwd, std::move(start));
-    if (!baseline) { // measured from the start, merged hosts would stand here as the run's
-        co_return std::unexpected(baseline.error());
-    }
-    auto change = co_await changed(shell, cwd, baseline->tree, {});
-    if (!change) {
-        co_return std::unexpected(change.error());
-    }
-    auto fresh = co_await in_new_files(shell, cwd, limits);
-    if (!fresh) {
-        co_return std::unexpected(fresh.error());
-    }
-    std::ranges::move(fresh->uses, std::back_inserter(change->added));
-    const auto in_tree = change->added.size();
-    if (baseline->commits) { // what a commit holds and the tree does not is what a PR would bring
-        auto committed = co_await changed(shell, cwd, baseline->tree, "HEAD");
-        if (!committed) {
-            co_return std::unexpected(committed.error());
-        }
-        std::ranges::move(committed->added, std::back_inserter(change->added));
-    }
+    const auto& baseline = *change.baseline;
+    auto added = change.now->hosts.added;
+    std::ranges::move(in_new_files(*change.now, limits).uses, std::back_inserter(added));
+    const auto in_tree = added.size();
+    std::ranges::copy(change.committed.hosts.added, std::back_inserter(added));
 
     std::vector<std::string> hosts;
     std::vector<std::string> rows;
-    for (std::size_t i = 0; i < change->added.size(); ++i) {
-        const auto& use = change->added[i];
+    for (std::size_t i = 0; i < added.size(); ++i) {
+        const auto& use = added[i];
         if (guards::no_stranger(use.host) ||
             std::ranges::any_of(before,
                                 [&use](const guards::HostUse& had) {
                                     return had.host == use.host && had.line != 0;
                                 }) ||
-            baseline->unknown.contains(use.file) || std::ranges::contains(hosts, use.host)) {
+            baseline.unknown.contains(use.file) || std::ranges::contains(hosts, use.host)) {
             continue;
         }
         hosts.push_back(use.host);
@@ -280,7 +207,7 @@ asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shel
             "{} ({}:{}{})", use.host, use.file, use.line, i < in_tree ? "" : ", only in a commit"));
     }
     if (!hosts.empty()) {
-        const auto known = co_await known_in(shell, cwd, baseline->tree, hosts);
+        const auto known = co_await known_in(shell, cwd, baseline.tree, hosts);
         for (std::size_t i = hosts.size(); i-- > 0;) {
             if (known.contains(hosts[i])) {
                 rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(i));
@@ -288,12 +215,12 @@ asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shel
         }
     }
     std::vector<std::string> removed;
-    for (auto& use : change->removed) {
-        if (!baseline->unknown.contains(use.file) &&
+    for (const auto& use : change.now->hosts.removed) {
+        if (!baseline.unknown.contains(use.file) &&
             !std::ranges::any_of(before, [&use](const guards::HostUse& had) {
                 return had.host == use.host && had.line == 0; // the user took it out
             })) {
-            removed.push_back(std::move(use.host));
+            removed.push_back(use.host);
         }
     }
     if (!removed.empty()) {
@@ -312,34 +239,30 @@ asio::awaitable<std::expected<std::string, std::string>> told(ProcessShell& shel
 
 } // namespace
 
-asio::awaitable<std::optional<Hosts>>
-hosts_since(ProcessShell& shell, fs::path cwd, std::string commit, agent::UserWorkLimits limits) {
-    if (commit.empty()) {
-        co_return Hosts{};
+std::optional<Hosts> hosts_of(const std::optional<TreeChange>& change,
+                              agent::UserWorkLimits limits) {
+    if (!change) {
+        return std::nullopt;
     }
-    auto change = co_await changed(shell, cwd, std::move(commit), {});
-    auto fresh = co_await in_new_files(shell, std::move(cwd), limits);
-    if (!change || !fresh) {
-        log::warn("new hosts: git: {}", change ? fresh.error() : change.error());
-        co_return std::nullopt;
+    auto fresh = in_new_files(*change, limits);
+    if (!fresh.whole) { // one not read here could pass for the run's later
+        return std::nullopt;
     }
-    if (!fresh->whole) { // one not read here could pass for the run's later
-        co_return std::nullopt;
-    }
-    std::ranges::move(fresh->uses, std::back_inserter(change->added));
-    std::ranges::move(change->removed, std::back_inserter(change->added));
-    co_return std::move(change->added);
+    auto out = change->hosts.added;
+    std::ranges::move(fresh.uses, std::back_inserter(out));
+    std::ranges::copy(change->hosts.removed, std::back_inserter(out));
+    return out;
 }
 
 asio::awaitable<std::string> new_hosts(ProcessShell& shell,
                                        fs::path cwd,
-                                       RunStart start,
-                                       std::optional<Hosts> before,
+                                       const RunChange& change,
+                                       const std::optional<Hosts>& before,
                                        agent::UserWorkLimits limits) {
-    if (!before || start.commit.empty()) {
+    if (!before || change.since.empty() || !change.baseline || !change.now) {
         co_return std::string{};
     }
-    auto line = co_await told(shell, std::move(cwd), std::move(start), *before, limits);
+    auto line = co_await told(shell, std::move(cwd), change, *before, limits);
     if (!line) {
         log::warn("new hosts: git: {}", line.error());
         co_return std::string{};

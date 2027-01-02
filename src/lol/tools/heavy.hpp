@@ -90,4 +90,8 @@ enum class Weight : std::uint8_t {
 // weigh() does not know.
 [[nodiscard]] bool proves_nothing(std::string_view program);
 
+// Whether a command, its words from the program on, is known to leave the files of a checkout as
+// they are: `ls`, `git commit`, `sed -n 3p`. Where its output goes is not looked at.
+[[nodiscard]] bool changes_no_file(std::span<const std::string> command);
+
 } // namespace lol::tools

@@ -29,6 +29,7 @@ struct Command {
     std::string_view text; // as written
     Then then = Then::next;
     std::size_t opens = 0;  // the `(` before it: each starts a shell of its own
+    std::size_t runs = 0;   // those of them that stand in it: `$(`, `<(`
     std::size_t closes = 0; // the `)` behind it, before `then`
 };
 
@@ -52,11 +53,23 @@ using Words = std::vector<std::string>;
 [[nodiscard]] bool starts(std::span<const std::string> words,
                           std::initializer_list<std::string_view> with);
 
-// What a bash call printed, without the `exit=0 (3 ms)` the tool puts before it.
+// The number that is all of `text`.
+[[nodiscard]] std::optional<int> number(std::string_view text);
+
+// What a bash call printed, without the `exit=0 (3 ms)` the tool puts before it, nor the `[cwd is
+// now …]` behind it.
 [[nodiscard]] std::string_view printed_by(std::string_view result);
 
 // `command` as written, on one line: what a long text in it says after its first line is left out.
 [[nodiscard]] std::string one_line(std::string_view command);
+
+// `command` without what its `$(…)` hold: `make -j$(nproc) test` → `make -j test`.
+[[nodiscard]] std::string without_runs(std::string_view command);
+
+// `command` with each program outside the repository by its name alone: `cd a &&
+// /opt/env/bin/python -m pytest` → `cd a && python -m pytest`. What a path in front of it sets is
+// left out as well.
+[[nodiscard]] std::string by_program(std::string_view command);
 
 // The commands [first, last] for a reader: on one line, each cut at a screen's width.
 [[nodiscard]] std::string
@@ -103,6 +116,7 @@ private:
         bool after_other = false;    // behind `||`: its first pipe may not have run
         std::size_t skipped = 0;     // up to here a 0 says nothing: `set -e; a && b; c` goes on
                                      // when `a` fails
+        std::size_t printed = 0;     // the command that printed `exit`; 0: none did
     };
 
     [[nodiscard]] std::size_t pipe_first(std::size_t i) const;
@@ -110,6 +124,8 @@ private:
     // An `exit` or an `exec` in it can have ended the line, with the `code` it ended with, before
     // its last command, or a trap after it: `exit 0; make test`, `[ -f a ] || exit 1; make test`.
     [[nodiscard]] bool may_end_before_last(int code) const;
+    // Fills doubts_.
+    void doubt(std::span<const std::vector<std::string>> words);
     void tell(List& list, int code) const;
     void read_printed(int exit, std::string_view output);
 
@@ -118,6 +134,9 @@ private:
         codes_; // of each command, where the bash tool told them all; -1: it did not run
     std::vector<List> lists_;
     std::vector<bool> pipefail_; // by command: a `|` behind it hands its failure on
+    // By command: where the block ends in which it may not have run, or may have failed unseen. A 0
+    // from behind there says nothing of it.
+    std::vector<std::size_t> doubts_;
 };
 
 } // namespace lol::app
