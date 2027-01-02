@@ -190,8 +190,9 @@ TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks 
         CHECK(show::day_start(change + 3h) == change - 20h);
     }
     {
-        // In Nuuk they go from 23:00 to 24:00, and from 24:00 back to 23:00.
-        const lol::test::ScopedEnv nuuk{{"TZ", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"}};
+        // In Nuuk they go from 23:00 to 24:00, and from 24:00 back to 23:00. The first by its day
+        // in 2026: a Mac does not read `M3.5.0/-1`, the evening before a Sunday, and takes UTC.
+        const lol::test::ScopedEnv nuuk{{"TZ", "WGT2WGST,J87/23,M10.5.0/0"}};
         ::tzset();
         CHECK(show::day_start(sys_days{year{2026} / 3 / 29} + 12h) ==
               sys_days{year{2026} / 3 / 29} + 1h);
