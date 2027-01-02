@@ -60,6 +60,28 @@ tidy_ok() {
     return 1
 }
 
+# can_apt: Ubuntu, and sudo asks no password that nobody is there to type.
+can_apt() {
+    grep -qs '^ID=ubuntu$' "${OS_RELEASE:-/etc/os-release}" &&
+        { [[ -t 0 ]] || sudo -n true; } 2>/dev/null
+}
+
+# need_speed: a compile cache and a faster linker, installed where that can be done, a note where it
+# cannot: builds work without them. Without the cache each new tree is compiled from nothing, and eight
+# shared cores take longer for that than one build of bin/check may.
+need_speed() {
+    local tool missing=()
+    for tool in ccache mold; do
+        command -v "$tool" >/dev/null || missing+=("$tool")
+    done
+    if [[ ${#missing[@]} -eq 0 ]]; then return 0; fi
+    if can_apt && {
+        echo "$lol_script: installing ${missing[*]}, with sudo" >&2
+        sudo apt-get update >&2 && sudo apt-get install -y "${missing[@]}" >&2
+    }; then return 0; fi
+    echo "$lol_script: optional ${missing[*]} not found: builds work, slower" >&2
+}
+
 # need_tidy: without one, installs it on Ubuntu from LLVM's signed repository; a step that fails is
 # named (75). On another system, or where sudo would ask a password that nobody is there to type, it
 # is a note: only bin/check needs it.
@@ -67,8 +89,7 @@ need_tidy() {
     if tidy_ok; then return 0; fi
     local step steps=("ci/llvm-apt.sh $tidy_major" "sudo apt-get update"
         "sudo apt-get install -y clang-tidy-$tidy_major")
-    if ! grep -qs '^ID=ubuntu$' "${OS_RELEASE:-/etc/os-release}" ||
-        ! { [[ -t 0 ]] || sudo -n true; } 2>/dev/null; then
+    if ! can_apt; then
         local how="${steps[0]} && ${steps[1]} && ${steps[2]}"
         if [[ $OSTYPE == darwin* ]]; then how="brew install llvm@$tidy_major"; fi
         echo "$lol_script: note: no clang-tidy $tidy_major: bin/test works; bin/check refuses until: $how" >&2

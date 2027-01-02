@@ -10,6 +10,7 @@ import { bareBox } from './lib/bare-box';
 import { DEPS_RECORD } from './lib/cmake';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
+import { canFixAddresses, fixedAddresses } from './lib/fixed-addresses';
 import { Git } from './lib/git';
 import { Steps, timeLimited } from './lib/log';
 import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
@@ -64,13 +65,22 @@ function ciCompilers(): void {
 }
 
 const everyStep: Handler = (argv) => (argv[0] === 'git' ? { stdout: 'bin/check\n' } : {});
-/** A step's command without the limit and the conditions it runs in, and whether those are a bare box's. */
-function unwrap(argv: readonly string[]): { argv: readonly string[]; boxed: boolean } {
+/** A step's command without the limit and the conditions it runs in, and which those are. */
+function unwrap(argv: readonly string[]): {
+  argv: readonly string[];
+  boxed: boolean;
+  fixed: boolean;
+} {
   const limit = timeLimited([], 0);
-  const inner = argv[0] === limit[0] ? argv.slice(limit.length) : argv;
-  const box = bareBox([]);
-  const boxed = box.every((word, i) => inner[i] === word);
-  return { argv: boxed ? inner.slice(box.length) : inner, boxed };
+  let inner = argv[0] === limit[0] ? argv.slice(limit.length) : argv;
+  const without = (front: readonly string[]): boolean => {
+    const there = front.length > 0 && front.every((word, i) => inner[i] === word);
+    if (there) inner = inner.slice(front.length);
+    return there;
+  };
+  const fixed = without(fixedAddresses([]));
+  const boxed = without(bareBox([]));
+  return { argv: inner, boxed, fixed };
 }
 const names = (calls: (readonly string[])[]): string[] =>
   calls.map((a) => unwrap(a).argv.slice(0, 2).join(' '));
@@ -353,14 +363,20 @@ describe('full', () => {
 
   /** The steps the stages run after the toolchain probe, each as one line, with its TMPDIR. */
   async function stepsOf(stages: Stage[], env: Record<string, string> = {}, red = '') {
-    const ran: { line: string; boxed: boolean; tmp: string | undefined; tmpThere: boolean }[] = [];
+    const ran: {
+      line: string;
+      boxed: boolean;
+      fixed: boolean;
+      tmp: string | undefined;
+      tmpThere: boolean;
+    }[] = [];
     const answer: Handler = (argv, o) => {
-      const { argv: words, boxed } = unwrap(argv);
+      const { argv: words, boxed, fixed } = unwrap(argv);
       const line = words.join(' ');
       if (line.includes('--show-only')) return { stdout: listing };
       if (!/^(cmake|ctest|bun|bench|bin)\b/.test(line)) return {};
       const tmp = o.env?.['TMPDIR'];
-      ran.push({ line, boxed, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
+      ran.push({ line, boxed, fixed, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
       return red !== '' && line.includes(red) ? { code: 1 } : {};
     };
     const held = { CXX: 'g++-14', LOL_JOBS: '1' };
@@ -409,6 +425,15 @@ describe('full', () => {
       expect.stringContaining('scripts/shard-run.ts 12 '),
       cases,
     ]);
+  });
+
+  // Failure first: on a kernel that spreads programs wide, no TSan test GCC 14 built got past its start.
+  test.if(canFixAddresses())("GCC's TSan tests alone run at fixed addresses", async () => {
+    const placed = async (env: Record<string, string> = {}): Promise<string[]> =>
+      (await stepsOf(['asan', 'e2e', 'tsan'], env)).ran.filter((r) => r.fixed).map((r) => r.line);
+    expect(await placed()).toEqual([expect.stringMatching(/^ctest --preset tsan /)]);
+    expect(await placed({ CXX: 'clang++-19', CC: 'clang-19' })).toEqual([]);
+    expect(await placed({ CXX: '/opt/clang-tools/bin/g++-14' })).toHaveLength(1);
   });
 
   test('e2e alone (the nightly gcc leg) builds only what the suite runs', async () => {

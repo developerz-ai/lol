@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CI_GCC } from '../syntax';
@@ -10,12 +10,27 @@ import {
   ccFor,
   configureLine,
   installCxx,
+  isClang,
   jobs,
   needCxx,
   needVcpkg,
   pickCxx,
   waitingJobs,
 } from './toolchain';
+
+test('Clang is told by its name or by what it links to, never by a directory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lol-clang-tools-'));
+  try {
+    for (const program of ['clang-19', 'x86_64-g++-14', 'ccache'])
+      writeFileSync(join(dir, program), '', { mode: 0o755 });
+    const links = { 'c++': 'clang-19', 'g++-14': 'x86_64-g++-14', 'clang++-19': 'ccache' };
+    for (const [name, to] of Object.entries(links)) symlinkSync(to, join(dir, name));
+    expect(Object.keys(links).map((name) => isClang(join(dir, name)))).toEqual([true, false, true]);
+    expect(isClang('/opt/clang-tools/bin/g++-14')).toBe(false); // not there: by its name alone
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
   const fake = fakeRunner(() => ({ code: 1, stderr: 'fatal error: print: No such file' }));

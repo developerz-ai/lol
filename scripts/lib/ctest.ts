@@ -3,11 +3,10 @@
 
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bareBox } from './bare-box';
 import type { Runner } from './exec';
 import { EXIT, red, ScriptExit } from './exit';
 import { moduleOf } from './includes';
-import { ctestResult, type StepOptions, type Steps } from './log';
+import { ctestResult, inConditions, type StepOptions, type Steps } from './log';
 
 /**
  * ctest's filter for a run that built only `built` (undefined: everything): each other target
@@ -256,7 +255,7 @@ export async function ctestStep(
         ...['-R', `^${literal(m[1] ?? '')}$`],
       ];
       // In the same conditions: a case that fails for them is not flaky.
-      const again = await run(options.bareBox === true ? bareBox(alone) : alone, {
+      const again = await run(inConditions(alone, options), {
         cwd: root,
         fds: steps.locks.map((l) => l.fd),
         ...(options.env === undefined ? {} : { env: options.env }),

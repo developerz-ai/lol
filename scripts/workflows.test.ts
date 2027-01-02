@@ -372,6 +372,9 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
     bun: 'echo 99.0.0',
     bootstrapped: ':',
     'g++-14': 'cat >/dev/null', // what it is given to compile: unread, the pipe breaks at times
+    sudo: `[ "$1" = -n ] || exec "$@"`,
+    'apt-get': ':',
+    [`clang-tidy-${TIDY_MAJOR}`]: `echo 'LLVM version ${TIDY_MAJOR}.1.0'`,
     ...Object.fromEntries(['ninja', 'zip', 'unzip', 'pkg-config'].map((tool) => [tool, ':'])),
   });
   const setup = () =>
@@ -393,6 +396,31 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
   });
   expect((await setup()).code).toBe(0); // and a newer one stays as it is
   expect(bootstraps()).toBe(1);
+
+  // On somebody's Ubuntu, no runner of CI's, it installs what builds are slow without.
+  if (process.platform === 'linux') {
+    mkdirSync(join(checkout, 'web'), { recursive: true });
+    writeFileSync(join(dir, 'os-release'), 'ID=ubuntu\n');
+    const here = join(dir, 'tools'); // everything it calls, and neither ccache nor mold
+    mkdirSync(here);
+    for (const tool of 'bash cat curl dirname git grep head mkdir mktemp rm sed sh sort tar timeout'.split(
+      ' ',
+    ))
+      symlinkSync(Bun.which(tool) ?? '', join(here, tool));
+    const fresh = await run(['bash', join(checkout, 'bin/setup')], {
+      cwd: dir,
+      env: {
+        ...{ PATH: `${f.dir}:${here}`, HOME: dir, CXX: 'g++-14', VCPKG_ROOT: vcpkg },
+        OS_RELEASE: join(dir, 'os-release'),
+        GITHUB_ACTIONS: '', // set where CI runs this
+      },
+    });
+    expect({ code: fresh.code, err: fresh.stderr }).toMatchObject({ code: 0 });
+    expect(f.calls().filter((call) => call.startsWith('apt-get'))).toEqual([
+      'apt-get update',
+      'apt-get install -y ccache mold',
+    ]);
+  }
 
   await git('reset', '-q', '--hard', old);
   await git('commit', '-qm', 'my own', '--allow-empty');
@@ -466,6 +494,53 @@ esac`,
         `ci/llvm-apt.sh ${TIDY_MAJOR} && sudo ${update} && sudo ${install}`,
       );
       expect(b.asked().filter((c) => c !== 'sudo -n true')).toEqual([]);
+    },
+  );
+});
+
+// Failure first: a machine set up without ccache compiled all of lol in every new tree, past the limit
+// bin/check gives one build, and said no more than "optional".
+describe('bin/setup installs ccache and mold on Ubuntu', () => {
+  const install = (tools: string): string => `apt-get install -y ${tools}`;
+
+  /** What is asked of apt on a box that has `there`, and how it ends. */
+  async function setup({ id = 'ubuntu', password = false, there = [] as string[], red = false }) {
+    const dir = mkdtempSync(join(scratch, 'speed-'));
+    writeFileSync(join(dir, 'os-release'), `ID=${id}\n`);
+    const f = fakes({
+      sudo: `[ "$1" = -n ] && exit ${password ? 1 : 0}\nexec "$@"`,
+      'apt-get': `exit ${red ? 100 : 0}`,
+      ...Object.fromEntries(there.map((tool) => [tool, ''])),
+    });
+    for (const tool of ['bash', 'grep'])
+      if (!existsSync(join(f.dir, tool))) symlinkSync(Bun.which(tool) ?? '', join(f.dir, tool));
+    const r = await run(
+      ['bash', '-c', 'set -euo pipefail; source bin/lib.sh; need_speed; echo ready', 'bin/setup'],
+      { cwd: root, env: { PATH: f.dir, OS_RELEASE: join(dir, 'os-release') } },
+    );
+    return { ...r, apt: f.calls().filter((c) => c.startsWith('apt-get')) };
+  }
+
+  test('what is missing of the two, and nothing when neither is', async () => {
+    expect(await setup({})).toMatchObject({
+      code: 0,
+      stdout: 'ready\n',
+      apt: ['apt-get update', install('ccache mold')],
+    });
+    expect((await setup({ there: ['mold'] })).apt.at(-1)).toBe(install('ccache'));
+    expect(await setup({ there: ['ccache', 'mold'] })).toMatchObject({
+      code: 0,
+      stderr: '',
+      apt: [],
+    });
+  });
+
+  test.each([{ id: 'debian' }, { password: true }, { red: true }])(
+    'a note, and the setup goes on, for %j',
+    async (on) => {
+      const r = await setup(on);
+      expect(r).toMatchObject({ code: 0, stdout: 'ready\n' });
+      expect(r.stderr).toContain('bin/setup: optional ccache mold not found: builds work, slower');
     },
   );
 });
