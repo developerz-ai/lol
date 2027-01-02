@@ -135,8 +135,10 @@ e2eTest('a sheet stands on the keyboard with its button', async ({ page }) => {
   await until(`document.querySelectorAll('dialog [role="option"]').length > 20`);
   await keyboard(360, 60);
   const last = `document.querySelector('dialog [role="listbox"] > :last-child')`;
-  await run(`${last}.scrollIntoView({ block: 'nearest' })`);
-  await until(`${inSight(last)} && ${inSight(FIELD)}`);
+  // Again on each look: the tasks go on, and the list with them.
+  await until(
+    `(${last}.scrollIntoView({ block: 'nearest' }), ${inSight(last)} && ${inSight(FIELD)})`,
+  );
   await noKeyboard();
   await pressKey(page, 'Escape');
 });

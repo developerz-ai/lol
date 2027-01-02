@@ -583,10 +583,3 @@ TEST_CASE("config: lines of lol on the web without their last mark are nobody's"
     REQUIRE(config.has_value());
     CHECK_FALSE(config->providers.at(0).from_web);
 }
-
-TEST_CASE("config: the marks of lol on the web are those that its relay writes", "[config]") {
-    const auto relay =
-        text_of(std::filesystem::path(LOL_SOURCE_DIR) / "web/packages/relay/src/box/config.ts");
-    CHECK(relay.contains("const OPEN = '# >>> lol on the web >>> "));
-    CHECK(relay.contains("const CLOSE = '# <<< lol on the web <<<';"));
-}

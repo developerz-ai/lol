@@ -39,16 +39,17 @@ export const handOn = (page: PageLike, limitMs = 4_000): Hand => {
 export const signIn = async (page: PageLike, { run, until }: Hand): Promise<void> => {
   await page.goto('/auth/sso/github');
   await until(`location.pathname === '/deck'`);
-  await run(`(async () => {
-    const ask = async (path, input) => {
+  const refused = await run<readonly number[]>(`(async () => {
+    const ask = (path, input) => {
       const headers = { 'content-type': 'application/json' };
-      const answer = await fetch(path, { method: 'POST', headers, body: JSON.stringify(input) });
-      if (!answer.ok) throw new Error(path + ' answers ' + answer.status);
-      return answer.json();
+      return fetch(path, { method: 'POST', headers, body: JSON.stringify(input) });
     };
-    const { relays } = await ask('${actionPath('deckStart')}', {});
-    for (const { id } of relays) await ask('${actionPath('relayRemove')}', { id });
+    const answers = [await ask('${actionPath('deckStart')}', {})];
+    const { relays = [] } = await answers[0].json();
+    for (const { id } of relays) answers.push(await ask('${actionPath('relayRemove')}', { id }));
+    return answers.filter(({ ok }) => !ok).map(({ status }) => status);
   })()`);
+  expect(refused).toEqual([]);
   await page.goto('/deck');
 };
 

@@ -46,6 +46,14 @@ test('every other byte of the file stays, whatever is around the block', () => {
   expect(withProviders(first, []).text).toBe(mine);
 });
 
+// lol keeps what is between these two (`src/lol/config/config.cpp`), in every release that is out.
+test('its two marks are the ones lol knows', () => {
+  const { text } = withProviders('', [provider('a')]);
+  const lines = text.trim().split('\n');
+  expect(lines[0]).toStartWith('# >>> lol on the web >>>');
+  expect(lines.at(-1)).toBe('# <<< lol on the web <<<');
+});
+
 test('a provider the user wrote there wins', () => {
   const mine = '["work" . router]\nurl = "https://mine.example.com"\n[a]\n[a.b]\nkey = "x"\n';
   const made = withProviders(mine, [provider('work.router'), provider('a.b'), provider('a')]);
