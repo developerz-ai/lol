@@ -16,7 +16,7 @@ import { Git } from './lib/git';
 import { includers } from './lib/includes';
 import { LLVM_MAJOR } from './lib/llvm';
 import { type CompileEntry, preprocessFlags, words } from './lib/tidy-cache';
-import { jobs } from './lib/toolchain';
+import { isClang, jobs } from './lib/toolchain';
 
 export const HELP = `Usage: bun scripts/syntax.ts <g++ or clang++> <build dir> <file>...
 Checks each .cpp and .hpp (repo-relative) with <compiler> -fsyntax-only -Werror, on the build's own
@@ -64,8 +64,6 @@ const STUBS = join(import.meta.dir, 'stubs/gcc13');
  * and one always reads the same files.
  */
 const MACOS_TYPES = join(import.meta.dir, 'stubs/macos');
-
-const isClang = (cxx: string): boolean => /clang/.test(cxx);
 
 /** A GCC's major version; undefined for Clang, or when it does not run. */
 export async function gccMajor(runner: Runner, cxx: string): Promise<number | undefined> {

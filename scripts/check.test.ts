@@ -433,6 +433,7 @@ describe('full', () => {
       (await stepsOf(['asan', 'e2e', 'tsan'], env)).ran.filter((r) => r.fixed).map((r) => r.line);
     expect(await placed()).toEqual([expect.stringMatching(/^ctest --preset tsan /)]);
     expect(await placed({ CXX: 'clang++-19', CC: 'clang-19' })).toEqual([]);
+    expect(await placed({ CXX: '/opt/clang-tools/bin/g++-14' })).toHaveLength(1);
   });
 
   test('e2e alone (the nightly gcc leg) builds only what the suite runs', async () => {

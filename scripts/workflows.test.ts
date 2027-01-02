@@ -372,6 +372,9 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
     bun: 'echo 99.0.0',
     bootstrapped: ':',
     'g++-14': 'cat >/dev/null', // what it is given to compile: unread, the pipe breaks at times
+    sudo: `[ "$1" = -n ] || exec "$@"`,
+    'apt-get': ':',
+    [`clang-tidy-${TIDY_MAJOR}`]: `echo 'LLVM version ${TIDY_MAJOR}.1.0'`,
     ...Object.fromEntries(['ninja', 'zip', 'unzip', 'pkg-config'].map((tool) => [tool, ':'])),
   });
   const setup = () =>
@@ -393,6 +396,30 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
   });
   expect((await setup()).code).toBe(0); // and a newer one stays as it is
   expect(bootstraps()).toBe(1);
+
+  // On somebody's Ubuntu, no runner of CI's, it installs what builds are slow without.
+  if (process.platform === 'linux') {
+    mkdirSync(join(checkout, 'web'), { recursive: true });
+    writeFileSync(join(dir, 'os-release'), 'ID=ubuntu\n');
+    const here = join(dir, 'tools'); // everything it calls, and neither ccache nor mold
+    mkdirSync(here);
+    for (const tool of 'bash cat curl dirname git grep head mkdir mktemp rm sed sh sort tar timeout'.split(
+      ' ',
+    ))
+      symlinkSync(Bun.which(tool) ?? '', join(here, tool));
+    const fresh = await run(['bash', join(checkout, 'bin/setup')], {
+      cwd: dir,
+      env: {
+        ...{ PATH: `${f.dir}:${here}`, HOME: dir, CXX: 'g++-14', VCPKG_ROOT: vcpkg },
+        OS_RELEASE: join(dir, 'os-release'),
+      },
+    });
+    expect({ code: fresh.code, err: fresh.stderr }).toMatchObject({ code: 0 });
+    expect(f.calls().filter((call) => call.startsWith('apt-get'))).toEqual([
+      'apt-get update',
+      'apt-get install -y ccache mold',
+    ]);
+  }
 
   await git('reset', '-q', '--hard', old);
   await git('commit', '-qm', 'my own', '--allow-empty');
