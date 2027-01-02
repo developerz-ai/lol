@@ -2077,6 +2077,21 @@ TEST_CASE("router: a model that refuses after its rest is back: its own rules ho
     CHECK(w.call().asked == "a");
 }
 
+TEST_CASE(
+    "router: a call that is stopped as it asks a model after its rest leaves that to the next",
+    "[provider][router]") {
+    Down w;
+    w.goes_down();
+    w.clock.advance(seconds{15});
+    w.transport.push(net_error(lol::net::Code::cancelled, "request cancelled"));
+    const auto stopped = w.call();
+    CHECK(stopped.asked == "a");
+    REQUIRE_FALSE(stopped.reply.has_value());
+    CHECK(stopped.reply.error().kind == ErrorKind::cancelled);
+    w.answer();
+    CHECK(w.call().asked == "a");
+}
+
 TEST_CASE("router: a model without a fallback does not rest", "[provider][router]") {
     Down w{1};
     for (int i = 0; i < 3; ++i) {
@@ -2114,6 +2129,17 @@ TEST_CASE("router: who rests is asked when nobody else answers, with its quick t
         w.answer();
         CHECK(w.call().asked == "a a");
         CHECK(w.listener.parks.empty());
+    }
+    SECTION("its rest is over by then: what it is asked in vain counts, and the next begins") {
+        w.clock.advance(seconds{10});
+        w.fail(status(503), 5 + 5);
+        CHECK(w.call().asked == "b b b b b a a a a a");
+        w.clock.advance(seconds{29});
+        w.answer();
+        CHECK(w.call().asked == "b");
+        w.clock.advance(seconds{1});
+        w.answer();
+        CHECK(w.call().asked == "a");
     }
     SECTION("both stay down: each has its quick tries in every round, and nothing new is told") {
         w.clock.advance(std::chrono::minutes{1});
@@ -2233,12 +2259,14 @@ TEST_CASE(
     };
     const auto asked_first = [&] { return std::ranges::count(transport.asked, "a"); };
 
+    const auto all_by_the_fallback = std::map<std::string, std::size_t>{{"openrouter", kAgents}};
     all_ask();
     work();
-    while (answered["openrouter"] < kAgents) { // the quick tries of all of them
+    for (std::size_t tries = 0; tries <= Router::kBackoff.size(); ++tries) { // the quick ones
         transport.let_go();
         work();
     }
+    REQUIRE(answered == all_by_the_fallback);
     CHECK(listener.failovers ==
           std::vector<std::string>{"503 → openrouter"}); // one line, not eight
 
@@ -2248,6 +2276,15 @@ TEST_CASE(
     work();
     CHECK(asked_first() == 1);
     CHECK(answered["openrouter"] == kAgents - 1); // while that one still waits for its answer
+
+    // A model may think for minutes before its first word, and a server that hangs says none.
+    for (const auto later : {seconds{15}, seconds{3600}}) {
+        clock.advance(later);
+        all_ask();
+        work();
+        CHECK(asked_first() == 0);
+        CHECK(answered == all_by_the_fallback);
+    }
     transport.status = 200;
     transport.let_go();
     work();

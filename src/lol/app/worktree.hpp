@@ -71,10 +71,12 @@ struct SetupCommand {
 // The setup command that a CLAUDE.md or AGENTS.md names, the first that is plainly one; nullopt
 // when none is. docs/guide/sessions.md § The setup command has the forms:
 //   - a list line that begins with the word, then one command: "- Setup: `npm ci`";
-//   - in a block under a heading with "command", "setup" or "install" a line whose command is a
-//     setup script (`bin/setup`, `make setup`, …) or whose trailing `# comment` begins with setup,
-//     install or bootstrap;
-//   - the only line of the block under the heading "Setup".
+//   - in a block for a shell (`sh`, `bash`, `shell`, `zsh` or no tag) under a heading with
+//     "command", "setup" or "install" a line whose command is a setup script (`bin/setup`,
+//     `make setup`, …) or whose trailing `# comment` begins with setup, install or bootstrap;
+//   - the only line of the first such block under the heading "Setup".
+// It is run, and one that fails keeps `lol -w` from opening: what only stands where a command could
+// (a config file, output, a prompt, a file's name) is none.
 [[nodiscard]] std::optional<SetupCommand> setup_command(std::string_view rules);
 
 // Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add

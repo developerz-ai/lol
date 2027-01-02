@@ -30,22 +30,17 @@ export function Notes(props: {
     const [shown, all] = [bytes(t.locale, to - from), bytes(t.locale, size)];
     return t(`edit.part.${is}`, { shown, all });
   };
-  const openTheirs = (): JSX.Element => (
-    <Button
-      small
-      onClick={() => {
-        void props.held.read(props.held.draft());
-        props.onPressed();
-      }}
-    >
-      {t('deck.files.anew')}
+  const button = (words: string, onClick: () => void): JSX.Element => (
+    <Button small onClick={onClick}>
+      {words}
     </Button>
   );
-  const compare = (): JSX.Element => (
-    <Button small onClick={() => props.onCompare(true)}>
-      {t('edit.difference')}
-    </Button>
-  );
+  const openTheirs = (): JSX.Element =>
+    button(t('deck.files.anew'), () => {
+      void props.held.read(props.held.draft());
+      props.onPressed();
+    });
+  const compare = (): JSX.Element => button(t('edit.difference'), () => props.onCompare(true));
   return (
     <>
       <Show when={props.held.why()}>
@@ -59,19 +54,12 @@ export function Notes(props: {
                   fallback={
                     <>
                       <Show when={problem().code === 'not_found'}>
-                        <Button
-                          small
-                          onClick={() => {
-                            props.held.saveAnew();
-                            props.onPressed();
-                          }}
-                        >
-                          {t('edit.saveAnew')}
-                        </Button>
+                        {button(t('edit.saveAnew'), () => {
+                          props.held.saveAnew();
+                          props.onPressed();
+                        })}
                       </Show>
-                      <Button small onClick={() => props.onThrowAway()}>
-                        {t('deck.files.throwAway')}
-                      </Button>
+                      {button(t('deck.files.throwAway'), () => props.onThrowAway())}
                     </>
                   }
                 >
@@ -91,18 +79,11 @@ export function Notes(props: {
             {t('edit.changed')}
           </span>
           <Show when={props.isCompared} fallback={compare()}>
-            <Button small onClick={() => props.onCompare(false)}>
-              {t('edit.back')}
-            </Button>
-            <Button
-              small
-              onClick={() => {
-                props.held.keepMine();
-                props.onCompare(false);
-              }}
-            >
-              {t('edit.keepMine')}
-            </Button>
+            {button(t('edit.back'), () => props.onCompare(false))}
+            {button(t('edit.keepMine'), () => {
+              props.held.keepMine();
+              props.onCompare(false);
+            })}
           </Show>
           {openTheirs()}
         </div>

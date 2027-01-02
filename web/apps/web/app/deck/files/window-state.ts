@@ -131,15 +131,11 @@ export const createFilesState = (
       setTo(
         keys === undefined
           ? undefined
-          : {
-              ...{ path, line },
-              ...(keys === 'quiet' && { isQuiet: true }),
-              ...(isNew && { isNew }),
-              ...(isBack && { isBack }),
-            },
+          : { path, line, isQuiet: keys === 'quiet' || undefined, isNew, isBack },
       );
-      // Who asks for its changes once more may be reading its text by now.
-      if (how.isChange === true && openIn(now) === path) setTurn((was) => was + 1);
+      // Who asks for its changes once more may be reading its text by now, and one that was made again
+      // is drawn as the one that is gone.
+      if ((how.isChange === true || isNew) && openIn(now) === path) setTurn((was) => was + 1);
       settled((was) => withTab(shown(was, path, how)));
     },
     /** Its tab stays. */

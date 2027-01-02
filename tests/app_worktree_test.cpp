@@ -133,6 +133,83 @@ TEST_CASE("app: setup_command reads a section on the setup, and a list line that
     CHECK_FALSE(setup_command("- Setup: ` `\n").has_value());
 }
 
+TEST_CASE("app: setup_command runs nothing that only stands where a command could", "[app]") {
+    // Failure first: each of these went to sh, which failed, and so `lol -w` did not open.
+    const auto is_run = [](std::string_view rules) {
+        INFO(rules);
+        const auto found = setup_command(rules);
+        CHECK_FALSE(found.has_value());
+    };
+    const auto block = [](std::string_view heading, std::string_view tag, std::string_view line) {
+        return std::format("## {}\n```{}\n{}\n```\n", heading, tag, line);
+    };
+    // A block for anything but a shell: a config file, a transcript with its output.
+    for (const auto* tag :
+         {"json", "yaml", "toml", "env", "text", "console", "powershell", "{.bash}"}) {
+        is_run(block("Setup", tag, "npm ci"));
+        is_run(block("Commands", tag, "npm ci   # install deps"));
+        is_run(block("Commands", tag, "bin/setup"));
+    }
+    // One without a tag can be anything.
+    for (const auto* line : {"{}",
+                             "\"node\": 24",
+                             "[tools]",
+                             "node: 24",
+                             "node = 24",
+                             "DATABASE_URL=postgres://localhost/shop",
+                             "- npm ci",
+                             "$ npm ci",
+                             "% npm ci",
+                             "> npm ci",
+                             "❯ npm ci",
+                             "me@host:~$ npm ci",
+                             "me@host:~% npm ci",
+                             "npm ci <dir>",
+                             "npm ci [--all]",
+                             "npm ci \\",
+                             "...",
+                             "/init",
+                             "docs/setup.md",
+                             ".env",
+                             ".env.local",
+                             "scripts/"}) {
+        is_run(block("Setup", "", line));
+        is_run(block("Commands", "", std::format("{}   # install deps", line)));
+    }
+    is_run(block("Commands", "", "/setup"));
+    is_run(block("Commands", "", "bin/setup <env>"));
+    is_run(block("Commands", "", "bin/setup [--all]"));
+    is_run(block("Commands", "", "bin/setup \\\n  --all"));
+    is_run(block("Test setup", "", "src/setup.ts   # setup for the tests"));
+    // What a command prints stands in a block of its own behind it.
+    is_run("## Setup\n```bash\ncp a b\nnpm ci\n```\nIt prints:\n```\nReady in 3s\n```\n");
+    // Code within a line opens no block, and one of four marks is not closed by three.
+    is_run(
+        "## Setup\n```npm ci```\nRead this first.\n```bash\na\nb\n```\nGo on.\n```\nx\ny\n```\n");
+    is_run("## Setup\n````markdown\n```bash\nnpm ci\n```\n````\n");
+    is_run("## Setup\n~~~json\n- Setup: `npm ci`\n~~~\n");
+    // A list line about another thing than the command.
+    is_run("- Setup: `docs/setup.md`\n");
+    is_run("- Setup files: `tests/setup`\n");
+    is_run("- Setup time: `5 min`\n");
+
+    // And what is one stays one.
+    CHECK(line_of(block("Setup", "sh", "CI=1 npm ci")) == "CI=1 npm ci");
+    CHECK(line_of(block("Setup", "shell", "cd web && npm ci")) == "cd web && npm ci");
+    CHECK(line_of(block("Setup", "zsh", "./setup.py")) == "./setup.py");
+    CHECK(line_of(block("Setup", "bash title=\"once\"", "npm ci  # [deps]")) == "npm ci  # [deps]");
+    CHECK(line_of("## Setup\n~~~bash\nnpm ci\n~~~\n") == "npm ci");
+    CHECK(line_of("## Setup\n```json\n{}\n```\n```bash\nnpm ci\n```\n") == "npm ci");
+    CHECK(line_of(block("Commands", "", "$HOME/bin/setup")) == "$HOME/bin/setup");
+    CHECK(line_of(block("Commands", "", "(cd web && npm ci)   # install")) ==
+          "(cd web && npm ci)   # install");
+    CHECK(line_of(block("Commands", "", "/opt/shop/bin/setup")) == "/opt/shop/bin/setup");
+    CHECK(line_of("- Setup command: `scripts/setup.sh`\n") == "scripts/setup.sh");
+    CHECK(line_of(block("Setup", "", "sqlite3 dev.db < seed.sql")) == "sqlite3 dev.db < seed.sql");
+    CHECK(line_of(block("Setup", "", "[ -d node_modules ] || npm ci")).empty()); // not by its look
+    CHECK(line_of(block("Setup", "", "test -d x || [ -d y ]")) == "test -d x || [ -d y ]");
+}
+
 TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};

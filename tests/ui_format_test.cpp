@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <initializer_list>
 #include <set>
 #include <string>
 
@@ -174,5 +175,29 @@ TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks 
         ::tzset();
         CHECK(show::day_start(sys_days{year{2026} / 4 / 24} + 10h) ==
               sys_days{year{2026} / 4 / 23} + 22h);
+    }
+    {
+        // In Havana they go from 01:00 back to 00:00: that day has two, and begins with the first.
+        const lol::test::ScopedEnv havana{{"TZ", "CST5CDT,M3.2.0/0,M11.1.0/1"}};
+        ::tzset();
+        const sys_days change{year{2026} / 11 / 1};
+        for (const std::chrono::minutes at : std::initializer_list<std::chrono::minutes>{
+                 4h, 4h + 30min, 5h, 5h + 30min, 17h, 28h + 59min}) {
+            CAPTURE(at.count());
+            CHECK(show::day_start(change + at) == change + 4h);
+        }
+        CHECK(show::day_start(change + 29h) == change + 29h);
+        CHECK(show::day_start(change + 3h) == change - 20h);
+    }
+    {
+        // In Nuuk they go from 23:00 to 24:00, and from 24:00 back to 23:00.
+        const lol::test::ScopedEnv nuuk{{"TZ", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"}};
+        ::tzset();
+        CHECK(show::day_start(sys_days{year{2026} / 3 / 29} + 12h) ==
+              sys_days{year{2026} / 3 / 29} + 1h);
+        CHECK(show::day_start(sys_days{year{2026} / 10 / 25} + 12h) ==
+              sys_days{year{2026} / 10 / 25} + 2h);
+        CHECK(show::day_start(sys_days{year{2026} / 10 / 25} + 1h + 30min) ==
+              sys_days{year{2026} / 10 / 24} + 1h);
     }
 }

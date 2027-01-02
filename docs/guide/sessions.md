@@ -50,11 +50,11 @@ It copies your ignored `.env` files there and runs your project's [setup command
 ### The setup command
 A new worktree has what git has, without your installed packages. lol runs one command there, the first that your `CLAUDE.md` names as the setup, or else your `AGENTS.md`. It has to be written in one of these ways:
 
-- a list line that begins with "Setup", "Bootstrap" or "Install dependencies", with one command in backticks: ``- Setup: `npm ci` ``;
+- a list line that begins with "Setup:", "Setup command:", "Setup script:", "Bootstrap:" or "Install dependencies:", with one command in backticks: ``- Setup: `npm ci` ``;
 - a line in a code block under a heading with "commands", "setup" or "install" in it: a program called `setup` or `bootstrap` (`bin/setup`, `make setup`, `npm run setup`), or any command whose comment begins with "setup", "install" or "bootstrap": `npm ci  # install`;
-- the only line in the code block under the heading "Setup".
+- the only line in the first code block under the heading "Setup".
 
-An example with a `$` or a `<name>` in it is not run in the first and the last way. When lol finds none, it says so as it makes the worktree, and the agent has to find out by itself.
+A block is read when it has no language, or `sh`, `bash`, `shell` or `zsh`; not one of `json` or `console`. A line that is no plain command is not run: one with a prompt before it (`$ npm ci`), with a `<name>` or `[--option]` to fill in, or that only names a file. In the first and the last way one with a `$` is not run either. When lol finds none, it says so as it makes the worktree, and the agent has to find out by itself.
 
 ### Cleaning up
 **You need not do it.** Once its pull request is merged (or after two weeks, if nobody ever committed anything in it) and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`, and empties that a day later:

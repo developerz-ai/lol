@@ -382,4 +382,57 @@ describe('a visit', () => {
     at.host.history.back();
     expect([at.host.location.hash, visited(at)]).toEqual(['#/box/r/c', third]);
   });
+
+  test('of the page that moved on under a sheet is its own, also once the sheet led elsewhere', () => {
+    const at = open('#/session/r/s1');
+    at.nav.open({ name: 'start' });
+    at.nav.go({ at: 'box', box: 'r/b' }, { replace: true });
+    const under = visited(at);
+    at.nav.go({ at: 'session', session: 'r/s2' });
+    const led = visited(at);
+    expect(led).not.toBe(under);
+    at.nav.back();
+    expect([at.host.location.hash, visited(at)]).toEqual(['#/box/r/b', under]);
+    at.forward();
+    expect([at.host.location.hash, visited(at)]).toEqual(['#/session/r/s2', led]);
+  });
+
+  test('of a section of the settings that was chosen in a sheet is found again', () => {
+    const at = open();
+    at.nav.go({ at: 'settings', section: 'look' });
+    at.nav.open({ name: 'keys' });
+    at.nav.go({ at: 'settings', section: 'key' });
+    const section = visited(at);
+    at.host.history.back();
+    expect(at.seen()).toEqual(['', undefined]);
+    at.forward();
+    expect([at.host.location.hash, visited(at)]).toEqual(['#/settings/key', section]);
+  });
+
+  test('has every page, also the fleet that Back leads to from a link, and one of an older deck', () => {
+    const at = open('#/box/r/b');
+    const box = visited(at);
+    at.nav.back();
+    const fleet = visited(at);
+    expect(at.host.location.hash).toBe('#/');
+    expect([undefined, box]).not.toContain(fleet);
+    at.nav.go({ at: 'box', box: 'r/c' });
+    at.nav.back();
+    expect(visited(at)).toBe(fleet);
+
+    // As the deck before this one wrote them, and it was loaded anew since.
+    const { host } = at;
+    host.history.replaceState({ deck: { depth: 0 } }, '', '#/');
+    host.history.pushState({ deck: { depth: 1 } }, '', '#/box/r/b');
+    const nav = createNav(host);
+    stops.push(() => nav.stop());
+    const second = nav.visit();
+    nav.back();
+    at.seen();
+    const first = nav.visit();
+    expect(new Set([first, second, undefined]).size).toBe(3);
+    at.forward();
+    at.seen();
+    expect(nav.visit()).toBe(second);
+  });
 });

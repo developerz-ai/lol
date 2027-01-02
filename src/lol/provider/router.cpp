@@ -344,13 +344,15 @@ std::optional<Router::Rest> Router::rest_of(const Target& target) {
         return std::nullopt;
     }
     auto found = it->second;
-    if (const auto now = deps_.clock.now(); found.until <= now) {
+    if (found.until <= deps_.clock.now()) {
         if (found.silent()) {
             gaps_->resting.erase(it);
             return std::nullopt;
         }
-        it->second.until = now + down_rest(found.asked);
-        found.over = true;
+        if (found.asking.expired()) {
+            found.over = std::make_shared<const bool>(true);
+            it->second.asking = found.over;
+        }
     }
     return found;
 }
@@ -715,7 +717,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                         break;
                     }
                     if (is_down(*last) && !alone) {
-                        note_down(*target, *last, since, after_rest);
+                        note_down(*target, *last, since, rest && rest->over);
                         if (after_rest) { // once more, with its quick tries, if nobody answers
                             resting.push_back(target);
                             continue;

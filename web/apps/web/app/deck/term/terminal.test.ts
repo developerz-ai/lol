@@ -435,11 +435,32 @@ describeStage(
       await it.settle();
       expect(state()).toBe('live');
       expect(it.stage().sizes.length).toBeGreaterThan(opened);
-      // One that ended for another reason waits for a hand, whatever the task does.
-      it.stage().term('home/5')?.end({ code: 'not_running', message: 'Its terminal is gone.' });
-      it.stage().set('home/5', { state: 'working' });
-      await it.settle();
-      expect(state()).toBe('ended');
+    });
+
+    test('so does the one of a task that had ended, in a free place or after a wait for one', async () => {
+      const gone = { code: 'not_running', message: 'Its terminal is gone.' };
+      for (const way of [['starting'], ['queued', 'starting']] as const) {
+        it.stage().term('home/5')?.end(gone);
+        it.stage().set('home/5', { state: 'ended' });
+        await it.settle();
+        expect([state(), it.text('main').includes(gone.message)]).toEqual(['ended', true]);
+        for (const next of way) {
+          it.stage().set('home/5', { state: next });
+          await it.settle();
+          expect(state()).toBe(next === 'queued' ? 'ended' : 'live');
+        }
+      }
+    });
+
+    test('one that ended while its task goes on waits for a hand', async () => {
+      it.stage().term('home/5')?.end({ code: 'busy', message: 'The server takes no more.' });
+      for (const next of ['working', 'asking', 'done'] as const) {
+        it.stage().set('home/5', { state: next });
+        await it.settle();
+        expect(state()).toBe('ended');
+      }
+      await it.press('Open again');
+      expect(state()).toBe('live');
     });
   },
   { globals: queued.globals },

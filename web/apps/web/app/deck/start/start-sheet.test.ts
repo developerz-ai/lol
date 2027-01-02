@@ -365,4 +365,63 @@ describeStage('start', (it) => {
       await it.press('Close');
     }
   });
+
+  test('a terminal takes the words of no task with it, and leaves their draft alone', async () => {
+    await open();
+    await it.type(WHAT, 'the refunds');
+    const draft = it.kept.get('lol.draft.new');
+    it.stage().answer('session.start', it.stage().usual('session.start'));
+    await it.press('Terminal');
+    await it.press('Open a terminal');
+    await it.until(() => it.page().find('dialog') === null);
+    expect(it.asked('session.start').at(-1)).toMatchObject({ kind: 'shell' });
+    expect(it.asked('session.start').at(-1)).not.toHaveProperty('line');
+    expect(draft).toContain('the refunds');
+    expect(it.kept.get('lol.draft.new')).toBe(draft ?? 'none');
+  });
+
+  test('the same words, meant in another way since, are not those that were started', async () => {
+    const answer = slow();
+    await open();
+    await it.type(WHAT, 'what does it do?');
+    await it.press('Start');
+    it.stage().nav.close();
+    await it.until(() => it.page().find('dialog') === null);
+    await open();
+    await it.press('Message');
+    answer(() => it.stage().deck.session('home/2'));
+    await it.settle();
+    expect(it.kept.get('lol.draft.new')).toBe('{"text":"what does it do?","as":"message"}');
+    await leaves();
+  });
+
+  test('what was pressed is what starts, whatever is chosen while its folder is cloned', async () => {
+    let cloned = (): void => undefined;
+    const clone = it.stage().usual('box.clone');
+    it.stage().answer('session.start', it.stage().usual('session.start'));
+    it.stage().answer(
+      'box.clone',
+      (input, at) =>
+        new Promise((done) => {
+          cloned = () => done(clone(input, at));
+        }),
+    );
+    await open();
+    await it.press('Goal');
+    await it.type(WHAT, 'the refunds');
+    await it.press('acme/web');
+    await it.type(SEARCH, 'acme/refunds');
+    await it.press('Clone acme/refunds');
+    await it.press('Model: ');
+    await it.choose('Model', 'Claude Opus 5.5', 'opus');
+    await it.press('Start');
+    await it.choose('Model', 'GLM 5.4', 'glm');
+    await it.press('Terminal');
+    cloned();
+    await it.until(() => it.page().find('dialog') === null);
+    expect(it.asked('session.start').at(-1)).toMatchObject({
+      ...{ kind: 'lol', line: '/goal the refunds', model: 'openrouter/anthropic/claude-opus-5.5' },
+    });
+    expect(it.kept.has('lol.draft.new')).toBe(false);
+  });
 });

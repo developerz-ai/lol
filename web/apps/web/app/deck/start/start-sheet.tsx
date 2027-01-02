@@ -1,7 +1,7 @@
 // A new task in as few steps as there can be: what to do, and Start. The server and the folder
 // are chosen already, and each is one tap away from another.
 import type { JSX } from '@solidjs/web';
-import type { Dir, Problem } from '@web/protocol';
+import type { Dir, Input, Problem } from '@web/protocol';
 import { createEffect, createMemo, createSignal, Show } from 'solid-js';
 import { useNav } from '../nav/nav';
 import type { Place } from '../nav/place';
@@ -155,19 +155,16 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   const ready = (): boolean =>
     online() && targets().length > 0 && (isShell() || text().trim() !== '');
 
-  const startIn = async (box: DeckId, target: Target, line: string): Promise<DeckId> => {
+  const startIn = async (
+    box: DeckId,
+    target: Target,
+    what: Pick<Input<'session.start'>, 'kind' | 'line' | 'model'>,
+  ): Promise<DeckId> => {
     const dir =
       target.is === 'dir'
         ? target.dir
         : await deck.call(box, 'box.clone', { box, repo: target.repo });
-    const made = await deck.call(box, 'session.start', {
-      box,
-      dir: dir.path,
-      kind: isShell() ? 'shell' : 'lol',
-      ...(line === '' ? {} : { line }),
-      ...(model() === '' || isShell() ? {} : { model: model() }),
-    });
-    return made.id;
+    return (await deck.call(box, 'session.start', { box, dir: dir.path, ...what })).id;
   };
 
   const start = async (): Promise<void> => {
@@ -176,14 +173,20 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     setBusy(true);
     setTrouble(undefined);
     const isHere = stays(nav);
+    // All of it read now: the sheet can be changed while a folder is cloned.
     const wanted = targets();
     const words = text();
-    const line = isShell() ? '' : lineOf(words, how() as As, 'free');
+    const as = how();
+    const ref = model() === '' ? undefined : model();
+    const what =
+      as === 'shell'
+        ? { kind: 'shell' as const }
+        : { kind: 'lol' as const, line: lineOf(words, as, 'free'), ...(ref && { model: ref }) };
     const done: DeckId[] = [];
     try {
       // One after the other: the queue then stands in the order they were chosen.
       for (const target of wanted) {
-        done.push(await startIn(box, target, line));
+        done.push(await startIn(box, target, what));
         setChosen((all) => (all.length > 1 ? all.filter((each) => each !== target) : all));
       }
     } catch (error) {
@@ -193,15 +196,13 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
       return;
     }
     const [target] = wanted;
-    if (!isShell() && target !== undefined) {
-      writeLast(() => localStorage, {
-        box,
-        folder: nameOf(target),
-        model: model() === '' ? undefined : model(),
-      });
+    if (as !== 'shell' && target !== undefined) {
+      writeLast(() => localStorage, { box, folder: nameOf(target), model: ref });
     }
-    // Those that were started; what was written since, here or in this sheet opened again, stays.
-    if (readDraft(() => localStorage, DRAFT).text === words) keep('', 'goal');
+    // Those that were started, and a terminal takes none; what was written or chosen since, here or
+    // in this sheet opened again, stays.
+    const draft = readDraft(() => localStorage, DRAFT);
+    if (draft.text === words && (draft.as ?? 'goal') === as) keep('', as);
     setBusy(false);
     const [only, more] = done;
     const isOne = only !== undefined && more === undefined;
@@ -210,7 +211,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     const said = (): string => {
       const name = target === undefined ? '' : nameOf(target);
       if (!isOne) return t('start.started', { count: done.length });
-      if (isShell()) return t('start.isOpen', { name });
+      if (as === 'shell') return t('start.isOpen', { name });
       return deck.session(only)?.state === 'queued'
         ? t('start.waits', { box: deck.box(box)?.name ?? '' })
         : t('start.isStarted', { name });

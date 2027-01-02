@@ -308,11 +308,12 @@ std::pair<std::uint32_t, std::uint32_t> position(const toml::node& node) {
 std::expected<Config, Error>
 parse_root(std::string_view source, std::string_view text, const toml::table& root) {
     const auto block = web_block(text);
+    const auto lines = [](std::string_view part) { return std::ranges::count(part, '\n'); };
+    const auto block_from = lines(text.substr(0, block.empty() ? 0 : text.find(block)));
+    const auto block_to = block_from + lines(block);
     const auto from_web = [&](const toml::table& table) {
-        const auto lines = [](std::string_view part) { return std::ranges::count(part, '\n'); };
-        const auto before = lines(block.empty() ? text : text.substr(0, text.find(block)));
         const auto line = static_cast<std::ptrdiff_t>(table.source().begin.line) - 1;
-        return line > before && line < before + lines(block);
+        return line > block_from && line < block_to;
     };
     Config config;
     std::vector<ProviderTable> tables;
@@ -537,35 +538,47 @@ constexpr std::string_view kHead =
     "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\" (none: "
     "keyless)";
 
-// The comments of `text` that have a line of their own, but for lol's and what is in `block`.
-std::string comments_of(std::string_view text, std::string_view block) {
+// The comments of `text` that have a line of their own, but for lol's.
+std::string comments_of(std::string_view text) {
     std::string out;
     std::size_t next = 0;
     for (std::size_t at = 0; at < text.size(); at = next) {
         next = std::min(text.find('\n', at), text.size() - 1) + 1;
         const auto line = text.substr(at, next - at);
         const auto first = line.find_first_not_of(" \t");
-        const bool in_block =
-            !block.empty() && at >= text.find(block) && at < text.find(block) + block.size();
-        if (first != std::string_view::npos && line[first] == '#' && !in_block &&
-            !line.starts_with(kHead)) {
+        if (first != std::string_view::npos && line[first] == '#' && !line.starts_with(kHead)) {
             out += line;
         }
     }
     return out;
 }
 
+// Only comments and blank lines.
+bool is_bare(std::string_view text) {
+    const auto read = parse(text, {});
+    return read && read->providers.empty() && read->fallbacks.empty() && !read->search;
+}
+
 // The whole file anew: provider tables in vector order (their priority), then [fallback], then
 // [search]. Of `old`, the file it replaces, the lines of lol on the web and the comments stay.
 std::string serialize(const Config& config, std::string_view old) {
     auto block = web_block(old);
-    auto out = std::format("{}\n{}", kHead, comments_of(old, block));
+    const auto at = block.empty() ? old.size() : old.find(block);
+    auto out = std::format("{}\n{}{}",
+                           kHead,
+                           comments_of(old.substr(0, at)),
+                           comments_of(old.substr(at + block.size())));
     for (const auto& provider : config.providers) {
         if (!provider.from_web) {
             out += "\n" + table_of(provider);
         } else if (!block.empty()) { // all of them, in one piece
             out += std::format("\n{}\n", std::exchange(block, {}));
         }
+    }
+    // Marks with no table between them stay too. Any other block left here is of an `old` that
+    // does not load: its tables are not in `config`.
+    if (!block.empty() && is_bare(block)) {
+        out += std::format("\n{}\n", block);
     }
     if (!config.fallbacks.empty()) {
         out += "\n[fallback]\n";
@@ -637,16 +650,34 @@ Edit cut(const Places& places, std::size_t first, std::size_t last) {
     return {.at = places.line(first), .length = places.line(last + 1) - places.line(first)};
 }
 
-Edit cut_table(const Places& places, const toml::table& table) {
-    std::size_t first = table.source().begin.line;
-    std::size_t last = table.source().end.line; // of its head alone
+// The lines of a table and the blank ones between them. A comment that stands there on a line of
+// its own stays: it is the user's, and after the next save not even the .bak has it.
+void cut_table(const Places& places, const toml::table& table, std::vector<Edit>& edits) {
+    std::vector<std::pair<std::size_t, std::size_t>> parts{
+        {table.source().begin.line, table.source().end.line}}; // its head alone
     for (auto&& [key, node] : table) {
-        first = std::min<std::size_t>(first, key.source().begin.line);
-        last = std::max<std::size_t>(last, node.source().end.line);
+        parts.emplace_back(key.source().begin.line, node.source().end.line);
     }
+    std::ranges::sort(parts);
+    auto next = parts.front().first;
     // Of the blank lines around it one stays.
-    const bool apart = first == 1 || places.blank(first - 1);
-    return cut(places, first, last + (apart && places.blank(last + 1) ? 1 : 0));
+    bool one_less = next == 1 || places.blank(next - 1);
+    for (const auto& [first, last] : parts) {
+        for (; next < first; ++next) {
+            if (places.blank(next)) {
+                edits.push_back(cut(places, next, next));
+            } else {
+                one_less = false;
+            }
+        }
+        if (last >= next) {
+            edits.push_back(cut(places, next, last));
+            next = last + 1;
+        }
+    }
+    if (one_less && places.blank(next)) {
+        edits.push_back(cut(places, next, next));
+    }
 }
 
 void change_table(std::string_view text,
@@ -716,7 +747,7 @@ std::optional<std::string> edited(std::string text, const Config& was, const Con
         }
         const auto then = std::ranges::find(now.providers, provider.name, &Provider::name);
         if (then == now.providers.end()) {
-            edits.push_back(cut_table(places, *table));
+            cut_table(places, *table, edits);
         } else if (*then != provider) {
             change_table(text, places, *table, *then, edits);
         }

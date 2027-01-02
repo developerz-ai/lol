@@ -318,9 +318,9 @@ export function Tree(props: TreeProps): JSX.Element {
                           top={state.dir()}
                           level={level()}
                           list={(dir) => model.folders.of(dir).list}
-                          onName={async (path, early) => {
+                          onName={async (path, waiting) => {
                             const now = field();
-                            await model.name(now, path, early);
+                            await model.name(now, path, waiting);
                             // A new file is there to be written in: it has them.
                             if (now.kind === 'dir' || now.path !== undefined) takeDrawn();
                           }}

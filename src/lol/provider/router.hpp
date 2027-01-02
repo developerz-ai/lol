@@ -222,7 +222,10 @@ private:
     struct Rest {
         SystemTime until{};
         Error why{};
-        bool over = false;     // and it is this call's to ask
+        // The rest is over and this call asks: it holds `over` for as long as it does, however it
+        // ends, and the others see that in `asking`.
+        std::shared_ptr<const bool> over{};
+        std::weak_ptr<const bool> asking{};
         std::size_t asked = 0; // of one that is down: how often after a rest, in vain
         // Who stands in for one that is down, as far as the listener knows.
         std::set<std::string, std::less<>> told{};
@@ -230,7 +233,7 @@ private:
         [[nodiscard]] bool silent() const { return why.silent.count() > 0; }
     };
 
-    // After the rest of one that was down one call asks it (Rest::over), and for as long again the
+    // After the rest of one that was down one call asks it (Rest::over), and until it is done the
     // others leave it alone.
     [[nodiscard]] std::optional<Rest> rest_of(const Target& target);
     void note_silence(const Target& target, const Error& error);

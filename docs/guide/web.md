@@ -53,6 +53,8 @@ Then the relay sets the server up, and the page shows each step:
 
 Tools and Memory need root, or `sudo` without a password. Without it, the page says what is missing and the command for it, and the rest goes on. Every step can run again.
 
+A lol older than v1.20.0 takes the two marks out of `config.toml` when `lol connect` or `lol init` saves it, and a provider from here then counts as your own and no longer changes with the page: delete it in the file, and it is written between the marks again.
+
 Before its name stands the flag of its country. For that the server asks Cloudflare once where it is (`https://www.cloudflare.com/cdn-cgi/trace`), and again after a week at the earliest. Without an answer there is no flag, and nothing else changes.
 
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.

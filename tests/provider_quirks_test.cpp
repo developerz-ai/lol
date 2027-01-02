@@ -410,7 +410,13 @@ TEST_CASE("endpoint: without a key plain http goes to one's own network, and no 
         CHECK_FALSE(sent(std::format("http://me:pass@{}:11434/v1", near)));
         CHECK_FALSE(sent(std::format("http://token@{}:11434/v1", near)));
         CHECK_FALSE(sent(std::format("http://{}:11434/v1?api_key=abc", near)));
-        CHECK_FALSE(sent(std::format("http://{}:11434/v1?x=0123456789", near)));
+        // A value there may be a credential, whatever its name is and however short it is.
+        for (const auto* query :
+             {"x=0123456789", "x=abc", "x=7", "x=&y=7", "x==", "=7", "abc", "abc&x="}) {
+            CAPTURE(query);
+            CHECK_FALSE(sent(std::format("http://{}:11434/v1?{}", near, query)));
+        }
+        CHECK(sent(std::format("http://{}:11434/v1?x=&", near)));
         CHECK_FALSE(sent(std::format("ftp://{}:11434/v1", near)));
     }
     for (const auto* far : {"llm.example.test",

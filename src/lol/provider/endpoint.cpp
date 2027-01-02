@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstdint>
 #include <format>
+#include <ranges>
 #include <utility>
 
 namespace lol::provider {
@@ -459,6 +460,15 @@ bool on_own_network(const std::string& host) {
     return v6.is_link_local() || (v6.to_bytes()[0] & 0xFEU) == 0xFC; // fc00::/7
 }
 
+// Whether anything in a query may be a credential: every value, and a word without a name. By its
+// name and length, as secrets_of() does for what is shown, one that is sent would slip through.
+bool has_value(std::string_view query) {
+    return std::ranges::any_of(std::views::split(query, '&'), [](const auto& part) {
+        const std::string_view pair{part};
+        return !pair.empty() && pair.find('=') != pair.size() - 1;
+    });
+}
+
 } // namespace
 
 std::expected<void, Error> check_request(const Endpoint& endpoint) {
@@ -469,10 +479,15 @@ std::expected<void, Error> check_request(const Endpoint& endpoint) {
     // Read as the client reads it, or the two could mean different hosts. Nothing secret anywhere:
     // not in the key, before an @, or in the query.
     const auto there = net::parse_url(endpoint.base_url);
-    if (there && !there->tls && on_own_network(there->host) && secrets_of(endpoint).empty()) {
-        return {};
+    if (!there || there->tls || !on_own_network(there->host) || !secrets_of(endpoint).empty()) {
+        return safe;
     }
-    return safe;
+    const auto query = there->target.find('?');
+    if (query != std::string::npos &&
+        has_value(std::string_view{there->target}.substr(query + 1))) {
+        return safe;
+    }
+    return {};
 }
 
 std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key, bool bearer) {

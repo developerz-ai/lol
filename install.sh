@@ -353,7 +353,7 @@ case ":$PATH:" in
         todo="your shell still starts $first, as it comes before $target on PATH; fix: remove that one, or put $target first"
     ;;
 *)
-    reads='new shells' also=''
+    reads='new shells' also='' found='' locked=''
     case ${SHELL:-} in
     */zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
     */bash)
@@ -368,7 +368,7 @@ case ":$PATH:" in
     *)
         rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" reads='new login shells'
         # No SHELL, as in a container: the bash that is started there reads ~/.bashrc alone.
-        [ -n "${SHELL:-}" ] || [ ! -e "$HOME/.bashrc" ] || reads='new shells' also="$HOME/.bashrc"
+        [ -n "${SHELL:-}" ] || [ ! -e "$HOME/.bashrc" ] || also="$HOME/.bashrc"
         ;;
     esac
     case $target in
@@ -383,12 +383,19 @@ case ":$PATH:" in
             # A read-only rc file (managed by a dotfiles tool) costs a hint, not the rest.
             if grep -qsF "$line" "$rc" ||
                 { mkdir -p "$(dirname "$rc")" && printf '\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
-                todo="$reads find lol ($rc); for this one, run: $line"
+                [ "$rc" != "$also" ] || reads='new shells'
+                found="$reads find lol ($rc); for this one, run: $line"
             else
-                todo="cannot write $rc: add this line to your shell's startup file yourself: $line"
-                break
+                locked="${locked:+$locked and }$rc"
             fi
         done
+        if [ -z "$locked" ]; then
+            todo=$found
+        elif [ -n "$found" ]; then # the line stands last, to be copied
+            todo="cannot write $locked: add the line to it yourself; $found"
+        else
+            todo="cannot write $locked: add this line to your shell's startup file yourself: $line"
+        fi
         ;;
     esac
     ;;

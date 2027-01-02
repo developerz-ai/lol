@@ -42,7 +42,7 @@ namespace lol::ui::show {
 [[nodiscard]] std::string clock_hm(std::chrono::system_clock::time_point t);
 
 // When the day that `t` is in began where the user is. A day on which the clocks go from midnight
-// to one begins then.
+// to one begins then, and one with two midnights at the first.
 [[nodiscard]] std::chrono::system_clock::time_point
 day_start(std::chrono::system_clock::time_point t);
 

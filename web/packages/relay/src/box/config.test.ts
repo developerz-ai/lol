@@ -46,8 +46,9 @@ test('every other byte of the file stays, whatever is around the block', () => {
   expect(withProviders(first, []).text).toBe(mine);
 });
 
-// lol keeps what is between these two (`src/lol/config/config.cpp`), in every release that is out.
-test('its two marks are the ones lol knows', () => {
+// Only what the relay writes. That lol keeps these two lines, which it does from v1.20.0 on, is in
+// `tests/config_parse_test.cpp`; an older one saves the file without them.
+test('it writes the two marks that lol looks for', () => {
   const { text } = withProviders('', [provider('a')]);
   const lines = text.trim().split('\n');
   expect(lines[0]).toStartWith('# >>> lol on the web >>>');

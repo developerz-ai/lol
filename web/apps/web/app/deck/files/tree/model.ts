@@ -21,6 +21,14 @@ export interface Naming extends FieldAt {
   readonly kind: 'dir' | 'file';
 }
 
+/** While the server is asked for what a name was typed for. */
+export interface Waiting {
+  /** What is typed by now in a new file. */
+  readonly early: string;
+  /** The keys are where the name was typed: who has gone on is not called back. */
+  readonly isHere: boolean;
+}
+
 export interface TreeModelOf {
   readonly deck: Pick<Deck, 'call' | 'put'>;
   readonly box: DeckId;
@@ -164,17 +172,24 @@ export const createTreeModel = (of: TreeModelOf) => {
       setField(undefined);
     },
     /**
-     * Does what the field was for; it rejects with why not, and the field stays. `early`: what is
-     * typed by then for a new file, which stands open as soon as it is there.
+     * Does what the field was for; it rejects with why not, and the field stays. A new file stands
+     * open as soon as it is there.
      */
-    name: async ({ kind, path: was }: Naming, path: string, early = () => ''): Promise<void> => {
+    name: async (
+      { kind, path: was }: Naming,
+      path: string,
+      waiting: () => Waiting,
+    ): Promise<void> => {
       const isNew = was === undefined;
       const write = (): void => {
         const made: Draft = { text: '', ends: '\n', stamp: EMPTY_STAMP };
-        const text = early();
+        const { early, isHere } = waiting();
         texts.keep(box, path, made);
-        if (text !== '') keepDraft(box, path, { ...made, text });
-        state.show(path, { isKept: true, keys: 'file', isNew: true });
+        if (early !== '') keepDraft(box, path, { ...made, text: early });
+        // Else it is in the tree, and what was typed is listed as not saved. One that is in front
+        // already is drawn anew, or that would not be in it.
+        if (isHere || untrack(state.open) === path)
+          state.show(path, { isKept: true, keys: 'file', isNew: true });
       };
       if (isNew) await deeds.make(path, kind, kind === 'file' ? write : undefined);
       else if (was !== path) await deeds.move(was, path);

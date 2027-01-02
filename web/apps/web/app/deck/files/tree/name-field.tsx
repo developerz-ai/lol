@@ -19,7 +19,7 @@ import { problemOf } from '../../store/error';
 import { FileIcon } from '../file-icon';
 import { above, from, inFolder, nameOf } from '../paths';
 import { usePlainWords } from '../words';
-import type { Naming } from './model';
+import type { Naming, Waiting } from './model';
 import { faultOf, stemOf, targetOf } from './name';
 import styles from './tree.module.scss';
 
@@ -29,8 +29,8 @@ export function NameField(props: {
   readonly top: string;
   readonly level: number;
   readonly list: (dir: string) => FileList | undefined;
-  /** Rejects with why it can not be called so. `early`: what is typed for a new file by now. */
-  readonly onName: (path: string, early: () => string) => Promise<void>;
+  /** Rejects with why it can not be called so. */
+  readonly onName: (path: string, waiting: () => Waiting) => Promise<void>;
   /** `isBack`: by a key, and the keys go back to the tree. */
   readonly onLeave: (isBack: boolean) => void;
 }): JSX.Element {
@@ -46,6 +46,10 @@ export function NameField(props: {
   /** Nobody waits for the server before they write in a new file. Refused, it is for the next name. */
   let early = '';
   let page: HTMLTextAreaElement | undefined;
+  const waiting = (): Waiting => {
+    const on = document.activeElement;
+    return { early, isHere: on === field || on === page };
+  };
   const fault = createMemo(() => faultOf({ dir, typed: typed(), was, list: props.list }));
   const said = (): string | undefined => {
     const bad = fault();
@@ -75,11 +79,12 @@ export function NameField(props: {
     page?.focus();
     page?.setSelectionRange(early.length, early.length);
     try {
-      await props.onName(path, () => early);
+      await props.onName(path, waiting);
     } catch (error) {
+      const { isHere } = waiting();
       setWhy(problemOf(error));
       setIsBusy(false);
-      field.focus();
+      if (isHere) field.focus();
     }
   };
   return (

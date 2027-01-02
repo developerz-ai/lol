@@ -556,6 +556,49 @@ TEST_CASE("config: a save changes a table in whatever way it is written", "[conf
     CHECK_FALSE(anew.contains("[home]"));
 }
 
+TEST_CASE("config: a provider that goes leaves the comments between its lines", "[config]") {
+    const std::string next = "[b]\nurl = \"https://b.example\"\n";
+    const auto gone = [&](const std::string& text) {
+        return Saved{text + next}.after([](Config& c) { c.providers.erase(c.providers.begin()); });
+    };
+    CHECK(gone("# above\n\n[a]\n# the plan until May\n\nurl = \"https://a.example\"\n"
+               "  # from the safe\nkey = \"k\" # goes\n# below\n\n") ==
+          "# above\n\n# the plan until May\n  # from the safe\n# below\n\n" + next);
+    CHECK(gone("[a]\n# mine\nurl = \"https://a.example\"\n\n") == "# mine\n\n" + next);
+    CHECK(gone("[a]\n\nurl = \"https://a.example\"\n\n") == next);
+    // That is no comment, it is the key.
+    CHECK(gone("[a]\nurl = \"https://a.example\"\nkey = \"\"\"\n#k\"\"\"\n\n") == next);
+}
+
+TEST_CASE("config: a file that is written anew keeps the marks of lol on the web",
+          "[config][failover]") {
+    // A new row of [fallback] has no place of its own in the old file.
+    const auto add_row = [](Config& c) {
+        c.fallbacks = {{.ref = "zai/glm-5.1", .then = {"b/glm-5.1"}}};
+    };
+    const std::string zai = "[zai]\nurl = \"https://api.z.ai/v4\"\n\n";
+    SECTION("with nothing between them") {
+        const std::string marks = "# >>> lol on the web >>> written by your relay\n"
+                                  "# none yet\n"
+                                  "# <<< lol on the web <<<";
+        const auto text = Saved{"# mine\n" + zai + marks + "\n# below\n"}.after(add_row);
+        CHECK(text.contains("\n" + marks + "\n"));
+        CHECK(text.find("lol on the web >>>") == text.rfind("lol on the web >>>"));
+        CHECK(text.find("# none yet") == text.rfind("# none yet"));
+        CHECK(text.contains("\n# mine\n# below\n"));
+    }
+    SECTION("below as many lines of comments as a file can have") {
+        // Each of them began a new search for the marks: minutes, and ctest ends this after two.
+        std::string many;
+        for (std::size_t i = 0; i < 450'000; ++i) {
+            many += "#\n";
+        }
+        const auto text = Saved{many + zai + std::string{kBlock}}.after(add_row);
+        CHECK(text.contains(many));
+        CHECK(text.contains(kBlock));
+    }
+}
+
 TEST_CASE("config: what lol on the web wrote is not changed here", "[config]") {
     const auto text = "[zai]\nurl = \"https://api.z.ai/v4\"\n\n" + std::string{kBlock};
     const Saved at{text};

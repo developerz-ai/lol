@@ -26,7 +26,21 @@ export interface Uploads {
   into(field: (path: string) => void): () => void;
 }
 
-const tasks = new Map<DeckId, Uploads>();
+interface Sending extends Upload {
+  readonly stop: AbortController;
+}
+
+interface Task {
+  readonly uploads: Uploads;
+  readonly isNeeded: () => boolean;
+}
+
+const tasks = new Map<DeckId, Task>();
+
+/** Each page of a task makes one. With nothing on its way and nothing to be read it goes again. */
+const sweep = (): void => {
+  for (const [id, { isNeeded }] of tasks) if (!isNeeded()) tasks.delete(id);
+};
 
 /** Those of one task, whoever has its page open. `fail` tells it where that is not in view. */
 export const uploadsOf = (
@@ -35,7 +49,7 @@ export const uploadsOf = (
   fail: (error: unknown) => void,
 ): Uploads => {
   const known = tasks.get(session);
-  if (known !== undefined) return known;
+  if (known !== undefined) return known.uploads;
   const store = (): Storage => localStorage;
   let field: ((path: string) => void) | undefined;
   const done = (path: string): void => {
@@ -46,22 +60,23 @@ export const uploadsOf = (
     }
   };
   const [all, setAll] = createSignal<readonly Upload[]>([]);
-  const running = new Map<number, AbortController>();
   let last = 0;
+  // Beside the signal, which is written later.
+  let list: readonly Sending[] = [];
+  const write = (next: readonly Sending[]): void => {
+    list = next;
+    setAll(next);
+  };
 
-  const patch = (id: number, next: Partial<Upload>): void => {
-    setAll((list) => list.map((each) => (each.id === id ? { ...each, ...next } : each)));
-  };
-  const remove = (id: number): void => {
-    setAll((list) => list.filter((each) => each.id !== id));
-  };
+  const patch = (id: number, next: Partial<Upload>): void =>
+    write(list.map((each) => (each.id === id ? { ...each, ...next } : each)));
+  const remove = (id: number): void => write(list.filter((each) => each.id !== id));
 
   const send = async (file: File): Promise<void> => {
     last += 1;
     const id = last;
     const stop = new AbortController();
-    running.set(id, stop);
-    setAll((list) => [...list, { id, name: file.name, size: file.size, sent: 0 }]);
+    write([...list, { id, name: file.name, size: file.size, sent: 0, stop }]);
     try {
       const path = await deck.upload(session, file, {
         signal: stop.signal,
@@ -70,8 +85,8 @@ export const uploadsOf = (
       if (!stop.signal.aborted) done(path);
       remove(id);
     } catch (error) {
-      if (stop.signal.aborted) remove(id);
-      else {
+      // Given up, it is off the list.
+      if (!stop.signal.aborted) {
         const why = problemOf(error);
         patch(id, { why });
         // Who closed the task has no use for it.
@@ -79,9 +94,8 @@ export const uploadsOf = (
           fail(relayError({ ...why, message: `${file.name}: ${why.message}` }));
         }
       }
-    } finally {
-      running.delete(id);
     }
+    sweep();
   };
 
   const uploads: Uploads = {
@@ -91,16 +105,22 @@ export const uploadsOf = (
       for (const file of files) void send(file);
     },
     drop: (id) => {
-      running.get(id)?.abort();
+      list.find((each) => each.id === id)?.stop.abort();
       remove(id);
     },
     into: (next) => {
       field = next;
       return () => {
         if (field === next) field = undefined;
+        sweep();
       };
     },
   };
-  tasks.set(session, uploads);
+  tasks.set(session, {
+    uploads,
+    isNeeded: () =>
+      field !== undefined ||
+      list.some(({ why }) => why === undefined || deck.session(session) !== undefined),
+  });
   return uploads;
 };
