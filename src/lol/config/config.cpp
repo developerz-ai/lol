@@ -77,8 +77,16 @@ std::vector<Comment> comments_of(std::string_view text, const toml::table& root)
     return out;
 }
 
-// That part of `text`, its marks included. Empty: there is none, or a hand has cut it.
-std::string_view web_block(std::string_view text, std::span<const Comment> comments) {
+// What lol on the web wrote, its marks included, and where: a value can hold the same text. Empty:
+// there is none, or a hand has cut it.
+struct WebBlock {
+    std::size_t from = 0;
+    std::string_view text{};
+
+    [[nodiscard]] bool has(std::size_t at) const { return at >= from && at < from + text.size(); }
+};
+
+WebBlock web_block(std::string_view text, std::span<const Comment> comments) {
     const auto is = [](std::string_view mark) {
         return [mark](const Comment& comment) { return comment.text().starts_with(mark); };
     };
@@ -88,7 +96,8 @@ std::string_view web_block(std::string_view text, std::span<const Comment> comme
         return {};
     }
     const auto from = text.find('#', open->at);
-    return text.substr(from, text.find('#', close->at) + kWebClose.size() - from);
+    const auto to = text.find('#', close->at) + kWebClose.size();
+    return {.from = from, .text = text.substr(from, to - from)};
 }
 
 std::string errno_text(int err) {
@@ -358,8 +367,8 @@ std::expected<Config, Error>
 parse_root(std::string_view source, std::string_view text, const toml::table& root) {
     const auto block = web_block(text, comments_of(text, root));
     const auto lines = [](std::string_view part) { return std::ranges::count(part, '\n'); };
-    const auto block_from = lines(text.substr(0, block.empty() ? 0 : text.find(block)));
-    const auto block_to = block_from + lines(block);
+    const auto block_from = lines(text.substr(0, block.from));
+    const auto block_to = block_from + lines(block.text);
     const auto from_web = [&](const toml::table& table) {
         const auto line = static_cast<std::ptrdiff_t>(table.source().begin.line) - 1;
         return line > block_from && line < block_to;
@@ -603,14 +612,14 @@ std::string serialize(const Config& config, std::string_view old) {
     } catch (const toml::parse_error&) {
         comments.clear();
     }
-    auto block = web_block(old, comments);
-    const auto from = block.empty() ? old.size() : old.find(block);
+    const auto web = web_block(old, comments);
     auto out = std::format("{}\n", kHead);
     for (const auto& [at, line] : comments) {
-        if ((at + line.size() <= from || at >= from + block.size()) && !line.starts_with(kHead)) {
+        if (!web.has(at + line.find('#')) && !line.starts_with(kHead)) {
             out += line;
         }
     }
+    auto block = web.text;
     for (const auto& provider : config.providers) {
         if (!provider.from_web) {
             out += "\n" + table_of(provider);

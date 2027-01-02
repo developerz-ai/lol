@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -594,7 +595,8 @@ TEST_CASE("config: a file that is written anew keeps the marks of lol on the web
         };
         const std::string marked =
             "# >>> lol on the web >>> x\n#marked\n# <<< lol on the web <<<\n";
-        for (const auto& inside : {std::string{"#secret\n  # of\n"}, marked}) {
+        // The last one is the same text as the real block: which of them it is, its place says.
+        for (const auto& inside : {std::string{"#secret\n  # of\n"}, marked, std::string{kBlock}}) {
             const auto old = std::format("# mine\n[old]\nurl = \"https://old.example\"\n"
                                          "key = \"\"\"\n{}\"\"\"\n# below\n{}",
                                          inside,
@@ -602,9 +604,13 @@ TEST_CASE("config: a file that is written anew keeps the marks of lol on the web
             const auto without = Saved{old}.after(gone);
             CHECK(without.contains("\n# mine\n# below\n"));
             CHECK_FALSE(without.contains("lol on the web"));
-            const auto text = Saved{old + std::string{kBlock}}.after(gone);
+            const Saved both{old + std::string{kBlock}};
+            CHECK(std::ranges::count(
+                      both.load().providers, true, &lol::config::Provider::from_web) == 2);
+            const auto text = both.after(gone);
             CHECK(text.contains("\n# mine\n# below\n"));
             CHECK(text.contains(kBlock));
+            CHECK(text.find("lol on the web >>>") == text.rfind("lol on the web >>>"));
             for (const auto* part : {"#secret", "# of", "#marked"}) {
                 CHECK_FALSE(without.contains(part));
                 CHECK_FALSE(text.contains(part));
