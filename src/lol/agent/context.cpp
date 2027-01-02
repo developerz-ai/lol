@@ -593,7 +593,8 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
                             "sort -u",
                             cwd);
     using namespace boost::asio::experimental::awaitable_operators;
-    auto [status, paths] = co_await (std::move(counted) && std::move(listed));
+    auto looked = co_await (std::move(counted) && std::move(listed));
+    auto& [status, paths] = looked;
     // Paths of a cut output end mid-name: the filesystem's tree is better than a broken one.
     const bool in_git = status && status->exit_code == 0;
     env.tree = in_git && paths && paths->exit_code == 0 && !paths->truncated
