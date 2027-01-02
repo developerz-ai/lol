@@ -481,13 +481,17 @@ describe('full', () => {
   });
 
   // Failure first: with no CXX set, the harness was compiled by the box's own c++, GCC 13: no <print>.
-  test("bench compiles its harness with the gate's compiler, alone or after a build", async () => {
-    for (const stages of [['bench'], ['tsan', 'bench']] satisfies Stage[][]) {
-      const { code, ran } = await stepsOf(stages);
-      expect(code).toBe(EXIT.ok);
-      expect(ran.find((r) => r.line === 'bench/selftest')?.cxx).toBe('g++-14');
-    }
-  });
+  test.if(process.platform === 'linux')(
+    'bench compiles its harness with the compiler the gate found, alone or after a build',
+    async () => {
+      ciCompilers();
+      for (const stages of [['bench'], ['tsan', 'bench']] satisfies Stage[][]) {
+        const { code, ran } = await stepsOf(stages, { CXX: '' });
+        expect(code).toBe(EXIT.ok);
+        expect(ran.find((r) => r.line === 'bench/selftest')?.cxx).toBe('g++-14');
+      }
+    },
+  );
 
   test('bench alone queues once, for both its steps', async () => {
     const heavy = join(sandbox, 'fake-heavy');

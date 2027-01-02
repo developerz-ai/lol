@@ -46,6 +46,10 @@ export const candidates = (platform: string = process.platform): readonly string
 export const installCxx = (platform: string = process.platform): string =>
   platform === 'darwin' ? 'brew install llvm@22' : 'sudo apt-get install -y g++-14 (or clang-19)';
 
+/** Where the PATH a child would get has a program: Bun.which alone reads the one this process started with. */
+const onPath = (program: string): string | null =>
+  Bun.which(program, { PATH: process.env['PATH'] ?? '' });
+
 /** True when the compiler builds the C++23 library lol needs. */
 export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
   const result = await run([cxx, '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'], {
@@ -57,7 +61,7 @@ export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
 /** Whether a compiler, given as a name or a path, is Clang: by its own name or that of the program it
  * links to (a `c++` to clang++; ccache's links all end at ccache), never by a directory's. */
 export function isClang(cxx: string): boolean {
-  const found = Bun.which(cxx, { PATH: process.env['PATH'] ?? '' }) ?? cxx;
+  const found = onPath(cxx) ?? cxx;
   const program = existsSync(found) ? realpathSync(found) : found;
   return [cxx, program].some((path) => /clang/.test(basename(path)));
 }
@@ -78,13 +82,13 @@ export async function pickCxx(
   proven?: string,
 ): Promise<{ cxx: string; cc: string } | undefined> {
   const ok = async (cxx: string): Promise<boolean> =>
-    (proven !== undefined && Bun.which(cxx) === proven) || (await cxxOk(run, cxx));
+    (proven !== undefined && onPath(cxx) === proven) || (await cxxOk(run, cxx));
   const given = env['CXX'];
   if (given !== undefined && given !== '') {
     return (await ok(given)) ? { cxx: given, cc: env['CC'] ?? ccFor(given) } : undefined;
   }
   for (const cxx of candidates()) {
-    if (Bun.which(cxx) !== null && (await ok(cxx))) return { cxx, cc: env['CC'] ?? ccFor(cxx) };
+    if (onPath(cxx) !== null && (await ok(cxx))) return { cxx, cc: env['CC'] ?? ccFor(cxx) };
   }
   return undefined;
 }
@@ -104,9 +108,7 @@ export async function needCxx(
 
 /** Refuse (exit 75) naming every missing tool. */
 export function needTools(script: string, tools: readonly string[]): void {
-  // The PATH a child would get: Bun.which alone reads the one this process started with.
-  const PATH = process.env['PATH'] ?? '';
-  const missing = tools.filter((t) => Bun.which(t, { PATH }) === null);
+  const missing = tools.filter((t) => onPath(t) === null);
   if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
 }
 
