@@ -2,7 +2,7 @@
 // GCC 13's libstdc++ has no <print>, and Apple's libc++ no stop_token, so only compiling the library
 // lol uses tells.
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import pkg from '../../package.json' with { type: 'json' };
 import type { Runner } from './exec';
@@ -54,8 +54,13 @@ export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
   return result.code === 0;
 }
 
-/** Whether a compiler, given as a name or a path, is Clang: by its own name, not by a directory's. */
-export const isClang = (cxx: string): boolean => /clang/.test(basename(cxx));
+/** Whether a compiler, given as a name or a path, is Clang: by its own name or that of the program it
+ * links to (a `c++` to clang++; ccache's links all end at ccache), never by a directory's. */
+export function isClang(cxx: string): boolean {
+  const found = Bun.which(cxx, { PATH: process.env['PATH'] ?? '' }) ?? cxx;
+  const program = existsSync(found) ? realpathSync(found) : found;
+  return [cxx, program].some((path) => /clang/.test(basename(path)));
+}
 
 /** The C compiler that pairs with a C++ one, given as a name or a path (g++-14 → gcc-14,
  * /usr/bin/clang++-19 → /usr/bin/clang-19). */
