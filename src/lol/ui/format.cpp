@@ -164,7 +164,10 @@ std::chrono::system_clock::time_point day_start(std::chrono::system_clock::time_
         const auto middle = before + (start - before) / 2;
         (date_of(local_tm(middle)) < day ? before : start) = middle;
     }
-    return start;
+    // Where the clocks go back over midnight a little after it, the day has begun twice.
+    const auto before_change =
+        day - std::chrono::seconds{local_tm(day - std::chrono::days{1}).tm_gmtoff};
+    return before_change < start && date_of(local_tm(before_change)) == day ? before_change : start;
 }
 
 std::string day_hm(std::chrono::system_clock::time_point t,

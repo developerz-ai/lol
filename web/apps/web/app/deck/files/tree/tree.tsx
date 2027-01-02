@@ -322,9 +322,12 @@ export function Tree(props: TreeProps): JSX.Element {
                           list={(dir) => model.folders.of(dir).list}
                           onName={(path, waiting) =>
                             model.name(now, path, waiting).then(
-                              () => {
-                                // A new file is there to be written in, and so is the next field.
-                                if (!naming() && (now.kind === 'dir' || now.path)) takeDrawn();
+                              (isBack) => {
+                                // Not from who has gone on: with its row the field can be gone.
+                                const on = document.activeElement;
+                                const isHere =
+                                  on === document.body || (isField(on) && root.contains(on));
+                                if (isBack && isHere) takeDrawn();
                               },
                               (error) => {
                                 if (naming() === now) throw error;

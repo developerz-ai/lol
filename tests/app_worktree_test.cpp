@@ -203,7 +203,15 @@ TEST_CASE("app: setup_command runs nothing that only stands where a command coul
     CHECK(line_of(block("Setup", "sh", "CI=1 npm ci")) == "CI=1 npm ci");
     CHECK(line_of(block("Setup", "shell", "cd web && npm ci")) == "cd web && npm ci");
     CHECK(line_of(block("Setup", "zsh", "./setup.py")) == "./setup.py");
-    CHECK(setup_command(block("Setup", "zsh", "npm ci")).value_or(SetupCommand{}).shell == "zsh");
+    const auto shell_for = [&](std::string_view tag, std::string_view line) {
+        return setup_command(block("Setup", tag, line)).value_or(SetupCommand{}).shell;
+    };
+    CHECK(shell_for("zsh", "npm ci") == "zsh");
+    CHECK(shell_for("zsh", "[[ -d x ]] || npm ci") == "zsh");
+    for (const auto* tag : {"", "sh", "bash"}) { // dash has no `[[`
+        CHECK(shell_for(tag, "[[ -d x ]] || npm ci") == "bash");
+    }
+    CHECK(shell_for("", "[ -d x ] || npm ci '[[ '") == "sh");
     CHECK(line_of(block("Setup", "sh", "npm ci  # it's quick")) == "npm ci  # it's quick");
     CHECK(line_of(block("Setup", "bash title=\"once\"", "npm ci  # [deps]")) == "npm ci  # [deps]");
     CHECK(line_of("## Setup\n~~~bash\nnpm ci\n~~~\n") == "npm ci");

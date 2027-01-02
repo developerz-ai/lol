@@ -587,19 +587,29 @@ TEST_CASE("config: a file that is written anew keeps the marks of lol on the web
         CHECK(text.find("# none yet") == text.rfind("# none yet"));
         CHECK(text.contains("\n# mine\n# below\n"));
     }
-    SECTION("and takes no line of a key for a comment") {
-        const auto key = std::string{"key = \"\"\"\n#secret\n  # of\n\"\"\"\n"};
+    SECTION("and takes no line of a key for a comment, nor for a mark") {
         const auto gone = [&](Config& c) {
             add_row(c);
             c.providers.erase(c.providers.begin());
         };
-        const auto text = Saved{
-            "# mine\n[old]\nurl = \"https://old.example\"\n" + key + "# below\n" + zai +
-            std::string{
-                kBlock}}.after(gone);
-        CHECK(text.contains("\n# mine\n# below\n"));
-        CHECK_FALSE(text.contains("#secret"));
-        CHECK_FALSE(text.contains("# of"));
+        const std::string marked =
+            "# >>> lol on the web >>> x\n#marked\n# <<< lol on the web <<<\n";
+        for (const auto& inside : {std::string{"#secret\n  # of\n"}, marked}) {
+            const auto old = std::format("# mine\n[old]\nurl = \"https://old.example\"\n"
+                                         "key = \"\"\"\n{}\"\"\"\n# below\n{}",
+                                         inside,
+                                         zai);
+            const auto without = Saved{old}.after(gone);
+            CHECK(without.contains("\n# mine\n# below\n"));
+            CHECK_FALSE(without.contains("lol on the web"));
+            const auto text = Saved{old + std::string{kBlock}}.after(gone);
+            CHECK(text.contains("\n# mine\n# below\n"));
+            CHECK(text.contains(kBlock));
+            for (const auto* part : {"#secret", "# of", "#marked"}) {
+                CHECK_FALSE(without.contains(part));
+                CHECK_FALSE(text.contains(part));
+            }
+        }
     }
     SECTION("below as many lines of comments as a file can have") {
         // Each of them began a new search for the marks: minutes, and ctest ends this after two.

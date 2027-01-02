@@ -39,8 +39,11 @@ export const config = defineRoute({
   // somebody found by using the page. The largest: where one was on each page, a file that goes on
   // uploading without its page, who is called back by a late answer, an undo that outlives a look at
   // the changes, what is typed in a new file before it is there. Room: 0 kB.
+  // measured: 1224846 B, 0.2 kB more, and the number decided anew for it: what is typed for a new file
+  // that is refused is kept when its name has no field any more, and who has gone on before something
+  // has its name is not called back to the tree. Room: 0.9 kB.
   // What comes after that takes something away first, or this number is decided anew.
-  budget: { js: '1196kb' },
+  budget: { js: '1197kb' },
   meta: ({ t }) => ({
     title: t('shell.deck.title'),
     description: t('shell.deck.description'),

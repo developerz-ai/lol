@@ -18,6 +18,7 @@
 #include <format>
 #include <memory>
 #include <set>
+#include <span>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -35,12 +36,59 @@ constexpr std::size_t kMaxConfigBytes = std::size_t{1024} * 1024;
 constexpr std::string_view kWebOpen = "# >>> lol on the web >>>";
 constexpr std::string_view kWebClose = "# <<< lol on the web <<<";
 
+// A comment with a line of its own: where that starts, and all of it.
+struct Comment {
+    std::size_t at;
+    std::string_view line;
+
+    // Without the blanks before it.
+    [[nodiscard]] std::string_view text() const { return line.substr(line.find('#')); }
+};
+
+// The lines that a value goes on in after its first, as one in """ does.
+void note_values(const toml::node& node, std::set<std::size_t>& lines) {
+    if (const auto* table = node.as_table()) {
+        table->for_each([&](const auto& value) { note_values(value, lines); });
+    } else if (const auto* array = node.as_array()) {
+        array->for_each([&](const auto& value) { note_values(value, lines); });
+    } else {
+        for (auto line = node.source().begin.line + 1; line <= node.source().end.line; ++line) {
+            lines.insert(line);
+        }
+    }
+}
+
+// Those of `text`, which is `root`. What looks like one in a value is a part of it, as of a key.
+std::vector<Comment> comments_of(std::string_view text, const toml::table& root) {
+    std::set<std::size_t> in_value;
+    note_values(root, in_value);
+    std::vector<Comment> out;
+    std::size_t next = 0;
+    std::size_t number = 0;
+    for (std::size_t at = 0; at < text.size(); at = next) {
+        next = std::min(text.find('\n', at), text.size() - 1) + 1;
+        ++number;
+        const auto line = text.substr(at, next - at);
+        const auto first = line.find_first_not_of(" \t");
+        if (first != std::string_view::npos && line[first] == '#' && !in_value.contains(number)) {
+            out.push_back({.at = at, .line = line});
+        }
+    }
+    return out;
+}
+
 // That part of `text`, its marks included. Empty: there is none, or a hand has cut it.
-std::string_view web_block(std::string_view text) {
-    const auto open = text.find(kWebOpen);
-    const auto close = open == std::string_view::npos ? open : text.find(kWebClose, open);
-    return close == std::string_view::npos ? std::string_view{}
-                                           : text.substr(open, close + kWebClose.size() - open);
+std::string_view web_block(std::string_view text, std::span<const Comment> comments) {
+    const auto is = [](std::string_view mark) {
+        return [mark](const Comment& comment) { return comment.text().starts_with(mark); };
+    };
+    const auto open = std::ranges::find_if(comments, is(kWebOpen));
+    const auto close = std::find_if(open, comments.end(), is(kWebClose));
+    if (close == comments.end()) {
+        return {};
+    }
+    const auto from = text.find('#', open->at);
+    return text.substr(from, text.find('#', close->at) + kWebClose.size() - from);
 }
 
 std::string errno_text(int err) {
@@ -308,7 +356,7 @@ std::pair<std::uint32_t, std::uint32_t> position(const toml::node& node) {
 
 std::expected<Config, Error>
 parse_root(std::string_view source, std::string_view text, const toml::table& root) {
-    const auto block = web_block(text);
+    const auto block = web_block(text, comments_of(text, root));
     const auto lines = [](std::string_view part) { return std::ranges::count(part, '\n'); };
     const auto block_from = lines(text.substr(0, block.empty() ? 0 : text.find(block)));
     const auto block_to = block_from + lines(block);
@@ -539,46 +587,6 @@ constexpr std::string_view kHead =
     "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\" (none: "
     "keyless)";
 
-// The lines that a value goes on in after its first, as one in """ does.
-void note_values(const toml::node& node, std::set<std::size_t>& lines) {
-    if (const auto* table = node.as_table()) {
-        table->for_each([&](const auto& value) { note_values(value, lines); });
-    } else if (const auto* array = node.as_array()) {
-        array->for_each([&](const auto& value) { note_values(value, lines); });
-    } else {
-        for (auto line = node.source().begin.line + 1; line <= node.source().end.line; ++line) {
-            lines.insert(line);
-        }
-    }
-}
-
-// The comments of `text` that have a line of their own, but for lol's and those in `block`. None of
-// a text that is no TOML: what looks like one there may be a line of a key.
-std::string comments_of(std::string_view text, std::string_view block) {
-    std::set<std::size_t> in_value;
-    try {
-        note_values(toml::parse(text), in_value);
-    } catch (const toml::parse_error&) {
-        return {};
-    }
-    const auto from = block.empty() ? text.size() : text.find(block);
-    std::string out;
-    std::size_t next = 0;
-    std::size_t number = 0;
-    for (std::size_t at = 0; at < text.size(); at = next) {
-        next = std::min(text.find('\n', at), text.size() - 1) + 1;
-        ++number;
-        const auto line = text.substr(at, next - at);
-        const auto first = line.find_first_not_of(" \t");
-        const bool in_block = at >= from && at < from + block.size();
-        if (first != std::string_view::npos && line[first] == '#' && !in_block &&
-            !line.starts_with(kHead) && !in_value.contains(number)) {
-            out += line;
-        }
-    }
-    return out;
-}
-
 // Only comments and blank lines.
 bool is_bare(std::string_view text) {
     const auto read = parse(text, {});
@@ -586,10 +594,23 @@ bool is_bare(std::string_view text) {
 }
 
 // The whole file anew: provider tables in vector order (their priority), then [fallback], then
-// [search]. Of `old`, the file it replaces, the lines of lol on the web and the comments stay.
+// [search]. Of `old`, the file it replaces, the lines of lol on the web and the comments stay; of
+// one that is no TOML nothing does, as a comment there cannot be told from a line of a key.
 std::string serialize(const Config& config, std::string_view old) {
-    auto block = web_block(old);
-    auto out = std::format("{}\n{}", kHead, comments_of(old, block));
+    std::vector<Comment> comments;
+    try {
+        comments = comments_of(old, toml::parse(old));
+    } catch (const toml::parse_error&) {
+        comments.clear();
+    }
+    auto block = web_block(old, comments);
+    const auto from = block.empty() ? old.size() : old.find(block);
+    auto out = std::format("{}\n", kHead);
+    for (const auto& [at, line] : comments) {
+        if ((at + line.size() <= from || at >= from + block.size()) && !line.starts_with(kHead)) {
+            out += line;
+        }
+    }
     for (const auto& provider : config.providers) {
         if (!provider.from_web) {
             out += "\n" + table_of(provider);

@@ -396,6 +396,12 @@ std::string_view listed_setup(std::string_view line) {
     return names_it && can_run(command) ? command : std::string_view{};
 }
 
+SetupCommand found_setup(std::string_view line, std::string_view shell) {
+    // `[[` is none of sh's, whatever the block says.
+    const bool needs_bash = shell == "sh" && without_quoted(line).value_or("").contains("[[ ");
+    return {.line = std::string{line}, .shell = std::string{needs_bash ? "bash" : shell}};
+}
+
 bool is_setup_line(std::string_view command, std::string_view comment) {
     const auto cmd = lower(command);
     const auto first = cmd.substr(0, cmd.find(' '));
@@ -475,7 +481,7 @@ std::optional<SetupCommand> setup_command(std::string_view rules) {
         if (marks && marks->tag.empty() && marks->marks.starts_with(open)) {
             // A later block holds what the first one's commands print, or another step.
             if (heading == "setup" && !had_block && commands == 1 && !last.empty()) {
-                return SetupCommand{.line = std::move(last), .shell = std::move(shell)};
+                return found_setup(last, shell);
             }
             had_block = had_block || !shell.empty();
             open.clear();
@@ -487,7 +493,7 @@ std::optional<SetupCommand> setup_command(std::string_view rules) {
                     lower(trim(line.substr(std::min(line.find_first_not_of('#'), line.size()))));
                 had_block = false;
             } else if (const auto command = listed_setup(line); !command.empty()) {
-                return SetupCommand{.line = std::string{command}, .shell = "sh"};
+                return found_setup(command, "sh");
             }
             continue;
         }
@@ -502,7 +508,7 @@ std::optional<SetupCommand> setup_command(std::string_view rules) {
         const auto comment = line.substr(std::min(end + 2, line.size()));
         if (is_command(command) && is_setup_line(command, comment)) {
             // As written: the shell reads its quotes and its comment itself.
-            return SetupCommand{.line = std::string{line}, .shell = std::move(shell)};
+            return found_setup(line, shell);
         }
         ++commands;
         last = can_run(command) ? line : std::string_view{};

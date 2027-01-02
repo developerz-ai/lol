@@ -93,6 +93,8 @@ const newFile = (it: Driver): void => {
     it.page().find('dialog [data-file] textarea') as unknown as
       | (HTMLTextAreaElement & Element)
       | null;
+  /** Where all stands that is not saved and has no tab. */
+  const unsaved = (name: string) => it.page().find(`dialog button[title="${path(name)}"]`);
   /** Types these into what has the keys. */
   const typeOn = async (words: string): Promise<void> => {
     const on = document.activeElement as unknown as HTMLTextAreaElement & Element;
@@ -169,9 +171,8 @@ const newFile = (it: Driver): void => {
     await it.until(() => field() === null);
     expect([focused(), openTab()]).toEqual(['notes.txt', path('notes.txt')]);
     // What was typed for it waits where all does that is not saved and has no tab.
-    const unsaved = it.page().find(`dialog button[title="${path('n.ts')}"]`);
     expect(it.text('dialog h3')).toContain('Not saved');
-    await fire(unsaved ?? 'none', 'click');
+    await fire(unsaved('n.ts') ?? 'none', 'click');
     await it.until(() => inFile()?.value === 'mine');
     await it.type('dialog textarea', '');
 
@@ -186,6 +187,7 @@ const newFile = (it: Driver): void => {
     await open();
     for (const isRefused of [false, true]) {
       const answer = await makeLate(isRefused ? 'o.ts' : 'n.ts', isRefused);
+      await typeOn('mine');
       await key('src', 'ArrowDown');
       await it.press('New file');
       // It is another one, and not that of the name that is waited for.
@@ -201,7 +203,35 @@ const newFile = (it: Driver): void => {
         true,
       ]);
       await fire(field() as never, 'keydown', { key: 'Escape' });
+      // What was typed in the one before is there either way, and can be saved.
+      await it.until(() => unsaved(isRefused ? 'o.ts' : 'n.ts') !== null);
     }
+    await fire(unsaved('o.ts') ?? 'none', 'click');
+    await it.until(() => inFile()?.value === 'mine');
+    await it.press('Throw my text away');
+    await fire(unsaved('n.ts') ?? 'none', 'click');
+    await it.until(() => inFile()?.value === 'mine');
+    await it.type('dialog textarea', '');
+  });
+
+  test('who has gone on by the time something has its new name is not called back', async () => {
+    await open();
+    const { promise, resolve: move } = Promise.withResolvers<void>();
+    it.stage().answer('files.move', async () => {
+      await promise;
+      server.files.set('later.txt', server.files.get('notes.txt') ?? '');
+      server.files.delete('notes.txt');
+      return null;
+    });
+    await key('notes.txt', 'F2');
+    await it.until(() => field() !== null);
+    await type('later.txt');
+    await enter();
+    await fire(row('src'), 'click');
+    (row('src') as unknown as HTMLElement).focus();
+    move();
+    await it.until(() => names().includes('later.txt') && field() === null);
+    expect(focused()).toBe('src');
   });
 };
 

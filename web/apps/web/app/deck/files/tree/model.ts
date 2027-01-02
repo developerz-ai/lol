@@ -4,7 +4,7 @@ import { EMPTY_STAMP } from '@web/protocol';
 import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
 import type { Repos } from '../../git/repos';
 import type { Deck, DeckId } from '../../store/types';
-import { type Draft, keepDraft } from '../drafts';
+import { type Draft, draftOf, keepDraft } from '../drafts';
 import type { Names } from '../names';
 import { above, between, inFolder, isIn, isUnder, nameOf } from '../paths';
 import { texts } from '../places';
@@ -173,32 +173,42 @@ export const createTreeModel = (of: TreeModelOf) => {
     },
     /**
      * Does what the field was for; it rejects with why not, and the field stays. A new file stands
-     * open as soon as it is there.
+     * open as soon as it is there, and has the keys; whether they are for the tree.
      */
-    name: async (now: Naming, path: string, waiting: () => Waiting): Promise<void> => {
+    name: async (now: Naming, path: string, waiting: () => Waiting): Promise<boolean> => {
       const { kind, path: was } = now;
       const isNew = was === undefined;
+      const made: Draft = { text: '', ends: '\n', stamp: EMPTY_STAMP };
+      const keepEarly = (): void => {
+        const { early: text } = waiting();
+        if (text !== '') keepDraft(box, path, { ...made, text });
+      };
       const write = (): void => {
-        const made: Draft = { text: '', ends: '\n', stamp: EMPTY_STAMP };
-        const { early, isHere } = waiting();
         texts.keep(box, path, made);
-        if (early !== '') keepDraft(box, path, { ...made, text: early });
+        keepEarly();
         // Else it is in the tree, and what was typed is listed as not saved. One that is in front
         // already is drawn anew, or that would not be in it.
-        if (isHere || untrack(state.open) === path)
+        if (waiting().isHere || untrack(state.open) === path)
           state.show(path, { isKept: true, keys: 'file', isNew: true });
       };
-      if (isNew) await deeds.make(path, kind, kind === 'file' ? write : undefined);
-      else if (was !== path) await deeds.move(was, path);
+      try {
+        if (isNew) await deeds.make(path, kind, kind === 'file' ? write : undefined);
+        else if (was !== path) await deeds.move(was, path);
+      } catch (error) {
+        // No field has it any more: it is listed as not saved, too.
+        if (untrack(field) !== now && draftOf(box, path) === undefined) keepEarly();
+        throw error;
+      }
       const own = isNew && kind === 'dir' ? [path] : [];
       const way = [...between(untrack(state.dir), path), ...own];
       state.unfold(way);
       // The field stays until its row is there, or there would be neither for a moment.
       await folders.open(way);
       // By then it can be the one for the next name.
-      if (untrack(field) !== now) return;
+      if (untrack(field) !== now) return false;
       setActive(path);
       setField(undefined);
+      return !isNew || kind === 'dir';
     },
     /** Where the row is once it is dropped here; `undefined`: nowhere else than it is, or in itself. */
     landing: (item: Item, dir: string): string | undefined =>

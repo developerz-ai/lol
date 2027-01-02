@@ -190,6 +190,16 @@ TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks 
         CHECK(show::day_start(change + 3h) == change - 20h);
     }
     {
+        // From 00:30 back to 23:30, as St. John's once did: the day begins, ends and begins again.
+        const lol::test::ScopedEnv twice{{"TZ", "STD0DST,M3.2.0,M11.1.0/0:30"}};
+        ::tzset();
+        const auto first = sys_days{year{2026} / 10 / 31} + 23h;
+        for (const auto later : {0min, 10min, 90min, 780min}) {
+            CHECK(show::day_start(first + later) == first);
+        }
+        CHECK(show::day_start(first + 45min) == first - 24h); // it is the day before once more
+    }
+    {
         // Half an hour, from 23:30 to 00:30, of a zone that there is not: the day has neither of
         // the two midnights that its offsets give.
         const lol::test::ScopedEnv half{{"TZ", "AAA-2BBB-3,J100/23:30,J300/3"}};
