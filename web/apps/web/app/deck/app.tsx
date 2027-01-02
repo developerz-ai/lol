@@ -41,6 +41,7 @@ import { Sidebar } from './nav/sidebar';
 import { TabTitle } from './nav/tab-title';
 import { Button } from './parts/button';
 import { Empty } from './parts/empty';
+import { keepTyping } from './parts/keep-focus';
 import { Kit } from './parts/kit';
 import { ahead, part, setOver } from './parts/later';
 import { createRenew, RenewContext, useRenew } from './parts/renew';
@@ -158,8 +159,11 @@ function Frame(): JSX.Element {
         '--seen': seen() === null ? undefined : `${seen()?.height}px`,
         '--seen-from': seen() === null ? undefined : `${seen()?.offsetTop}px`,
       }}
-      // What is pressed are the links in it.
-      ref={(el) => el.addEventListener('click', follow)}
+      // What is pressed are the links and buttons in it.
+      ref={(el) => {
+        el.addEventListener('click', follow);
+        keepTyping(el);
+      }}
     >
       <Apart instead={<PlainNav />}>
         <Sidebar />

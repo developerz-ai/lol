@@ -111,6 +111,19 @@ describeStage(
       expect(desk.fake.terminals.at(-1)?.focused).toBe(focused + 5);
     });
 
+    test('so is one on a button that has the focus, but not what presses it', async () => {
+      const paper = desk.fake.terminals.at(-1);
+      const { focused = 0 } = paper ?? {};
+      const button = document.createElement('button');
+      for (const key of ['n', 'h', 't', '?']) expect(desk.press(key, button)).toBe(false);
+      expect(paper?.focused).toBe(focused + 4);
+      for (const key of ['Enter', ' ']) expect(desk.press(key, button)).toBe(false);
+      expect(paper?.focused).toBe(focused + 4);
+      await it.settle();
+      expect(sheet()).toBeUndefined();
+      expect(it.stage().nav.place().at).toBe('session');
+    });
+
     describe('shut by Escape, a sheet is told of it only a turn later', () => {
       /** Does something in between. */
       const onceShut = async (of: Sheet, run: () => void) => {

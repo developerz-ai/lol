@@ -14,6 +14,7 @@ import {
   untrack,
 } from 'solid-js';
 import { asShown } from '../parts/from-relay';
+import { keepFocus } from '../parts/keep-focus';
 import { Keys } from '../parts/keys';
 import { PathText } from '../parts/path-text';
 import { useT } from '../parts/text';
@@ -25,8 +26,6 @@ import type { Names } from './names';
 import { inFolder } from './paths';
 
 const PAGE = 8;
-
-const keepFocus = (event: MouseEvent): void => event.preventDefault();
 
 export function GoTo(props: {
   readonly dir: string;
