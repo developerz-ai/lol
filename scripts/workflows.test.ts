@@ -412,6 +412,7 @@ test('bin/setup moves an older vcpkg clone to the baseline, and its tool with it
       env: {
         ...{ PATH: `${f.dir}:${here}`, HOME: dir, CXX: 'g++-14', VCPKG_ROOT: vcpkg },
         OS_RELEASE: join(dir, 'os-release'),
+        GITHUB_ACTIONS: '', // set where CI runs this
       },
     });
     expect({ code: fresh.code, err: fresh.stderr }).toMatchObject({ code: 0 });
