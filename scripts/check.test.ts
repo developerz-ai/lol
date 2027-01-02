@@ -369,6 +369,7 @@ describe('full', () => {
       fixed: boolean;
       tmp: string | undefined;
       tmpThere: boolean;
+      cxx: string | undefined;
     }[] = [];
     const answer: Handler = (argv, o) => {
       const { argv: words, boxed, fixed } = unwrap(argv);
@@ -376,7 +377,8 @@ describe('full', () => {
       if (line.includes('--show-only')) return { stdout: listing };
       if (!/^(cmake|ctest|bun|bench|bin)\b/.test(line)) return {};
       const tmp = o.env?.['TMPDIR'];
-      ran.push({ line, boxed, fixed, tmp, tmpThere: tmp !== undefined && existsSync(tmp) });
+      const tmpThere = tmp !== undefined && existsSync(tmp);
+      ran.push({ line, boxed, fixed, tmp, tmpThere, cxx: o.env?.['CXX'] });
       return red !== '' && line.includes(red) ? { code: 1 } : {};
     };
     const held = { CXX: 'g++-14', LOL_JOBS: '1' };
@@ -475,6 +477,15 @@ describe('full', () => {
       expect(ran.filter((r) => r.line.startsWith('cmake')).every((r) => r.tmp === undefined)).toBe(
         true,
       );
+    }
+  });
+
+  // Failure first: with no CXX set, the harness was compiled by the box's own c++, GCC 13: no <print>.
+  test("bench compiles its harness with the gate's compiler, alone or after a build", async () => {
+    for (const stages of [['bench'], ['tsan', 'bench']] satisfies Stage[][]) {
+      const { code, ran } = await stepsOf(stages);
+      expect(code).toBe(EXIT.ok);
+      expect(ran.find((r) => r.line === 'bench/selftest')?.cxx).toBe('g++-14');
     }
   });
 
