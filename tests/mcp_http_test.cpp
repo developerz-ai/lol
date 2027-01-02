@@ -657,6 +657,23 @@ TEST_CASE("mcp call: every picture of a result reaches the model or a named file
     CHECK(file.extension() == ".jpg");
 }
 
+TEST_CASE("mcp call: a later picture under the same call id leaves an earlier one's file alone",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    const auto shot = [&h](char of) {
+        h.calls = 0; // the provider numbers the calls of each reply anew
+        return saved_picture(
+            shot_with(h, json::array{picture(std::string(4096, of))}, 1024, 1000).content);
+    };
+    const auto before = shot('A');
+    const auto after = shot('B');
+    CHECK(before != after);
+    const auto bytes = lol::tools::read_file(before).value_or("");
+    CHECK(bytes.size() == 3072);
+    CHECK(bytes.find_first_not_of('\0') == std::string::npos); // an 'A' is six zero bits
+    CHECK(after.extension() == ".png");
+}
+
 TEST_CASE("mcp call: only picture types a model takes, with valid base64, go on", "[tools][mcp]") {
     lol::test::ToolHarness h;
     SECTION("svg") {

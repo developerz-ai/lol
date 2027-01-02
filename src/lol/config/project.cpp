@@ -59,8 +59,4 @@ std::expected<fs::path, Error> scratch_dir(const fs::path& root, const EnvLookup
     return cache / "lol" / path_hash(root);
 }
 
-fs::path mcp_json(const fs::path& root) {
-    return root / ".mcp.json";
-}
-
 } // namespace lol::config

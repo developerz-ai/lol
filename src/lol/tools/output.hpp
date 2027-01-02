@@ -109,8 +109,6 @@ public:
 
     [[nodiscard]] bool spilled() const { return logs_; }
 
-    [[nodiscard]] const std::filesystem::path& spill_path() const { return spill_path_; }
-
     // Non-empty when the full log could not be written (reported in render(), never swallowed).
     [[nodiscard]] const std::string& spill_error() const { return spill_error_; }
 

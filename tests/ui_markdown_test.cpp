@@ -66,6 +66,13 @@ stream_all(std::string_view doc, std::size_t chunk, std::size_t width, Style sty
     return out;
 }
 
+// Bytes at the front of `doc` that form complete blocks.
+std::size_t complete_in(std::string_view doc) {
+    BlockScanner scanner;
+    scanner.scan(doc);
+    return scanner.done();
+}
+
 // The rows of `doc` on a terminal of `cols` columns.
 V rows(std::string_view doc, std::size_t cols) {
     return test::rows_of(render_markdown(doc, cols, Style{}), cols);
@@ -537,30 +544,29 @@ TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui
     CHECK(held == 1);
 }
 
-TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]") {
-    CHECK(complete_prefix("") == 0);
-    CHECK(complete_prefix("partial paragraph") == 0);
-    CHECK(complete_prefix("para\nstill para\n") == 0);
-    CHECK(complete_prefix("para\n\n") == 6); // a blank line ends a paragraph at once
-    CHECK(complete_prefix("para\n\nnext\n") == 6);
-    CHECK(complete_prefix("- a\n\n") == 0);             // a list waits for the next line
-    CHECK(complete_prefix("- a\n- b\n") == 4);          // which ends the item over it
-    CHECK(complete_prefix("- a\n\n- b\n") == 5);        // in a loose list too
-    CHECK(complete_prefix("1. a\n\n1. b\n") == 6);      // and in a `1.` `1.` list
-    CHECK(complete_prefix("- a\n  - b\n  - c\n") == 0); // nested ones are part of theirs
-    CHECK(complete_prefix("10. a\n   - b\n") == 0);     // another list, for md4c to find
-    CHECK(complete_prefix("- a\n```\n- b\n") == 4);     // code, not an item
-    CHECK(complete_prefix("- ```\n  a\n  ```\n- b\n") == 16);
-    CHECK(complete_prefix("- a\n- - -\n") == 0); // a rule
-    CHECK(complete_prefix("- a\n\n  more of a\n\nafter\n") == 18);
-    CHECK(complete_prefix("# Title\nbody") == 8);
-    CHECK(complete_prefix("```\ncode\n\nmore\n") == 0); // a blank line inside a fence is not an end
-    CHECK(complete_prefix("```\ncode\n```\nafter") == 13);
-    CHECK(complete_prefix("para\n```\ncode\n") == 5); // what stands over a fence is done
-    CHECK(complete_prefix("```a``` b\nmore\n") == 0); // a span, not a fence
-    CHECK(complete_prefix("~~~~\n```\n~~~~\n") ==
-          14); // a shorter or different fence does not close
-    CHECK(complete_prefix("```\na\n``\n") == 0);
+TEST_CASE("ui markdown: the scanner finds where finished blocks end", "[ui]") {
+    CHECK(complete_in("") == 0);
+    CHECK(complete_in("partial paragraph") == 0);
+    CHECK(complete_in("para\nstill para\n") == 0);
+    CHECK(complete_in("para\n\n") == 6); // a blank line ends a paragraph at once
+    CHECK(complete_in("para\n\nnext\n") == 6);
+    CHECK(complete_in("- a\n\n") == 0);             // a list waits for the next line
+    CHECK(complete_in("- a\n- b\n") == 4);          // which ends the item over it
+    CHECK(complete_in("- a\n\n- b\n") == 5);        // in a loose list too
+    CHECK(complete_in("1. a\n\n1. b\n") == 6);      // and in a `1.` `1.` list
+    CHECK(complete_in("- a\n  - b\n  - c\n") == 0); // nested ones are part of theirs
+    CHECK(complete_in("10. a\n   - b\n") == 0);     // another list, for md4c to find
+    CHECK(complete_in("- a\n```\n- b\n") == 4);     // code, not an item
+    CHECK(complete_in("- ```\n  a\n  ```\n- b\n") == 16);
+    CHECK(complete_in("- a\n- - -\n") == 0); // a rule
+    CHECK(complete_in("- a\n\n  more of a\n\nafter\n") == 18);
+    CHECK(complete_in("# Title\nbody") == 8);
+    CHECK(complete_in("```\ncode\n\nmore\n") == 0); // a blank line inside a fence is not an end
+    CHECK(complete_in("```\ncode\n```\nafter") == 13);
+    CHECK(complete_in("para\n```\ncode\n") == 5);  // what stands over a fence is done
+    CHECK(complete_in("```a``` b\nmore\n") == 0);  // a span, not a fence
+    CHECK(complete_in("~~~~\n```\n~~~~\n") == 14); // a shorter or different fence does not close
+    CHECK(complete_in("```\na\n``\n") == 0);
 }
 
 TEST_CASE("ui markdown: streaming in any chunk size renders like the whole text", "[ui]") {

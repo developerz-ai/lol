@@ -110,6 +110,12 @@ TEST_CASE("gist: what is another at each run of the same thing is no news", "[ag
     CHECK(same("full log: tmp/lol/bash/7/toolu_01Ab.log",
                "full log: tmp/lol/bash/7/" + lol::tools::safe_stem("functions.bash:7") + ".log"));
 
+    // The number a saved file has: each call's is a file of its own, also under the same id.
+    CHECK(same("saved to /r/tmp/lol/out/main-toolu_01Ab-1.txt; next",
+               "saved to /r/tmp/lol/out/main-functions_bash_7-12.txt; next"));
+    CHECK(same("full log: tmp/lol/bash/7/toolu_01Ab.log",
+               "full log: tmp/lol/bash/7/" + lol::tools::safe_stem("functions.bash:7") + ".3.log"));
+    CHECK_FALSE(same("toolu_01Ab-1 failed", "functions.bash:7-2 failed"));
     CHECK(same("tmp_path = PosixPath('/tmp/pytest-of-me/pytest-47/test_a0')",
                "tmp_path = PosixPath('/tmp/pytest-of-me/pytest-48/test_a0')"));
     CHECK(same("cd /tmp/tmp.X8sk2jQ9Zb: denied", "cd /tmp/tmp.aB3dE5fG7h: denied"));

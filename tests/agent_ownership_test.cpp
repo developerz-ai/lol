@@ -4,6 +4,7 @@
 #include "lol/agent/ownership.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -139,6 +140,47 @@ TEST_CASE("ownership: what a released claim held goes to the next live one, in t
     CHECK(own.check_write("main", "src/a.cpp"));
 }
 
+TEST_CASE("ownership: a directory in brackets is claimed by its name", "[agent][ownership]") {
+    // Failure first: `app/[slug]/**` was the class of s, l, u and g. Its worker was refused the
+    // files of its own set, and had `app/s/` instead.
+    TempDir dir;
+    dir.write("app/[slug]/page.tsx", "x");
+    dir.write("app/{id}/page.tsx", "x");
+    Ownership own{dir.path()};
+    const auto may = [&own](std::string_view who, const char* path) {
+        return own.check_write(who, path).has_value();
+    };
+    CHECK(own.claim("worker:slug", {"app/[slug]/**", "app/{id}/**"}) == "");
+    CHECK(may("worker:slug", "app/[slug]/page.tsx"));
+    CHECK(may("worker:slug", "app/{id}/new/page.tsx"));
+    CHECK_FALSE(may("worker:slug", "app/s/page.tsx"));
+    CHECK_FALSE(may("main", "app/[slug]/page.tsx"));
+    CHECK(own.owner_of("app/[slug]/layout.tsx") == "worker:slug");
+    CHECK(own.roster("main") == "worker:slug: app/[slug]/**, app/{id}/**");
+
+    // Not there yet: a new route is claimed by the name it will have.
+    CHECK(own.claim("worker:new", {"app/blog/[...rest]/page.tsx", "lib/[a]/**"}) == "");
+    CHECK(may("worker:new", "app/blog/[...rest]/page.tsx"));
+    CHECK_FALSE(may("worker:new", "app/blog/r/page.tsx"));
+    CHECK(may("worker:new", "lib/[a]/x/y.ts"));
+    CHECK_FALSE(may("worker:new", "lib/a/x.ts"));
+
+    // Beside a wildcard it is a class, as ever; and a claim on all has every name.
+    CHECK(own.claim("worker:docs", {"docs/[0-9]*.md"}) == "");
+    CHECK(may("worker:docs", "docs/01-a.md"));
+    CHECK_FALSE(may("worker:docs", "docs/[0-9]x.md"));
+    CHECK(own.claim("worker:app", {"app/**"}) ==
+          "app/blog/[...rest]/page.tsx stays with worker:new; app/[slug]/**, app/{id}/** stay with "
+          "worker:slug");
+    CHECK(may("worker:app", "app/[other]/page.tsx"));
+    const auto again = own.claim("worker:late", {"app/[slug]/page.tsx"});
+    REQUIRE_FALSE(again);
+    CHECK(again.error() == "files_owned app/[slug]/page.tsx overlaps app/[slug]/** held by "
+                           "worker:slug; two agents never write one file");
+    CHECK(own.covers({"app/[slug]/**"}, "app/[slug]/x.tsx"));
+    CHECK_FALSE(own.covers({"app/[slug]/**"}, "app/s/x.tsx"));
+}
+
 TEST_CASE("ownership: a claim in the checkout never reaches into a worktree",
           "[agent][ownership]") {
     TempDir dir;
@@ -198,9 +240,9 @@ TEST_CASE("ownership: an allowed write is remembered, a refused one is not", "[a
     CHECK(own.authorize("worker:src", dir.path() / "src/a.cpp"));
     CHECK_FALSE(own.authorize("worker:src", dir.path() / "lib/b.cpp"));
     CHECK(own.authorize("main", "lib/b.cpp"));
-    CHECK(own.last_writer("src/a.cpp") == "worker:src");
-    CHECK(own.last_writer(dir.path() / "lib/b.cpp") == "main");
-    CHECK_FALSE(own.last_writer("src/c.cpp"));
+    CHECK(lol::test::must(own.last_write("src/a.cpp")).agent == "worker:src");
+    CHECK(lol::test::must(own.last_write(dir.path() / "lib/b.cpp")).agent == "main");
+    CHECK_FALSE(own.last_write("src/c.cpp"));
 }
 
 TEST_CASE("ownership: a roster of thousands of paths is one short line", "[agent][ownership]") {
@@ -360,7 +402,7 @@ TEST_CASE("ownership: claims, writes and releases from many threads keep one own
     CHECK(refused.load() == 0);
     CHECK(own.roster("main") == "none");
     for (int t = 0; t < kThreads; ++t) {
-        CHECK(own.last_writer(std::format("own{}/{}.cpp", t, kRounds - 1)) ==
+        CHECK(lol::test::must(own.last_write(std::format("own{}/{}.cpp", t, kRounds - 1))).agent ==
               std::format("worker:{}", t));
     }
     CHECK(own.writes() >= static_cast<std::uint64_t>(kThreads * kRounds));

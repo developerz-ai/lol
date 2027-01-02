@@ -48,6 +48,16 @@ Registry registry() {
     return r;
 }
 
+// The file that a result's "[left out: … saved to <path>; …]" note names.
+std::filesystem::path saved_file(std::string_view content) {
+    const auto at = content.find("saved to ");
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const auto from = at + 9;
+    return content.substr(from, content.find(';', from) - from);
+}
+
 // n euro signs: three bytes each, so a cut at most byte counts lands inside one.
 std::string euros(std::int64_t n) {
     std::string s;
@@ -481,18 +491,50 @@ TEST_CASE("a result over the cap with the step budget spent is spilled once, who
     ctx.step = &step;
     const auto res = lol::test::run(h.io, exec.call("huge", json::object{}, ctx));
     REQUIRE(res.content.starts_with("[left out: "));
-    const auto from = res.content.find("saved to ") + 9;
-    const auto path = res.content.substr(from, res.content.find(';', from) - from);
-    CHECK(slurp(h.dir, std::filesystem::path(path).lexically_relative(h.dir.path()).string()) ==
-          std::string(70UZ * 1024, 'y'));
+    CHECK(read_file(saved_file(res.content)).value_or("") == std::string(70UZ * 1024, 'y'));
+}
+
+TEST_CASE("a later call under the same id leaves an earlier result's file alone",
+          "[tools][executor]") {
+    // Some providers number the calls of each reply anew ("call_0"), and the agents and sessions of
+    // a checkout share its scratch dir: the file that one result named held another's text.
+    lol::test::ToolHarness h;
+    h.agent.name = "main";
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "fill",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{"with":{"type":"string"}},
+                           "required":["with"]})"),
+                       .run = [](const Args& a, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(70UZ * 1024, a.at("with").as_string().front()));
+                       }}));
+    LocalExecutor exec(r);
+    const auto saved_by = [&](std::string_view with) {
+        auto ctx = h.ctx();
+        ctx.call_id = "functions.fill:0";
+        return saved_file(
+            lol::test::run(h.io, exec.call("fill", json::object{{"with", with}}, ctx)).content);
+    };
+    const auto first = saved_by("a");
+    const auto second = saved_by("b");
+    CHECK(first != second);
+    const auto holds = [](const std::filesystem::path& file, char c) {
+        return read_file(file).value_or("") == std::string(70UZ * 1024, c);
+    };
+    CHECK(holds(first, 'a'));
+    CHECK(holds(second, 'b'));
+    CHECK(first == h.dir / "tmp/lol/out/main-functions_fill_0-1.txt"); // tells whose it is
 }
 
 TEST_CASE("a call id with path parts never leaves the spill directory", "[tools][repair]") {
-    lol::test::TempDir dir;
-    auto p = spill_text(dir / "out", "../../escape", "text");
+    lol::test::ToolHarness h;
+    h.agent.name = "worker:src/ui";
+    auto ctx = h.ctx();
+    ctx.call_id = "../../escape";
+    const auto p = save_result(ctx, "out", "text");
     REQUIRE(p);
-    CHECK(p->parent_path() == dir / "out");
-    CHECK(p->filename().string().starts_with("id-"));
+    CHECK(*p == h.dir / "tmp/lol/out/worker_src_ui-______escape-1.txt");
+    CHECK(readable_stem(std::string(300, 'a')).size() == 64); // no name is too long to create
     CHECK(safe_stem("call_01-ab") == "call_01-ab");
     CHECK(safe_stem("../x") == safe_stem("../x")); // stable
     CHECK(safe_stem("") != "");
@@ -640,12 +682,13 @@ TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][ex
                        }}));
     LocalExecutor exec(r);
     h.agent.reminders->push("task bg_1 exited=0");
+    h.agent.name = "main";
     auto res = h.call(exec, "big", json::object{});
     CHECK_FALSE(res.is_error);
     CHECK(res.content.starts_with("0123456789\n")); // the head stays, then what was left out
     CHECK(res.content.find(" of 20000; saved to ") != std::string::npos);
     CHECK(res.content.ends_with("<lol-reminder>task bg_1 exited=0</lol-reminder>"));
-    CHECK(std::filesystem::exists(h.dir / "tmp" / "lol" / "out" / "call_1.txt"));
+    CHECK(std::filesystem::exists(h.dir / "tmp" / "lol" / "out" / "main-call_1-1.txt"));
 }
 
 TEST_CASE("the executor turns a repair failure and a throwing tool into error results",

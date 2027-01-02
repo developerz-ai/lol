@@ -44,6 +44,43 @@ std::string normalize_claim(std::string_view glob) {
     return out;
 }
 
+// How claims and paths are compared: the `[` and `{` of a name are bytes that no wildcard is
+// spelled with, so that the path `app/[slug]/page.tsx` is no glob, and no class matches it.
+constexpr std::string_view kSpelled = "[{";
+constexpr std::string_view kNamed = "\x01\x02";
+
+std::string translated(std::string_view text, std::string_view from, std::string_view to) {
+    std::string out(text);
+    for (auto& c : out) {
+        if (const auto at = from.find(c); at != std::string_view::npos) {
+            c = to[at];
+        }
+    }
+    return out;
+}
+
+std::string as_name(std::string_view path) {
+    return translated(path, kSpelled, kNamed);
+}
+
+std::string as_written(std::string_view text) {
+    return translated(text, kNamed, kSpelled);
+}
+
+// A segment of a claim with a `[` and neither `*` nor `?` is a name, whether it is there or not:
+// `[slug]`, `[...rest]`, `[id].tsx`. Of a brace group each alternative is looked at alone.
+std::string brackets_named(std::string_view segment) {
+    std::string out;
+    while (!segment.empty()) {
+        const auto end = std::min(segment.find_first_of("{,}"), segment.size() - 1) + 1;
+        const auto part = segment.substr(0, end);
+        out += part.find_first_of("*?") == std::string_view::npos ? translated(part, "[", kNamed)
+                                                                  : std::string(part);
+        segment.remove_prefix(end);
+    }
+    return out;
+}
+
 // The directory a brace-free glob holds with all that is below: `src/**` → `src`, `**` → "" (the
 // root), a path → itself; nullopt = only some of a directory.
 std::optional<std::string_view> whole_dir(std::string_view glob) {
@@ -152,7 +189,7 @@ std::string holders_line(const ByHolder& holders, Say&& say) {
     if (left > 0) {
         out += std::format("; and {} more agents", left);
     }
-    return out;
+    return as_written(out);
 }
 
 } // namespace
@@ -171,23 +208,40 @@ std::string Ownership::relative(const std::filesystem::path& path) const {
     return real.lexically_relative(root).generic_string();
 }
 
-std::string Ownership::resolve_claim(std::string_view glob) const {
+std::string Ownership::with_names(std::string_view glob) const {
+    std::string out;
+    bool literal = true; // so far
+    for (std::size_t at = 0; at <= glob.size();) {
+        const auto end = std::min(glob.find('/', at), glob.size());
+        const auto segment = glob.substr(at, end - at);
+        out += at == 0 ? "" : "/";
+        std::error_code ec;
+        const bool there = literal && segment.find_first_of(kSpelled) != std::string_view::npos &&
+                           std::filesystem::exists(root_ / as_written(out) / segment, ec);
+        out += there ? as_name(segment) : brackets_named(segment);
+        literal = literal && !has_wildcard(out);
+        at = end + 1;
+    }
+    return out;
+}
+
+std::string Ownership::resolve_claim(std::string_view given) const {
     // The literal directory part goes through relative() too; the wildcard rest stays as is.
-    auto prefix = literal_prefix(glob);
+    auto glob = with_names(normalize_claim(given));
+    const auto prefix = literal_prefix(glob);
     if (prefix.empty()) {
-        return std::string(glob);
+        return glob;
     }
-    auto rest = glob.substr(prefix.size());
-    auto real = relative(std::filesystem::path(std::string(prefix)));
+    const auto real = relative(std::filesystem::path(as_written(prefix)));
     if (real.empty() || real == "." || real.starts_with("..")) {
-        return std::string(glob); // outside the root: kept literal, and so matches nothing there
+        return glob; // outside the root: kept literal, and so matches nothing there
     }
-    return real + std::string(rest);
+    return as_name(real) + glob.substr(prefix.size());
 }
 
 bool Ownership::covers(const std::vector<std::string>& globs, std::string_view path) const {
     return std::ranges::any_of(globs, [&](const std::string& glob) {
-        return glob_match_anchored(resolve_claim(normalize_claim(glob)), path);
+        return glob_match_anchored(resolve_claim(glob), as_name(path));
     });
 }
 
@@ -203,14 +257,14 @@ std::expected<std::string, std::string> Ownership::claim(std::string agent,
                 "files_owned has an empty entry: name a path or a glob, `.` for the whole tree"));
         }
         // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
-        Glob one{.text = resolve_claim(normalize_claim(g)), .whole = {}};
+        Glob one{.text = resolve_claim(g), .whole = {}};
         // Decided by the glob alone, never by a walk of the tree under the lock.
         auto alternatives = glob_alternatives(one.text);
         if (!alternatives) {
             return std::unexpected(std::format(
                 "files_owned {} has more than {} {{a,b}} alternatives: split the braces into "
                 "several globs",
-                one.text,
+                g,
                 kOverlapAlternatives));
         }
         for (const auto& a : *alternatives) {
@@ -238,8 +292,8 @@ std::expected<std::string, std::string> Ownership::claim(std::string agent,
         if (met) {
             return std::unexpected(std::format(
                 "files_owned {} overlaps {} held by {}; two agents never write one file",
-                glob.text,
-                met->glob,
+                as_written(glob.text),
+                as_written(met->glob),
                 met->holder));
         }
     }
@@ -333,7 +387,8 @@ void Ownership::release(std::string_view agent) {
     }
 }
 
-std::optional<std::string> Ownership::owner_locked(std::string_view rel) const {
+std::optional<std::string> Ownership::owner_locked(std::string_view path) const {
+    const auto rel = as_name(path);
     const Held* first = nullptr; // the earliest that matches
     (void)any_above(paths_, rel, [&](const Held& held) {
         if (reaches(held, rel) && (first == nullptr || held.seq < first->seq)) {
@@ -414,12 +469,6 @@ std::optional<Ownership::LastWrite> Ownership::last_write(const std::filesystem:
         return LastWrite{.agent = it->second.agent, .landed = it->second.landed};
     }
     return std::nullopt;
-}
-
-std::optional<std::string> Ownership::last_writer(const std::filesystem::path& path,
-                                                  std::uint64_t since) const {
-    auto w = last_write(path, since);
-    return w ? std::optional<std::string>(std::move(w->agent)) : std::nullopt;
 }
 
 std::map<std::string, std::uint64_t> Ownership::left_by_others(std::string_view agent,

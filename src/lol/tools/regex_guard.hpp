@@ -20,6 +20,10 @@ namespace lol::tools::search {
 // ok, or the reason with what to write instead.
 [[nodiscard]] std::expected<void, std::string> check_regex(std::string_view pattern);
 
+// The pattern for Boost.Regex: `\'` and `` \` `` are those characters, as rg, Perl and a model have
+// it, and not the ends of the text.
+[[nodiscard]] std::string with_quotes_as_text(std::string_view pattern);
+
 // The longest text that every match of the pattern holds as it stands, for a case-sensitive search:
 // a line without it cannot match, and finding it is many times as fast as the engine. "" when there
 // is none, or none this can be sure of (`a|b`, inline flags).
@@ -27,6 +31,9 @@ namespace lol::tools::search {
 
 // Whether a pattern asks for text it has matched before: `(.)\1`, `\g{-1}`, `\k<name>`.
 [[nodiscard]] bool refers_back(std::string_view pattern);
+
+// Whether a pattern asks for a carriage return by name: `\r`, `\x0d`.
+[[nodiscard]] bool names_cr(std::string_view pattern);
 
 // Whether case is ignored for a part of a pattern only: `(?i:…)`, `(?-i)`, or a `(?i)` that is not
 // its start. An Alphabet folds the letters outside ASCII for all of it or for nothing.

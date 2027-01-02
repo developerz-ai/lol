@@ -8,7 +8,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
-#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <map>
 #include <string>
@@ -258,7 +257,6 @@ TEST_CASE("staffed model: the planner stops at its limit, and main goes on", "[a
         CHECK(rig.ask("r/smart", "plan:docs/plans").has_value());
     }
     CHECK(rig.asked() == Refs{"r/smart", "r/smart", "r/main"});
-    CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
     REQUIRE(rig.notices.size() == 2);
     CHECK(rig.notices[0] == "planning with r/smart (at most $1.00), coding with main + cheap");
     CHECK(rig.notices[1] ==
@@ -327,7 +325,6 @@ TEST_CASE("staffed model: a reply that was cut off is billed, and counts toward 
         rig.hub.push(FakeProvider::Reply(std::unexpected(cut)));
         CHECK_FALSE(rig.ask("r/smart", "plan").has_value());
     }
-    CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
     CHECK(rig.model.acting("r/smart", "plan") == "r/main");
 }
 

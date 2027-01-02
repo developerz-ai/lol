@@ -168,6 +168,9 @@ public:
     // long cache marks from then on (Request::cache_hour). `new_key` (empty: never) is asked before
     // a refused key counts as a failure. `answers` (empty: never): when every target says yes, each
     // is asked for `request` once more, and what fails so again is Error::only_this.
+    // Request::keep_warm is one try of the model that answered this agent last, and no error but an
+    // Esc: what cannot be kept (another host or model, marks of an hour, a refusal) is an empty
+    // reply, and nobody hears of it. What it took is reported as any other call's.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>
     stream(Request request, EventSink& sink, NewKey new_key = {}, Answers answers = {});
 
@@ -209,6 +212,12 @@ private:
     // `request` says whose call it was and whether it asked for the hour-long cache.
     void report_usage(const Target& target, const Request& request, const Usage& usage) const;
     void report_estimate(const Target& target, const Request& request, Estimate estimate) const;
+
+    // `request` as `target` takes it; `wanted`: the reasoning it was made with.
+    static void aim(Request& request, const Target& target, Reasoning wanted);
+    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> keep_warm(Request request);
+    // Only what the first target still has cached for this agent, for five minutes, can be kept.
+    [[nodiscard]] bool can_warm(const Request& request) const;
 
     // The calls of one turn, without the gap bookkeeping.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>

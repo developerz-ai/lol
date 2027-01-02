@@ -5,6 +5,12 @@
 
 #include "support/platform.hpp"
 #include "support/store_fakes.hpp"
+#if defined(__linux__)
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -14,7 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -232,4 +240,34 @@ TEST_CASE("session lock: the sessions held are found by their lock files", "[sto
         CHECK_FALSE(sessions::held(db, locks));
         std::filesystem::permissions(locks, std::filesystem::perms::owner_all);
     }
+}
+
+TEST_CASE("session lock: a file system without locks is named, with the way out",
+          "[store][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no seccomp: nothing makes the call fail");
+#else
+    const TempDir dir;
+    const auto locks = dir.path() / ".lol" / "locks";
+    Child sandboxed([&] {
+        std::array<sock_filter, 4> filter{
+            sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_flock, 0, 1),
+            sock_filter BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOLCK),
+            sock_filter BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+        const sock_fprog program{.len = filter.size(), .filter = filter.data()};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+            return 0; // this kernel has no such sandbox
+        }
+        const auto lock = SessionLock::acquire(locks, 1);
+        return !lock && lock.error().code == Code::io &&
+                       lock.error().message.contains("no file locks") &&
+                       lock.error().fix.contains(
+                           std::format("mv '{}'", locks.parent_path().string()))
+                   ? 0
+                   : 1;
+    });
+    CHECK(sandboxed.wait() == 0);
+#endif
 }

@@ -46,6 +46,8 @@ struct Error {
     // Its quota is used up until then, longer than this caller waits (Request::longest_park): the
     // run goes on with another model, and nobody asks this one again before.
     std::optional<std::chrono::system_clock::time_point> back_at{};
+    // over_size(): the bytes of the request that was refused.
+    std::size_t request_bytes = 0;
     // The picture a refusal names by its place in the request: its ordinal among the request's
     // pictures, in order (named_image).
     std::optional<std::size_t> image{};
@@ -95,6 +97,12 @@ struct Error {
 // large for … on tokens per min (TPM): Limit 30000, Requested 45123". No wait makes it fit, a
 // shorter one does (is_context_overflow).
 [[nodiscard]] bool over_rate_size(const Error& error);
+
+// More bytes than the host takes, however few tokens they are: Anthropic's 413 above 32 MB, where
+// the pictures of a long conversation lead, Gemini's 400 above 20 MB, or a proxy's own limit
+// (nginx: 1 MB unless told). A request with fewer bytes passes. Not one that is too long for the
+// model (is_context_overflow).
+[[nodiscard]] bool over_size(const Error& error);
 
 // Waiting can cure it: 408, 429, every 5xx but 501 and 505, a plan's window that is used up,
 // connect-level failures and a stream cut before any output. Not out_of_credit() or

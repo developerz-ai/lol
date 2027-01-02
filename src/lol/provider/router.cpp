@@ -503,8 +503,58 @@ Router::answers_at_all(const Target& target, const Request& like, NewKey new_key
     co_return result.has_value();
 }
 
+void Router::aim(Request& request, const Target& target, Reasoning wanted) {
+    request.model = target.model;
+    request.reasoning = target.reasons ? within(wanted, target.efforts) : Reasoning::off;
+    request.reasons = target.reasons;
+    request.efforts = target.efforts;
+    request.thinking_form = target.thinking_form;
+    request.stands_for = target.stands_for;
+}
+
+bool Router::can_warm(const Request& request) const {
+    const auto& target = targets_.front();
+    const auto& name = target.provider->name();
+    {
+        const std::scoped_lock lock(gaps_->mutex);
+        const auto it = gaps_->by_agent.find(agent_key(request));
+        // Once it is gone, such a request would write it all anew.
+        if (it == gaps_->by_agent.end() || it->second.long_waits || it->second.cached == 0 ||
+            it->second.provider != name || it->second.model != target.model ||
+            deps_.clock.now() - it->second.started >= kLongGap) {
+            return false;
+        }
+    }
+    return target.provider->keeps_warm(request) &&
+           !deps_.gauge.exhausted_until(name, target.model, deps_.clock.now());
+}
+
+boost::asio::awaitable<std::expected<Message, Error>> Router::keep_warm(Request request) {
+    const auto& target = targets_.front();
+    aim(request, target, request.reasoning);
+    if (!can_warm(request)) {
+        co_return Message{};
+    }
+    const auto started = deps_.clock.now();
+    auto result = co_await target.provider->keep_warm(request);
+    if (!result && result.error().at_most != Usage{}) { // it was still cached: read, if anything
+        result.error().likely = {.cache_read = likely_cached(target, request)};
+        result.error().at_most = result.error().likely;
+    }
+    report(target, request, result);
+    if (result) {
+        call_ended(agent_key(request), started, &*result);
+    } else if (result.error().kind != ErrorKind::cancelled) {
+        co_return Message{};
+    }
+    co_return result;
+}
+
 boost::asio::awaitable<std::expected<Message, Error>>
 Router::stream(Request request, EventSink& sink, NewKey new_key, Answers answers) {
+    if (request.keep_warm) {
+        co_return co_await keep_warm(std::move(request));
+    }
     // One-shot requests (cache off) have no next call to keep a cache for.
     const auto agent = request.cache ? agent_key(request) : std::string{};
     const auto started = deps_.clock.now();
@@ -615,12 +665,7 @@ Router::stream_targets(Request request, EventSink& sink, NewKey new_key, Answers
                 if (!told_late) {
                     tell_switch(*target, false);
                 }
-                request.model = target->model;
-                request.reasoning =
-                    target->reasons ? within(wanted, target->efforts) : Reasoning::off;
-                request.reasons = target->reasons;
-                request.thinking_form = target->thinking_form;
-                request.stands_for = target->stands_for;
+                aim(request, *target, wanted);
                 request.patience = rest && rest->silent() ? kPatienceAfterSilence : 1;
                 const auto room =
                     target->max_output > 0 ? std::min(usual, target->max_output) : usual;

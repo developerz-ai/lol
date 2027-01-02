@@ -23,18 +23,29 @@ export interface WebLeg {
   readonly part: string;
 }
 
+/** A machine of the macos job: bin/test <args> with LOL_TEST_PART=<part>. */
+export interface MacosLeg {
+  /** What the job's name has in parentheses; its objects are `macos-<name>`. */
+  readonly name: string;
+  readonly part: string;
+  readonly args: string;
+  readonly nightly: boolean;
+}
+
 const LEG = /^\s+- \{ (.*) \}\s*$/;
-const PAIR = /(name|cc|cxx|args|shard|part|nightly): ("[^"]*"|[^,]*)/g;
+const PAIR = /(name|macos|cc|cxx|args|shard|part|nightly): ("[^"]*"|[^,]*)/g;
+
+const fieldsOf = (body: string): Map<string, string> =>
+  new Map(
+    [...body.matchAll(PAIR)].map((m) => [m[1] ?? '', (m[2] ?? '').replaceAll('"', '').trim()]),
+  );
 
 export function parseLegs(workflow: string): Leg[] {
   const legs: Leg[] = [];
   for (const text of workflow.split('\n')) {
     const body = LEG.exec(text)?.[1];
     if (body === undefined || !body.startsWith('name: ') || WEB_LEG.test(body)) continue;
-    const fields = new Map<string, string>();
-    for (const match of body.matchAll(PAIR)) {
-      fields.set(match[1] ?? '', (match[2] ?? '').replaceAll('"', '').trim());
-    }
+    const fields = fieldsOf(body);
     const args = fields.get('args') ?? '';
     legs.push({
       name: fields.get('name') ?? '',
@@ -56,6 +67,22 @@ export const parseWebLegs = (workflow: string): WebLeg[] =>
   workflow.split('\n').flatMap((text) => {
     const m = WEB_LEG.exec(LEG.exec(text)?.[1] ?? '');
     return m === null ? [] : [{ name: m[1] ?? '', part: m[2] ?? '' }];
+  });
+
+/** The macos job's machines: `- { macos: 1, part: 1/2, args: "" }`. */
+export const parseMacosLegs = (workflow: string): MacosLeg[] =>
+  workflow.split('\n').flatMap((text) => {
+    const body = LEG.exec(text)?.[1];
+    if (body === undefined || !body.startsWith('macos: ')) return [];
+    const fields = fieldsOf(body);
+    return [
+      {
+        name: fields.get('macos') ?? '',
+        part: fields.get('part') ?? '1/1',
+        args: fields.get('args') ?? '',
+        nightly: fields.get('nightly') === 'true',
+      },
+    ];
   });
 
 /** The top-level job ids under `jobs:`. */

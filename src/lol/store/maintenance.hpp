@@ -35,13 +35,13 @@ public:
     // session is open again.
     static constexpr std::chrono::days kScratchpadAge{1};
     // A session whose directory is gone (and whose parent is there) stays this long unused: the
-    // repo may have moved and come back.
-    static constexpr std::chrono::days kGoneKept{7};
-    // A smaller lol.db is not worth a VACUUM: it holds the write lock for as long as it rewrites.
-    static constexpr std::int64_t kVacuumFrom = std::int64_t{64} << 20U;
+    // repo may have moved, and nobody has started lol in its new place yet (places::adopt).
+    static constexpr std::chrono::days kGoneKept{30};
+    // A smaller lol.db keeps its free pages: the next sessions use them.
+    static constexpr std::int64_t kShrinkFrom = std::int64_t{64} << 20U;
 
-    // `vacuum_from`: the size in bytes below which database() never vacuums (tests pass 0).
-    Maintenance(Db& db, Paths paths, Now now, std::int64_t vacuum_from = kVacuumFrom);
+    // `shrink_from`: the size in bytes below which database() gives no space back (tests pass 0).
+    Maintenance(Db& db, Paths paths, Now now, std::int64_t shrink_from = kShrinkFrom);
 
     // True when this process won the day's run: the stamp was older than 24 h and this process
     // moved it (compare-and-swap, so two starts at once run the jobs once).
@@ -64,8 +64,8 @@ public:
                                              const Quietly& quietly = {});
 
     // Retention per repo (the week's, then the latest 4; unfinished judged runs of the last 14 days
-    // aside); drops sessions unused for 7 days whose repo dir (or cwd outside a repo) is gone while
-    // its parent is there.
+    // aside); drops sessions unused for 30 days whose repo dir (or cwd outside a repo) is gone
+    // while its parent is there. Notes which directory each of the others is (places::note).
     [[nodiscard]] Result<std::string> sessions();
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir, except what a live
     // session (one a lol holds open) names in its messages: a spill its model may still read.
@@ -77,8 +77,10 @@ public:
     [[nodiscard]] Result<std::string> scratchpads();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.
     [[nodiscard]] Result<std::string> heavy();
-    // wal_checkpoint(TRUNCATE), no statistics; VACUUM when over 25 % free pages in a file of at
-    // least `vacuum_from` bytes, and no other lol holds a session open.
+    // wal_checkpoint(TRUNCATE), no statistics, no lists in a format that a newer one replaced. With
+    // over 25 % free pages in a file of at least `shrink_from` bytes it gives them back to the
+    // disk, in steps, whoever else is at work. One that a lol before v1.21 made has to be rewritten
+    // whole first (VACUUM): only while no other lol holds a session open, and with room for it.
     [[nodiscard]] Result<std::string> database();
 
 private:
@@ -87,6 +89,8 @@ private:
     [[nodiscard]] bool done_since(const std::string& key, TimePoint since);
     // Whether a lol other than this process holds a session open (or that cannot be told).
     [[nodiscard]] bool another_lol_live();
+    // Gives `free` pages back to the disk; what it did, for the report.
+    [[nodiscard]] Result<std::string> give_back(std::int64_t free);
     // Takes the files out of `old`, found in `dirs`, that an open session's messages name.
     [[nodiscard]] Result<void>
     spare_referenced(const std::vector<std::filesystem::path>& dirs,
@@ -100,7 +104,7 @@ private:
     };
 
     Now now_;
-    std::int64_t vacuum_from_;
+    std::int64_t shrink_from_;
     std::stop_token stop_;         // run()'s, while it runs
     std::optional<Claim> claimed_; // set by a claim() this object won
 };

@@ -43,9 +43,12 @@ inline constexpr std::size_t kEvidenceOutput = std::size_t{24} * 1024; // of all
 
 struct Evidence {
     std::string final_text;
-    std::vector<CommandRecord> commands;  // CommandLog::shown()
-    std::size_t earlier = 0;              // how many of them are from earlier requests
-    std::size_t left_out = 0;             // calls that are not shown
+    std::vector<CommandRecord> commands; // CommandLog::shown()
+    std::size_t earlier = 0;             // how many of them are from earlier requests
+    std::size_t left_out = 0;            // calls that are not shown
+    // Of all calls the log has, those from before the request's first change: a source the run read
+    // early has long left `commands`. Not rendered (read_before()).
+    std::vector<CommandRecord> before_change{};
     std::optional<std::uint64_t> facts{}; // CommandLog::facts(); unset: those of `commands`
     std::string conversation;             // what was said before this request, bounded
     std::string diff_stat;                // what changed since the request started, or since the
@@ -56,7 +59,6 @@ struct Evidence {
     std::vector<std::string> running;  // background commands and agents, at work or ended; what one
                                        // printed from its second line on
     std::uint64_t epoch = 0;           // the log's change epoch at collection
-    std::uint64_t began = 0;           // and when the request began (CommandLog::began)
     std::uint64_t diff_hash = 0;       // of the full diff: a new attempt the stat cannot show
     std::vector<ProofRecord> proofs{}; // CommandLog::proofs()
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
@@ -66,9 +68,10 @@ struct Evidence {
     std::string unpushed{};               // `Committed, not pushed: …`, or empty
     std::string change{};                 // change_shown(): what it did to the files themselves
     std::vector<CheckFact> checks{};      // of the checks it ran
-    std::string size{};      // files, lines, test share, and the rest by directory past the top
-    std::string ledger{};    // this run's PRs as its own tools saw them (ledger_line)
-    bool no_browser = false; // CommandLog::no_browser()
+    std::string size{};          // files, lines, test share, and the rest by directory past the top
+    std::string ledger{};        // this run's PRs as its own tools saw them (ledger_line)
+    bool no_browser = false;     // CommandLog::no_browser()
+    bool nobody_answers = false; // an `ask` ends the run (AskMode::stop)
 
     // Did the request change a file, a data file that git ignores included? Not its PRs: they are
     // the session's, so a question after a run that opened one has some.
@@ -163,6 +166,9 @@ public:
     // Without one (or while it is empty) it lists the user's newest PRs.
     void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
 
+    // Nobody is at the keyboard: what only the user can give ends the run with a question.
+    void nobody_answers(bool nobody) { nobody_answers_ = nobody; }
+
     [[nodiscard]] std::vector<PrEntry> own_prs() const {
         return ledger_ != nullptr ? ledger_->entries() : std::vector<PrEntry>{};
     }
@@ -180,6 +186,7 @@ private:
     std::string start_commit_{};
     guards::UserWork user_work_{};
     const PrLedger* ledger_ = nullptr;
+    bool nobody_answers_ = false;
 };
 
 // `gh api graphql` asking for exactly these PRs (at most kPrsPerQuery), and its answer projected

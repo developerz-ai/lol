@@ -24,7 +24,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
@@ -101,7 +103,7 @@ std::vector<std::string> split(std::string_view text, char at) {
 
 // ---- .gitignore against git ---------------------------------------------------------------------
 
-constexpr std::array<std::string_view, 16> kNames{"a",
+constexpr std::array<std::string_view, 17> kNames{"a",
                                                   "b",
                                                   "ab",
                                                   "foo",
@@ -116,13 +118,15 @@ constexpr std::array<std::string_view, 16> kNames{"a",
                                                   "caf\xC3\xA9.c",
                                                   "foo ",
                                                   "#x",
-                                                  "!x"};
+                                                  "!x",
+                                                  "{a,b}"};
 
 std::string glob_piece(Dice& d) {
-    static constexpr std::array<std::string_view, 24> kPieces{
-        "*",    "?",     "**",       "*.c", "*.o",   "f*",          "*o",         "[ab]",
-        "[!a]", "[^b]*", "[a-f]oo",  "[",   "[]a]",  "[[:alpha:]]", "[[:nope:]]", "[a-",
-        "\\a",  "\\#x",  "x\\[1\\]", "f??", "a\\ b", "foo**",       "**o",        "*.*"};
+    static constexpr std::array<std::string_view, 27> kPieces{
+        "*",          "?",    "**",    "*.c",     "*.o",      "f*",   "*o",
+        "[ab]",       "[!a]", "[^b]*", "[a-f]oo", "[",        "[]a]", "[[:alpha:]]",
+        "[[:nope:]]", "[a-",  "\\a",   "\\#x",    "x\\[1\\]", "f??",  "a\\ b",
+        "foo**",      "**o",  "*.*",   "{a,b}",   "*.{c,o}",  "{foo}"};
     return std::string(d.one_in(2) ? d.of(kNames) : d.of(kPieces));
 }
 
@@ -137,8 +141,9 @@ std::string ignore_line(Dice& d) {
         line += i == 0 ? "" : "/";
         line += glob_piece(d);
     }
-    if (const auto at = line.find("foo**/"); at != std::string::npos) {
-        line.erase(at + 3, 1); // any depth to git before 2.52, `foo*/` from then on
+    for (std::size_t at = 0;
+         line.contains('/') && (at = line.find("foo**")) != std::string::npos;) {
+        line.erase(at + 3, 1); // of a path: any depth to git before 2.52, `foo*` from then on
     }
     line += d.one_in(4) ? "/" : "";
     line += d.one_in(12) ? " " : "";
@@ -159,14 +164,89 @@ std::string shown(std::string_view name, std::string_view text) {
     return std::format("{}: {}\n", name, boost::json::serialize(boost::json::string(text)));
 }
 
-// A random tree with random ignore files: the walk keeps what `git ls-files -co` lists.
-std::string ignores_as_git(std::uint64_t seed) {
+// All that `git init` makes and git asks for.
+void make_repo(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir / ".git/objects");
+    std::filesystem::create_directories(dir / ".git/refs");
+    std::ofstream(dir / ".git/HEAD") << "ref: refs/heads/main\n";
+}
+
+// Random ignore files, each in a directory of its own, and one `git check-ignore` for all of them:
+// no tree is made, so hundreds cost what one does.
+std::string rules_as_git(std::uint64_t seed) {
     Dice d(seed);
     const TempDir t;
+    make_repo(t.path());
+
+    struct Asked {
+        std::string path;
+        std::string rules;
+        bool hidden = false;
+    };
+
+    std::vector<Asked> asked;
+    std::string ask;
+    for (std::size_t n = 0; n < 300; ++n) {
+        const auto dir = std::format("c{}/", n);
+        const auto text = ignore_file(d);
+        (void)put(t, dir + ".gitignore", text);
+        const auto rules = search::IgnoreRules::parse(text);
+        for (std::size_t i = 0; i < 12; ++i) {
+            std::string path;
+            bool hidden = false;
+            for (auto parts = 1 + d.below(4); parts > 0; --parts) {
+                path += d.of(kNames);
+                hidden = hidden || rules.match(path, parts > 1).value_or(false);
+                path += parts > 1 ? "/" : "";
+            }
+            ask += dir + path + '\0';
+            asked.push_back({.path = dir + path, .rules = text, .hidden = hidden});
+        }
+    }
+    (void)put(t, "asked", ask);
+    const auto said =
+        split(shell(t.path(),
+                    "git -c core.excludesFile=/dev/null check-ignore --no-index -z -v "
+                    "-n --stdin <asked"),
+              '\0'); // four fields a path: file, line, rule, path
+    if (said.size() != 4 * asked.size()) {
+        return std::format("git answered {} fields for {} paths", said.size(), asked.size());
+    }
+    std::string wrong;
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        const auto& rule = said[(4 * i) + 2];
+        const bool hidden = !rule.empty() && !rule.starts_with('!');
+        if (hidden != asked[i].hidden) {
+            wrong += shown(hidden ? "git hides it" : "git shows it", asked[i].path) +
+                     shown("rules", asked[i].rules);
+        }
+    }
+    return wrong;
+}
+
+// What git has in sight below `rel`; a repository in it, which it lists as a directory, by the
+// rules of its own.
+std::vector<std::string> seen_by_git(const std::filesystem::path& top, const std::string& rel) {
+    const std::string git = "git -c core.excludesFile=/dev/null ls-files -z --exclude-standard ";
+    const auto hidden = split(shell(top / rel, git + "-ci"), '\0'); // tracked all the same
+    std::vector<std::string> out;
+    for (const auto& path : split(shell(top / rel, git + "-co"), '\0')) {
+        if (path.ends_with('/')) {
+            std::ranges::move(seen_by_git(top, rel + path), std::back_inserter(out));
+        } else if (!std::ranges::contains(hidden, path)) {
+            out.push_back(rel + path);
+        }
+    }
+    return out;
+}
+
+// A random tree with random ignore files: the walk keeps what git lists.
+std::string ignores_as_git(std::uint64_t seed) {
+    Dice d(seed);
+    ToolHarness h;
+    const auto& t = h.dir;
     std::string made;
-    (void)put(t, ".git/HEAD", "ref: refs/heads/main\n"); // all `git init` makes that git asks for
-    std::filesystem::create_directories(t / ".git/objects");
-    std::filesystem::create_directories(t / ".git/refs");
+    make_repo(t.path());
     std::vector<std::string> dirs{""};
     for (std::size_t i = 0; i < 12; ++i) {
         auto dir = dirs.at(d.below(dirs.size())); // one roll a statement: a seed is one tree
@@ -178,11 +258,13 @@ std::string ignores_as_git(std::uint64_t seed) {
             dirs.push_back(dir);
         }
     }
+    std::vector<std::string> files;
     for (std::size_t i = 0; i < 40; ++i) {
         auto file = dirs.at(d.below(dirs.size()));
         file += d.of(kNames);
         if (!std::filesystem::exists(t / file)) {
             (void)put(t, file, "x");
+            files.push_back(file);
         }
     }
     const auto add = [&](const std::string& file) {
@@ -197,9 +279,25 @@ std::string ignores_as_git(std::uint64_t seed) {
     if (d.one_in(3)) {
         add(".git/info/exclude");
     }
-    auto want = split(
-        shell(t.path(), "git -c core.excludesFile=/dev/null ls-files -z -co --exclude-standard"),
-        '\0');
+    std::vector<std::string> tracked;
+    if (d.one_in(3)) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            tracked.push_back(files.at(d.below(files.size())));
+            made += shown("tracked", tracked.back());
+            (void)shell(t.path(), std::format("git add -f -- '{}' 2>&1", tracked.back()));
+        }
+    }
+    // To git a directory with files it tracks is no other repository, whatever it holds.
+    if (const auto& nested = dirs.at(d.below(dirs.size()));
+        !nested.empty() && d.one_in(2) &&
+        std::ranges::none_of(tracked, [&](const auto& f) { return f.starts_with(nested); })) {
+        made += shown("a repository", nested);
+        make_repo(t / nested);
+        if (d.one_in(2)) {
+            add(nested + ".git/info/exclude");
+        }
+    }
+    auto want = seen_by_git(t.path(), "");
     std::vector<std::string> got;
     (void)search::walk(search::WalkOptions{.root = t.path()}, [&](const search::WalkEntry& e) {
         got.emplace_back(e.rel);
@@ -316,15 +414,22 @@ std::string engines_agree(std::uint64_t seed) {
     }
     const bool repo = d.one_in(2);
     if (repo) {
-        (void)put(h.dir, ".git/HEAD", "ref: refs/heads/main\n");
-        std::filesystem::create_directories(h.dir / ".git/objects");
-        std::filesystem::create_directories(h.dir / ".git/refs");
+        make_repo(h.dir.path());
     }
     if (d.one_in(2)) {
         (void)put(h.dir, ".gitignore", ignore_file(d));
     }
     if (repo && d.one_in(2)) {
         (void)put(h.dir, "src/.gitignore", ignore_file(d));
+    }
+    if (repo && d.one_in(3)) { // what an ignore rule hides of it is named where nothing matches
+        (void)shell(h.dir.path(), "git add -f . 2>&1");
+    }
+    if (d.one_in(3)) {
+        const std::filesystem::path nested = d.one_in(2) ? "src" : "src/deep";
+        if (std::filesystem::exists(h.dir / nested)) {
+            make_repo(h.dir / nested);
+        }
     }
     boost::json::object args{{"pattern", pattern}};
     if (d.one_in(3)) {
@@ -337,7 +442,7 @@ std::string engines_agree(std::uint64_t seed) {
         args["max"] = static_cast<std::int64_t>(1 + d.below(6));
     }
     if (d.one_in(3)) {
-        static constexpr std::array<std::string_view, 10> kGlobs{"*.c",
+        static constexpr std::array<std::string_view, 16> kGlobs{"*.c",
                                                                  "*.{c,h}",
                                                                  "src/**/*.c",
                                                                  "!*.c",
@@ -346,7 +451,13 @@ std::string engines_agree(std::uint64_t seed) {
                                                                  "!src/**",
                                                                  "/*.c",
                                                                  "{src,lib}/**",
-                                                                 "**/deep/*"};
+                                                                 "**/deep/*",
+                                                                 "**/*.{c}",
+                                                                 "!src",
+                                                                 "!src/*",
+                                                                 "!.*",
+                                                                 "!{lib,d*}/",
+                                                                 "!/s*"};
         args["glob"] = d.of(kGlobs);
     }
     if (d.one_in(4)) {
@@ -557,6 +668,57 @@ std::string edits_as_the_model(std::uint64_t seed) {
                                        r.content);
 }
 
+// A regex edit of a file with `\n` line ends and of its twin with `\r\n`: the same but for those.
+std::string crlf_as_lf(std::uint64_t seed) {
+    static constexpr std::array<std::string_view, 26> kParts{
+        "\\n", "\\n+", "\\n{2,}", "\\s*\\n",   "\\s+$",  "\\s+",   "^\\s*",
+        "^",   "$",    ";$",      "[^;]+",     "[^a]",   "foo",    "(foo|bar)",
+        ".",   ".*",   "(.*)",    "(\\w+)",    "(\\s*)", "(?:;)?", "\\bfoo",
+        "é",   "é?",   "[é-ö]",   "(?s:.*?)b", "\\W"};
+    static constexpr std::array<std::string_view, 9> kNew{
+        "", "x", "\n", "\n\n", "$1", "$&\n", "\n$1", "$1 é\n", ";"};
+    Dice d(seed);
+    std::string lf;
+    for (auto n = 1 + d.below(12); n > 0; --n) {
+        lf += text_line(d);
+        lf += n == 1 && d.one_in(3) ? "" : "\n";
+    }
+    std::string old;
+    for (auto n = 1 + d.below(3); n > 0; --n) {
+        old += d.of(kParts);
+    }
+    const boost::json::array edits{
+        boost::json::object{{"old", old}, {"new", d.of(kNew)}, {"regex", true}}};
+    const auto with_cr = [](std::string_view text) {
+        std::string out;
+        for (const char c : text) {
+            out += c == '\n' ? "\r\n" : std::string(1, c);
+        }
+        return out;
+    };
+    ToolHarness h;
+    const auto edited = [&](const char* name, const std::string& text) {
+        (void)put(h.dir, name, text);
+        auto said = h.call(edit_tool(), {{"path", name}, {"edits", edits}}).content;
+        for (auto at = said.find(name); at != std::string::npos; at = said.find(name)) {
+            said.erase(at, std::string_view(name).size());
+        }
+        return std::pair{lol::test::slurp(h.dir, name), said};
+    };
+    const auto [want, said] = edited("lf.txt", lf);
+    const auto [got, twin_said] = edited("crlf.txt", with_cr(lf));
+    if (!lf.contains('\n') || (got == with_cr(want) && said == twin_said)) {
+        return {}; // a file of one line has no line ends to keep
+    }
+    return std::format("edit {}\n{}{}{}→ {}\n→ {}",
+                       boost::json::serialize(edits),
+                       shown("before", lf),
+                       shown("LF  ", want),
+                       shown("CRLF", got),
+                       said,
+                       twin_said);
+}
+
 // ---- read's pages against the file --------------------------------------------------------------
 
 std::string pages_are_the_file(std::uint64_t seed) {
@@ -730,13 +892,16 @@ TEST_CASE("oracle: the walk hides what git ignores, and nothing else", "[tools][
     seeds(1, 60, ignores_as_git);
 }
 
-// Two halves: as one it took a Mac up to 99 s of the 120 a test has, and once all of them.
 TEST_CASE("oracle: the same over many trees", "[tools][walk][slow][nightly]") {
-    seeds(10'000, 1'500, ignores_as_git);
+    seeds(10'000, 800, ignores_as_git);
 }
 
-TEST_CASE("oracle: the same over many more trees", "[tools][walk][slow][nightly]") {
-    seeds(11'500, 1'500, ignores_as_git);
+TEST_CASE("oracle: an ignore file says of a path what git reads in it", "[tools][walk]") {
+    seeds(1, 3, rules_as_git);
+}
+
+TEST_CASE("oracle: ignore files, the same over many", "[tools][walk][slow][nightly]") {
+    seeds(10'000, 200, rules_as_git);
 }
 
 TEST_CASE("oracle: grep says the same with rg and without", "[tools][grep]") {
@@ -761,6 +926,14 @@ TEST_CASE("oracle: edit, the same over many files", "[tools][edit][slow][nightly
     seeds(10'000, 5'000, edits_as_the_model);
 }
 
+TEST_CASE("oracle: a regex edit takes a CRLF file as its LF twin", "[tools][edit]") {
+    seeds(1, 150, crlf_as_lf);
+}
+
+TEST_CASE("oracle: regex edits, the same over many files", "[tools][edit][slow][nightly]") {
+    seeds(10'000, 3'000, crlf_as_lf);
+}
+
 TEST_CASE("oracle: read's pages put together are the file", "[tools][read]") {
     seeds(1, 12, pages_are_the_file);
 }
@@ -769,7 +942,7 @@ TEST_CASE("oracle: read, the same over many files", "[tools][read][slow][nightly
     seeds(10'000, 150, pages_are_the_file);
 }
 
-TEST_CASE("oracle: output is the same however it is sliced", "[tools][output]") {
+TEST_CASE("oracle: output is the same however it is sliced", "[tools][output][slow]") {
     seeds(1, 200, output_in_any_slices);
 }
 

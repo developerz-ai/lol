@@ -226,6 +226,56 @@ std::string without_parents(const std::string& glob, const std::filesystem::path
     return std::format("/{}{}", below == "./" ? "" : below, split.rest.empty() ? "**" : split.rest);
 }
 
+// `text` with a backslash before each of `chars`.
+std::string escaped(std::string_view text, std::string_view chars) {
+    std::string out;
+    for (const char c : text) {
+        out.append(chars.contains(c) ? 1 : 0, '\\').push_back(c);
+    }
+    return out;
+}
+
+// `app/[slug]/*.tsx` where `app/[slug]` exists: its name, no class of four letters. Asked of the
+// disk once for each segment that may be either, up to the first wildcard; any other glob costs
+// nothing. `below`: the path from `root` starts there in `glob`.
+struct Named {
+    std::string glob;
+    bool whole = true; // all of it is the name of one path, there or not
+};
+
+Named with_names(std::string_view glob, const std::filesystem::path& root, std::size_t below) {
+    Named out;
+    for (std::size_t from = 0; from <= glob.size();) {
+        const auto end = std::min(glob.find('/', from), glob.size());
+        const auto segment = glob.substr(from, end - from);
+        const bool group = segment.contains('{') && segment.contains('}') && !segment.contains(',');
+        std::error_code ec;
+        const bool name = out.whole && (segment.contains('[') || group) &&
+                          std::filesystem::exists(root / glob.substr(below, end - below), ec);
+        out.glob += from == 0 ? "" : "/";
+        out.glob += name ? escaped(segment, "*?[]{}\\") : std::string(segment);
+        out.whole = out.whole && (name || segment.find_first_of("*?[{\\") == std::string::npos);
+        from = end + 1;
+    }
+    return out;
+}
+
+// Behind a wildcard nobody can tell whether `[slug]` is a name or a class: the glob is for both.
+// `any_depth`: one without a `/` has all directories before it.
+std::string either_way(const std::string& glob, bool any_depth) {
+    std::string named;
+    bool wild = any_depth && !glob.contains('/');
+    for (const auto each : std::views::split(glob, '/')) {
+        const std::string_view segment(each);
+        const bool name = segment.find_first_of("*?\\") == std::string_view::npos;
+        named += wild && name ? escaped(segment, "[]") : std::string(segment);
+        named += '/';
+        wild = wild || segment.find_first_of("*?[{") != std::string_view::npos;
+    }
+    named.resize(glob.empty() ? 0 : named.size() - 1);
+    return named == glob ? glob : std::format("{{{},{}}}", glob, named);
+}
+
 // meant_glob() of a glob without its `!`, or of one alternative of it.
 std::string meant_one(std::string_view glob,
                       const std::filesystem::path& root,
@@ -249,16 +299,18 @@ std::string meant_one(std::string_view glob,
     if (from_root) {
         body = without_parents(body, root);
     }
-    if (body.find_first_of("*?[{\\") == std::string::npos) {
-        while (body.ends_with('/')) {
-            body.pop_back();
+    // `root / body` is `body` itself where that is absolute.
+    const std::size_t below = from_root && body.starts_with('/') ? 1 : 0;
+    auto named = with_names(body, root, below);
+    if (named.whole) {
+        while (named.glob.ends_with('/')) {
+            named.glob.pop_back();
         }
-        // `root / body` is `body` itself where that is absolute.
-        const auto dir = root / body.substr(from_root && body.starts_with('/') ? 1 : 0);
-        if (!body.empty() && std::filesystem::is_directory(dir, ec)) {
-            body += "/**";
+        if (!named.glob.empty() && std::filesystem::is_directory(root / body.substr(below), ec)) {
+            named.glob += "/**";
         }
     }
+    body = std::move(named.glob);
     // `./*.c`, or `src/*.c` with src as the root, is of one directory; to grep `*.c` is of any. A
     // slash at the end alone says nothing of where (`build/`).
     if (from_root && first_slash < glob.size() - 1 && !body.empty() && !body.contains('/')) {
@@ -267,14 +319,11 @@ std::string meant_one(std::string_view glob,
     return body;
 }
 
-} // namespace
-
-std::string meant_glob(std::string_view glob,
+// meant_glob() of a glob without its `!`.
+std::string meant_list(std::string body,
                        const std::filesystem::path& root,
                        const std::filesystem::path& cwd,
                        LeadingSlash slash) {
-    const std::string_view sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
-    std::string body(glob.substr(sign.size()));
     std::error_code ec;
     if (body.find('{') == std::string::npos && body.find(',') != std::string::npos &&
         !std::filesystem::exists(root / body, ec)) {
@@ -284,12 +333,12 @@ std::string meant_glob(std::string_view glob,
     }
     body = meant_one(body, root, cwd, slash);
     if (body.find('{') == std::string::npos) {
-        return std::format("{}{}", sign, body);
+        return body;
     }
     // Of `{./src/*.c,docs}` each alternative is a glob of its own.
-    const auto each = search::expand_braces(body);
+    const auto each = search::expand_glob(body);
     if (!each || each->size() < 2) {
-        return std::format("{}{}", sign, body); // too many, which the tool says, or a name with one
+        return body; // too many, which the tool says, or a name with one
     }
     std::string list;
     bool other = false;
@@ -297,11 +346,26 @@ std::string meant_glob(std::string_view glob,
         const auto meant = meant_one(one, root, cwd, slash);
         other = other || meant != one;
         if (meant.contains(',')) { // it would be two in a list
-            return std::format("{}{}", sign, body);
+            return body;
         }
         list += std::format("{}{}", list.empty() ? "" : ",", meant);
     }
-    return other ? std::format("{}{{{}}}", sign, list) : std::format("{}{}", sign, body);
+    return other ? std::format("{{{}}}", list) : body;
+}
+
+} // namespace
+
+std::string meant_glob(std::string_view glob,
+                       const std::filesystem::path& root,
+                       const std::filesystem::path& cwd,
+                       LeadingSlash slash) {
+    const auto sign = glob.substr(0, glob.starts_with('!') ? 1 : 0);
+    const auto body = meant_list(std::string(glob.substr(sign.size())), root, cwd, slash);
+    return std::format("{}{}", sign, either_way(body, slash == LeadingSlash::search_root));
+}
+
+std::string shown_glob(std::string_view sent, std::string_view meant) {
+    return std::string(meant.contains('\\') ? sent : meant);
 }
 
 } // namespace lol::tools

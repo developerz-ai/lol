@@ -7,17 +7,27 @@
 # the tests' time best, by what each case took in runs of 2026-12-28 and 29: 356 and 348 s of work on
 # macOS (four runs in CI), 50.5 and 49.5 % with GCC's ASan (three local ones). The one at 19, picked
 # when it halved them too, had come to 305 and 399 s on macOS. Another digit moves half of the files to
-# the other machine, which then compiles them once.
+# the other machine, which then compiles them once. Two parts more are macOS's at night: `unit`, every
+# file without the end-to-end suite, and `e2e`, that suite without a file.
 set(lol_part $ENV{LOL_TEST_PART})
 if(NOT lol_part)
   set(lol_part 1/1)
 endif()
-if(NOT lol_part MATCHES "^([1-9])/([1-9])$" OR CMAKE_MATCH_1 GREATER CMAKE_MATCH_2)
-  message(FATAL_ERROR "LOL_TEST_PART=${lol_part}: want <k>/<n>, 1 <= k <= n <= 9")
+set(lol_part_files)
+set(LOL_TEST_PART_E2E ON)
+if(lol_part STREQUAL "unit")
+  set(lol_part 1/1)
+  set(LOL_TEST_PART_E2E OFF)
+elseif(lol_part STREQUAL "e2e")
+  set(lol_part 0/1)
+elseif(NOT lol_part MATCHES "^([1-9])/([1-9])$" OR CMAKE_MATCH_1 GREATER CMAKE_MATCH_2)
+  message(FATAL_ERROR "LOL_TEST_PART=${lol_part}: want <k>/<n>, 1 <= k <= n <= 9, unit or e2e")
+elseif(CMAKE_MATCH_1 LESS CMAKE_MATCH_2)
+  set(LOL_TEST_PART_E2E OFF)
 endif()
+string(REGEX MATCH "^(.)/(.)$" _ ${lol_part})
 set(lol_part_k ${CMAKE_MATCH_1})
 set(lol_part_n ${CMAKE_MATCH_2})
-set(lol_part_files)
 foreach(file IN LISTS LOL_TEST_SOURCES)
   get_filename_component(name ${file} NAME)
   string(MD5 digest ${name})
@@ -29,10 +39,6 @@ foreach(file IN LISTS LOL_TEST_SOURCES)
   endif()
 endforeach()
 set(LOL_TEST_SOURCES ${lol_part_files})
-set(LOL_TEST_PART_E2E OFF)
-if(lol_part_k EQUAL lol_part_n)
-  set(LOL_TEST_PART_E2E ON)
-endif()
 
 # TSan runs the cases tagged [concurrency] or [e2e] alone (TSAN_LABELS in scripts/check.ts), so its
 # build takes only the files that hold one, a quarter of them: the others took up to 276 s of its CI

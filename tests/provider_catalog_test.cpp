@@ -175,6 +175,39 @@ TEST_CASE("context overflow: with or without a number, never another 400", "[pro
     CHECK(is_context_overflow(error) == c.overflow);
 }
 
+TEST_CASE("a request with too many bytes is told from one that is too long",
+          "[provider][catalog]") {
+    struct Case {
+        int status;
+        std::string_view body;
+        bool bytes;
+    };
+
+    const auto c = GENERATE(
+        // Anthropic (platform.claude.com, API errors), nginx, a server without a word, Gemini.
+        Case{
+            413,
+            R"({"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes"}})",
+            true},
+        Case{413, "<html><head><title>413 Request Entity Too Large</title></head></html>", true},
+        Case{413, "", true},
+        Case{
+            400,
+            R"({"error":{"code":400,"message":"Request payload size exceeds the limit: 20971520 bytes.","status":"INVALID_ARGUMENT"}})",
+            true},
+        Case{413, R"({"error":{"message":"prompt is too long"}})", false},
+        // Groq: more tokens than the key may send in a minute.
+        Case{
+            413,
+            R"({"error":{"message":"Request too large for model `gpt-oss` on tokens per minute (TPM): Limit 8000, Requested 9000","type":"tokens","code":"rate_limit_exceeded"}})",
+            false},
+        Case{400, R"({"error":{"message":"Unsupported parameter: 'max_tokens'"}})", false},
+        Case{429, "", false});
+    INFO(c.body);
+    const Error error{.kind = ErrorKind::http, .status = c.status, .body = std::string{c.body}};
+    CHECK(over_size(error) == c.bytes);
+}
+
 TEST_CASE("context overflow: every server's own words, and the window they name",
           "[provider][catalog]") {
     // Failure first: where these were not known, the run ended with a 400 that a compaction cures

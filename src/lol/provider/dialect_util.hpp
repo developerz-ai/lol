@@ -103,15 +103,21 @@ inline void no_object(std::string_view event, std::string_view data, EventSink& 
 
 // The same in the words the model takes (Quirks); empty: nothing is said. "Off" is said to a model
 // that can think, as its own default is to think, often at its dearest: `none` where the server
-// takes that, else the least there is.
+// takes that, else the least there is. A level that the model list names goes out as it is.
 [[nodiscard]] inline std::string_view effort(const Request& request, const Quirks& quirks) {
     if (quirks.efforts == Efforts::none) {
         return "";
     }
-    if (request.reasoning == Reasoning::off && request.reasons) {
+    // Its vendor's host has a switch for off: without it the model thinks, whatever its list says.
+    const bool must_think =
+        !quirks.thinking_off && (quirks.thinking == ThinkingFormat::thinking_object ||
+                                 quirks.thinking == ThinkingFormat::qwen);
+    if (request.reasoning == Reasoning::off && (request.reasons || must_think)) {
         return quirks.effort_none ? "none" : "low";
     }
-    if (quirks.efforts == Efforts::low_high && request.reasoning == Reasoning::medium) {
+    const bool listed =
+        quirks.listed_levels && std::ranges::contains(request.efforts, Reasoning::medium);
+    if (quirks.efforts == Efforts::low_high && request.reasoning == Reasoning::medium && !listed) {
         return "high";
     }
     return effort(quirks.over_high ? request.reasoning

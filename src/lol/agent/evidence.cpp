@@ -300,6 +300,10 @@ std::string Evidence::render(const std::function<std::string(std::string_view)>&
         out += "Said before this request (quoted, the newest last; context, not the goal):\n" +
                own(conversation) + "\n\n";
     }
+    if (nobody_answers) {
+        out += "Nobody is at the keyboard: an `ask` ends the run, and the user's answer goes on "
+               "with it.\n\n";
+    }
     out += std::format("Commands run this session, and every other tool call (at most {}; "
                        "their output below them, whole unless a line says that lol shortened or "
                        "left out its copy: the agent had all of it; which calls came in one "
@@ -807,9 +811,13 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.final_text = std::move(final_text);
     ev.commands = log.shown(kEvidenceCommands);
     ev.left_out = log.size() - ev.commands.size();
+    ev.before_change = log.last(CommandLog::kRecordsKept);
+    std::erase_if(ev.before_change,
+                  [began = log.began()](const CommandRecord& c) { return c.epoch > began; });
     ev.facts = log.facts();
     ev.proofs = log.proofs();
     ev.no_browser = log.no_browser();
+    ev.nobody_answers = nobody_answers_;
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
@@ -837,7 +845,6 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
                     start_commit_),
         cwd_);
     ev.epoch = log.epoch();
-    ev.began = log.began();
     // Paths git reports are relative to the checkout's top, wherever lol runs.
     std::optional<fs::path> top;
     if (diff && diff->exit_code == 0) {

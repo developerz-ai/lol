@@ -245,9 +245,4 @@ void StaffedModel::begin_run() {
     refusals_.clear();
 }
 
-double StaffedModel::spent_above() const {
-    const std::scoped_lock lock(mutex_);
-    return above_spent_;
-}
-
 } // namespace lol::app

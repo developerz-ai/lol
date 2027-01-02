@@ -265,12 +265,97 @@ TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and 
               .contains("max_completion_tokens"));
     CHECK(p.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
     CHECK(p.endpoint().quirks.max_tokens_field == MaxTokensField::max_tokens); // the host's stay
-    REQUIRE(kv.values.contains("quirks:v3:llm.example.test:m"));
+    REQUIRE(kv.values.contains("quirks:v4:llm.example.test:m"));
 
     // A new Provider for the same host starts with what was learned, for that model only.
     Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
     CHECK(again.quirks_for("m").max_tokens_field == MaxTokensField::max_completion_tokens);
     CHECK(again.quirks_for("other").max_tokens_field == MaxTokensField::max_tokens);
+}
+
+TEST_CASE("stream: a refusal to stop thinking teaches that alone, not to say nothing of thinking",
+          "[provider][stream]") {
+    // Failure first: one pulse, which asks for no thinking, switched every word about it off for a
+    // week, and the whole run then thought at the model's own level, the dearest.
+    struct Case {
+        const char* base;
+        const char* model;
+        const char* fixture;
+    };
+
+    const auto c =
+        GENERATE(Case{"https://api.z.ai/api/paas/v4", "glm-6", "zai/400-always-thinks.http"},
+                 Case{"https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                      "glm-6",
+                      "dashscope/400-always-thinks.http"});
+    CAPTURE(c.base);
+    FakeTransport transport;
+    transport.push_fixture(c.fixture);
+    transport.push_fixture("vllm/text.sse");
+    transport.push_fixture("vllm/text.sse");
+    Provider p({.name = "p",
+                .base_url = c.base,
+                .key = "k",
+                .dialect = Dialect::openai_chat,
+                .quirks = quirks_for_host(host_of(c.base))},
+               {.transport = transport});
+    auto request = hello();
+    request.model = c.model;
+    request.reasons = true;
+    RecordingSink sink;
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    REQUIRE(transport.requests.size() == 2);
+    const auto thinks = [&](std::size_t i) {
+        const auto body = boost::json::parse(transport.requests.at(i).body).as_object();
+        const auto* object = body.if_contains("thinking");
+        const auto* flag = body.if_contains("enable_thinking");
+        return object != nullptr ? object->at("type") == "enabled"
+                                 : flag != nullptr && flag->as_bool();
+    };
+    CHECK_FALSE(thinks(0));
+    CHECK(thinks(1));
+    request.reasoning = Reasoning::high;
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    CHECK(thinks(2));
+}
+
+TEST_CASE("stream: a request as large as one its host did not take is not sent again with pictures",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("anthropic/413-too-many-bytes.http");
+    for (int i = 0; i < 2; ++i) {
+        transport.push_fixture("anthropic/text.sse");
+    }
+    Provider p({.name = "anthropic",
+                .base_url = "https://api.anthropic.com",
+                .key = "k",
+                .dialect = Dialect::anthropic},
+               {.transport = transport});
+    const auto with = [](int pictures) {
+        auto request = hello();
+        for (int i = 0; i < pictures; ++i) {
+            request.messages.edit(0).parts.emplace_back(
+                Image{.media_type = "image/png", .base64 = std::string(4000, 'A')});
+        }
+        return request;
+    };
+    RecordingSink sink;
+    const auto refused = run(p.stream(with(9), sink));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().status == 413);
+    CHECK(run(p.stream(with(4), sink)).has_value());
+    CHECK(transport.requests.size() == 2);
+    // Failure first: 36 MB went out again at each ninth picture, to be refused again.
+    const auto again = run(p.stream(with(10), sink));
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().status == 413);
+    CHECK(transport.requests.size() == 2);
+    // Words alone are always asked about: nothing else can make such a request shorter here, and
+    // the host may have been told to take more since.
+    auto words = hello();
+    words.messages.edit(0).parts.emplace_back(Text{std::string(50'000, 'x')});
+    CHECK(run(p.stream(words, sink)).has_value());
+    CHECK(transport.requests.size() == 3);
 }
 
 TEST_CASE("stream: an effort field that is refused with its value echoed is off by the third try",

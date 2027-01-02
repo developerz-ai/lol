@@ -45,6 +45,10 @@ using tools::utf8_prefix;
 bool drop_images(provider::Message& message, std::string_view note);
 bool drop_images(provider::Messages& messages, std::size_t at, std::string_view note);
 bool drop_images(provider::Messages& messages, std::string_view note);
+// The pictures of the oldest messages that have any, until so many bytes of them are gone (0: half
+// of all there are), and the thinking that is bound to what stood there. How many pictures went.
+std::size_t
+drop_oldest_images(provider::Messages& messages, std::size_t bytes, std::string_view note);
 
 // First line of `text`, at most `max` bytes, cut on a character boundary.
 [[nodiscard]] std::string_view first_line(std::string_view text, std::size_t max = 160);

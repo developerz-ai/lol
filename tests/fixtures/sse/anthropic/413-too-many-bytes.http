@@ -1,0 +1,4 @@
+HTTP/1.1 413 Payload Too Large
+content-type: application/json
+
+{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes"}}

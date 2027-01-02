@@ -540,6 +540,84 @@ std::expected<void, std::string> write_private(const std::filesystem::path& p,
     return replace_file(p, content, 0600);
 }
 
+std::string readable_stem(std::string_view id) {
+    constexpr std::size_t kLongest = 64;
+    std::string out(id.substr(0, kLongest));
+    std::ranges::replace_if(
+        out,
+        [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '-';
+        },
+        '_');
+    return out;
+}
+
+std::expected<std::filesystem::path, std::string>
+create_private_unique(const std::filesystem::path& root,
+                      const std::filesystem::path& rel_dir,
+                      std::string_view stem,
+                      std::string_view content,
+                      std::string_view extension) {
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        return std::unexpected(std::format("cannot create {}: {}", root.string(), ec.message()));
+    }
+    UniqueFd dir(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!dir) {
+        return std::unexpected(sys_error(root, "open"));
+    }
+    auto at = root;
+    for (const auto& part : rel_dir) {
+        const auto name = part.string();
+        if (name.empty() || name == ".") {
+            continue;
+        }
+        at /= part;
+        if (name == "..") {
+            return std::unexpected(std::format("{}: `..` is not allowed", at.string()));
+        }
+        if (::mkdirat(dir.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
+            return std::unexpected(sys_error(at, "create"));
+        }
+        UniqueFd next(
+            ::openat(dir.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!next) {
+            if (errno == ELOOP || errno == ENOTDIR) {
+                return std::unexpected(
+                    std::format("{} is a symlink or not a directory; refusing to write through it",
+                                at.string()));
+            }
+            return std::unexpected(sys_error(at, "open"));
+        }
+        dir = std::move(next);
+    }
+    for (unsigned n = 1; n < 100000; ++n) {
+        const auto name = std::format("{}-{}{}", stem, n, extension);
+        auto path = at / name;
+        UniqueFd fd(::openat(
+            dir.get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!fd) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            return std::unexpected(sys_error(path, "create"));
+        }
+        // 0600 whatever the umask: a spill can hold output read from a private file.
+        auto written = ::fchmod(fd.get(), 0600) == 0 ? write_all(fd.get(), content, path)
+                                                     : std::unexpected(sys_error(path, "chmod"));
+        if (written && ::close(fd.release()) != 0) {
+            written = std::unexpected(sys_error(path, "close"));
+        }
+        if (!written) {
+            static_cast<void>(::unlinkat(dir.get(), name.c_str(), 0)); // already failing
+            return std::unexpected(std::move(written.error()));
+        }
+        return path;
+    }
+    return std::unexpected(std::format("no free name for {} in {}", stem, at.string()));
+}
+
 namespace {
 
 // A journal's own file ends in this. It is fields that each end in a NUL: its mark, then four for

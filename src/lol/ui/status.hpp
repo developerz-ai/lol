@@ -76,14 +76,12 @@ struct RunView {
 // so far, cut to `width` columns like status_line. `run.models` names the model.
 [[nodiscard]] std::string idle_line(const RunView& run, std::size_t width, const Style& style);
 
-// ` spec ✓ ── plan ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10`.
-// Empty when the run has no stages.
-[[nodiscard]] std::string flight_map(const RunView& run, std::size_t width, const Style& style);
-
-// The rows of a run: the flight map when it has one, and the status line, which then leaves out
-// what the map says (ETA, PRs, tokens, cost, fuel): each fact once, and more room for the goal.
-// With `now` the status line begins with a spinner, one cell that turns every 100 ms while the run
-// works: it stands for nothing but that, so a run that waits for fuel or a provider has none.
+// The rows of a run: the flight map when it has stages
+// (` spec ✓ ── plan ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10`), and
+// the status line, which then leaves out what the map says (ETA, PRs, tokens, cost, fuel): each
+// fact once, and more room for the goal. With `now` the status line begins with a spinner, one cell
+// that turns every 100 ms while the run works: it stands for nothing but that, so a run that waits
+// for fuel or a provider has none.
 [[nodiscard]] std::vector<std::string>
 run_rows(const RunView& run,
          std::size_t width,

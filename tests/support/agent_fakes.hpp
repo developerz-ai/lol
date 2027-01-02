@@ -157,6 +157,7 @@ struct Recorded {
     provider::Reasoning reasoning = provider::Reasoning::off;
     bool reasoning_chosen = false;
     std::string system_tail{};
+    bool keep_warm = false;
 };
 
 // The text the model was just told: the last message's text and tool results.
@@ -273,7 +274,13 @@ public:
                 rec.tools.push_back(t.name);
             }
             rec.system_tail = req.system_tail;
+            rec.keep_warm = req.keep_warm;
             requests_.push_back(std::move(rec));
+            if (req.keep_warm) { // no step of the script
+                Message read;
+                read.usage.cache_read = warm_reads;
+                co_return read;
+            }
             if (auto refusal = strict_refusal(req)) {
                 step.reply = std::unexpected(fake_error(refusal->status, std::move(refusal->body)));
             } else if (const auto most = limits_of(req.model).max_output;
@@ -311,7 +318,8 @@ public:
         co_return step.reply;
     }
 
-    ModelLimits known; // what limits() answers, for every model
+    std::int64_t warm_reads = 0; // what Request::keep_warm is told it read; 0 = it cannot be kept
+    ModelLimits known;           // what limits() answers, for every model
     std::map<std::string, ModelLimits, std::less<>> known_of; // but these
 
     asio::awaitable<ModelLimits> limits(std::string model) override { co_return limits_of(model); }

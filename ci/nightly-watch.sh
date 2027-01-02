@@ -24,7 +24,7 @@ file_issue() {
 case ${EVENT:-} in
   schedule | workflow_dispatch)
     [[ ${RESULT:-} == success ]] && exit 0
-    file_issue "The nightly ended ${RESULT:-without a result}: ${RUN_URL:?}. Reproduce a leg with \`bin/ci <leg>\`; \`bin/ci-failures --run <id>\` names the cause."
+    file_issue "The nightly ended ${RESULT:-without a result}: ${RUN_URL:?}. \`bin/ci-failures --run ${RUN_URL##*/}\` names the causes, and the command that reproduces each."
     ;;
   push)
     last=$(gh run list -R "$repo" --workflow ci.yml --event schedule --limit 1 \

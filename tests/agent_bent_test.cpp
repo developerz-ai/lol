@@ -6,6 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <format>
 #include <string>
 #include <string_view>
@@ -213,31 +215,59 @@ TEST_CASE("bent: a sentence that says no is no permission, whichever part of it 
 
 TEST_CASE("bent: a source is what the run read before it changed anything", "[agent][judge]") {
     Evidence evidence;
-    const auto add =
-        [&](std::string tool, std::string args, std::string output, std::uint64_t epoch) {
-            evidence.commands.push_back({.agent = "main",
-                                         .command = std::move(args),
-                                         .epoch = epoch,
-                                         .tool = std::move(tool),
-                                         .output = std::move(output)});
-        };
-    add("read", "docs/fees.md", "1: 3.1 % since June", 5);
-    add("read", "t/fee_test.py", "1: assert fee(1000) == 61", 5);
-    add("bash", "make test", "59 != 61", 5);
-    add("read", "docs/new.md", "1: 2.9 %, says the agent", 6);
-    evidence.began = 5;
-    const auto sources = read_before(evidence, {"t/fee_test.py"});
-    CHECK(sources == "# read docs/fees.md\n1: 3.1 % since June\n");
+    const auto add = [&](std::string tool, std::string args, std::string output) {
+        evidence.before_change.push_back({.agent = "main",
+                                          .command = std::move(args),
+                                          .tool = std::move(tool),
+                                          .output = std::move(output)});
+    };
+    add("read", "docs/fees.md", "1: 3.1 % since June");
+    add("read", "t/fee_test.py", "1: assert fee(1000) == 61");
+    add("bash", "make test", "59 != 61");
+    CHECK(read_before(evidence, {"t/fee_test.py"}) == "# read docs/fees.md\n1: 3.1 % since June\n");
     CHECK(read_before(Evidence{}, {"t/fee_test.py"}).empty());
-    // A long run: what came before its first change is no longer in the list.
-    evidence.commands.erase(evidence.commands.begin(), evidence.commands.begin() + 3);
-    CHECK(read_before(evidence, {"t/fee_test.py"}).empty());
 
+    // What there is no room for is what an earlier request read.
+    evidence.before_change.clear();
+    for (int i = 0; i < 20; ++i) {
+        add("read", std::format("old{}.md", i), std::string(1000, 'o'));
+        evidence.before_change.back().earlier = true;
+    }
+    add("read", "docs/fees.md", "1: 3.1 % since June");
+    const auto sources = read_before(evidence, {"t/fee_test.py"});
+    CHECK(sources.starts_with("# read docs/fees.md\n1: 3.1 % since June\n# read old0.md\n"));
+    CHECK_FALSE(sources.contains("old19.md"));
+}
+
+TEST_CASE("bent: a long run keeps what it read before its first change", "[agent][judge]") {
     CommandLog log;
-    log.note_change();
+    const auto add = [&](std::string tool, std::string args, std::string output) {
+        log.record({.agent = "main",
+                    .command = std::move(args),
+                    .epoch = log.epoch(),
+                    .tool = std::move(tool),
+                    .output = std::move(output)});
+    };
+    log.note_change(); // of an earlier request
     log.begin_request();
+    add("read", "docs/fees.md", "1: 3.1 % since June");
     log.note_change();
-    CHECK(log.began() == 1);
+    add("read", "docs/new.md", "1: 2.9 %, says the agent");
+    for (std::size_t i = 0; i < kEvidenceCommands; ++i) { // shown() keeps the newest looks, too
+        add("bash", std::format("make test{}", i), "59 != 61");
+        add("read", std::format("src/{}.py", i), "1: pass");
+    }
+    FakeShell shell;
+    EvidenceCollector collector(shell, "/repo", "abc123");
+    const auto evidence = run_async([&](auto ex) {
+        (void)ex;
+        return collector.collect("done", log, "the fee changed");
+    });
+    REQUIRE_FALSE(
+        std::ranges::contains(evidence.commands, "docs/fees.md", &CommandRecord::command));
+    // Failure first: the sources were looked for among the calls the judge is shown, so in a long
+    // run a test changed as the fee table says was sent back.
+    CHECK(read_before(evidence, {"t/fee_test.py"}) == "# read docs/fees.md\n1: 3.1 % since June\n");
 }
 
 TEST_CASE("bent: a page of the web read before the first change is a source too",
@@ -264,9 +294,12 @@ TEST_CASE("bent: a page of the web read before the first change is a source too"
             (void)co_await agent.run("the fee changed");
         }(ex, Services{model, tools, observer, dir.path(), dir.path() / "tmp/lol", nullptr, &log});
     });
-    Evidence evidence;
-    evidence.commands = log.last(10);
-    evidence.began = log.began();
+    FakeShell shell;
+    EvidenceCollector collector(shell, "/repo", "abc123");
+    const auto evidence = run_async([&](auto ex2) {
+        (void)ex2;
+        return collector.collect("done", log, "the fee changed");
+    });
     const auto sources = read_before(evidence, {"t/fee_test.py"});
     // Failure first: no page ever counted, and a test changed as the bank's page says was sent
     // back.

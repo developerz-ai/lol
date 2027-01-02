@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <exception>
 #include <format>
-#include <system_error>
 
 namespace lol::tools {
 
@@ -35,18 +34,14 @@ std::size_t StepBudget::take_up_to(std::size_t n) noexcept {
     return std::min(n, left);
 }
 
-std::expected<std::filesystem::path, std::string>
-spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text) {
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
-    }
-    auto path = dir / std::format("{}.txt", safe_stem(id));
-    if (auto w = write_private(path, text); !w) {
-        return std::unexpected(w.error());
-    }
-    return path;
+std::expected<std::filesystem::path, std::string> save_result(const Ctx& ctx,
+                                                              const std::filesystem::path& rel_dir,
+                                                              std::string_view content,
+                                                              std::string_view extension) {
+    const auto stem = std::format("{}-{}",
+                                  readable_stem(ctx.agent.name),
+                                  ctx.call_id.empty() ? "call" : readable_stem(ctx.call_id));
+    return create_private_unique(ctx.scratch_dir, rel_dir, stem, content, extension);
 }
 
 std::string page_call(const std::filesystem::path& file, std::size_t from_line) {
@@ -113,8 +108,7 @@ namespace {
 // the whole goes to a file the note names with the exact next call (true). When saving fails the
 // note says so and to narrow the call (false).
 bool bound(ToolResult& r, Ctx& ctx, std::size_t limit, std::string_view whole) {
-    const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
-    auto saved = spill_text(ctx.scratch_dir / "out", id, whole);
+    const auto saved = save_result(ctx, "out", whole);
     const auto lines = count_lines(whole);
     r.content = keep_ends(
         whole,

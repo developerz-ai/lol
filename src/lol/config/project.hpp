@@ -20,9 +20,6 @@ repo_root(const std::filesystem::path& dir);
 [[nodiscard]] std::expected<std::filesystem::path, Error>
 scratch_dir(const std::filesystem::path& root, const EnvLookup& env);
 
-// The project's MCP config: `<root>/.mcp.json`.
-[[nodiscard]] std::filesystem::path mcp_json(const std::filesystem::path& root);
-
 // 16 hex digits of FNV-1a 64 over the path: a stable short name for per-repo state.
 [[nodiscard]] std::string path_hash(const std::filesystem::path& path);
 

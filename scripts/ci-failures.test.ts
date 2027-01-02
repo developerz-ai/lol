@@ -168,8 +168,31 @@ test('the local repro of a job: its bin/ci leg, or none', () => {
   expect(reproFor('revert-guard', legs, 7)).toBe('bin/ci revert-guard 7');
   expect(reproFor('lint', ['gcc-14'], 7)).toBe('bin/ci lint');
   expect(reproFor('macos (2)', legs, 7)).toBe('bin/ci macos');
+  // macOS's other tests: bin/ci macos would run the fast ones.
+  const night = { part: 'unit', args: "-L 'slow|e2e|fuzz'", nightly: true };
+  expect(reproFor('macos (slow)', legs, 7, [{ name: 'slow', ...night }])).toBe(
+    "bin/test -L 'slow|e2e|fuzz'",
+  );
   expect(reproFor('fuzz (1)', legs, 7)).toBe('bin/ci fuzz');
   expect(reproFor('check', legs, 7)).toBe('');
+});
+
+// Failure first: `bin/ci fuzz` fuzzes every target anew, from the seeds, and may find nothing.
+test('a fuzz job: the target, its input, the artifact, the report, and the command that replays it', async () => {
+  const w = world([
+    { id: '105', name: 'fuzz (3)', conclusion: 'failure', log: fixture('fuzz.log') },
+    { id: '106', name: 'fuzz (1)', conclusion: 'failure', log: 'x\n##[error]no compiler\n' },
+  ]);
+  expect(await ciFailures(w.deps, { run: '41' }, plain)).toBe(1);
+  const [crash = '', build = ''] = w.text().split(/^(?=fuzz \()/m);
+  expect(crash).toContain('fuzz (3) (ci) · failure · repro: ci/fuzz.sh --replay 41\n');
+  expect(crash).toContain(
+    '  fuzz: globs crashed: build/fuzz/crashes/globs-timeout-a0e351ee · artifact fuzz-crashes-3',
+  );
+  expect(crash).toContain('ERROR: libFuzzer: timeout after 25 seconds');
+  expect(crash).toContain('src/lol/text/glob.cpp:88:21');
+  expect(crash).toContain('SUMMARY: libFuzzer: timeout');
+  expect(build).toContain('repro: bin/ci fuzz\n'); // it crashed on nothing
 });
 
 test('each failed job: conclusion, the steps that did not succeed, stage, cause, repro, rerun line; exit 1', async () => {

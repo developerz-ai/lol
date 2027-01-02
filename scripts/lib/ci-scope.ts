@@ -6,7 +6,7 @@ import { posix } from 'node:path';
 import { isTooling } from './includes';
 import { isLinted, TRIPLETS, tidyScope } from './scope';
 import { breaksWeb, WEB_GATE_FILES } from './web';
-import type { Leg, WebLeg } from './workflow';
+import type { Leg, MacosLeg, WebLeg } from './workflow';
 
 /** The leg of bench/selftest, the eval harness and the kernel bench. */
 export const BENCH_LEG = 'bench';
@@ -115,6 +115,8 @@ export interface CiScope {
   readonly legs: readonly LegChoice[];
   /** web/'s legs: all of them run, or none; x verify merge folds nothing less than the whole gate. */
   readonly web: { readonly runs: boolean; readonly why: string };
+  /** The nightly or a run by hand: what only they run is in it. */
+  readonly atNight: boolean;
   /** One line: why this set. */
   readonly why: string;
 }
@@ -163,6 +165,7 @@ export function everyLeg(legs: readonly Leg[], why: string, atNight = false): Ci
       leg.nightly && !atNight ? nightlyOnly(leg) : { leg, runs: true, why },
     ),
     web: { runs: true, why },
+    atNight,
     why: `${why}: every leg`,
   };
 }
@@ -239,25 +242,59 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
       web === undefined
         ? { runs: false, why: 'nothing web/ reads changed' }
         : { runs: true, why: `${web} can break it` },
+    atNight: false,
     why: `${why}; tidy: ${tidyFiles} file(s), ${shards} leg(s)${web === undefined ? '' : `; web: ${web}`}`,
   };
 }
 
-/** The legs that run, as CI's matrix wants them: args one string, the shard always set. */
-export const matrixJson = (scope: Pick<CiScope, 'legs'>): string =>
+/** What each job with a matrix runs. */
+export interface Matrices {
+  readonly legs: readonly Leg[];
+  readonly web: readonly WebLeg[];
+  readonly macos: readonly MacosLeg[];
+}
+
+/** The scope's legs, and of the `others` all of web/'s or none, and macOS's machines when GCC's first
+ * leg runs: they grade the same code. */
+export function matrices(scope: CiScope, others: Omit<Matrices, 'legs'>): Matrices {
+  const legs = scope.legs.filter((c) => c.runs).map((c) => c.leg);
+  const gcc = legs.some((l) => l.name === 'gcc-14-1');
+  return {
+    legs,
+    web: scope.web.runs ? others.web : [],
+    macos: gcc ? others.macos.filter((m) => scope.atNight || !m.nightly) : [],
+  };
+}
+
+/** A matrix as ci.yml's jobs want it: args one string, the shard always set. */
+export const legsJson = (legs: readonly Leg[]): string =>
   JSON.stringify(
-    scope.legs
-      .filter((c) => c.runs)
-      .map(({ leg }) => ({
-        name: leg.name,
-        cc: leg.cc,
-        cxx: leg.cxx,
-        args: leg.args.join(' '),
-        shard: leg.shard,
-        part: leg.part,
-      })),
+    legs.map(({ name, cc, cxx, args, shard, part }) => ({
+      name,
+      cc,
+      cxx,
+      args: args.join(' '),
+      shard,
+      part,
+    })),
   );
 
-/** The web legs of the scope as the web job's matrix wants them. */
-export const webMatrixJson = (scope: CiScope, legs: readonly WebLeg[]): string =>
-  JSON.stringify(scope.web.runs ? legs : []);
+export const macosJson = (legs: readonly MacosLeg[]): string =>
+  JSON.stringify(legs.map(({ name, part, args }) => ({ macos: name, part, args })));
+
+/** The names of ci.yml's jobs. */
+export const legJob = (leg: { readonly name: string }): string => `bin/check (${leg.name})`;
+export const macosJob = (leg: MacosLeg): string => `macos (${leg.name})`;
+
+/**
+ * What a run by hand still has to run when a pull request's run on the same files has `jobs`. Never
+ * a clang-tidy leg, which reads every file here and the change's there; and web/'s legs all or none,
+ * as their verdict wants every part.
+ */
+export function without(m: Matrices, jobs: ReadonlySet<string>): Matrices {
+  return {
+    legs: m.legs.filter((l) => tidyLeg(l) !== undefined || !jobs.has(legJob(l))),
+    web: m.web.every((l) => jobs.has(legJob(l))) ? [] : m.web,
+    macos: m.macos.filter((l) => !jobs.has(macosJob(l))),
+  };
+}

@@ -646,7 +646,6 @@ std::vector<TaskInfo> TaskTable::list() const {
                                .description = e.description,
                                .pgid = e.job->pgid(),
                                .running = !ended,
-                               .log = e.job->log_path(),
                                .exit_code = ended ? e.job->result().exit_code : 0});
     }
     return out;

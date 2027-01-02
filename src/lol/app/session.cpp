@@ -257,6 +257,7 @@ Session::~Session() {
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
+        save_due();
         bool deleted = false;
         // Else the status says how its run ended, or that its end is not in lol.db.
         if (!unfinished_ && end_saved_) {
@@ -486,6 +487,7 @@ std::expected<void, Error> Session::open_config() {
         repo_root_ = wt->path;
     }
     typed_repo_ = typed_repo(store::scope_of(cwd_.string(), repo_root_.string())).string();
+    adopt_moved();
     auto scratch = config::scratch_dir(repo_root_.empty() ? cwd_ : repo_root_, env);
     if (!scratch) {
         return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));
@@ -613,18 +615,13 @@ std::expected<void, Error> Session::open_net() {
             if (session_id_ == 0) {
                 return;
             }
-            auto ok = store::usage::record(*db_,
-                                           store::UsageRow{.session_id = session_id_,
-                                                           .profile = r.profile,
-                                                           .provider = r.provider,
-                                                           .model = r.model,
-                                                           .tokens = tokens_of(r.usage),
-                                                           .cost_usd = r.cost_usd,
-                                                           .subagent = made_by_worker(r.agent)},
-                                           std::chrono::system_clock::now());
-            if (!ok) {
-                log::warn("usage record: {}", ok.error().message);
-            }
+            record_usage({.session_id = session_id_,
+                          .profile = r.profile,
+                          .provider = r.provider,
+                          .model = r.model,
+                          .tokens = tokens_of(r.usage),
+                          .cost_usd = r.cost_usd,
+                          .subagent = made_by_worker(r.agent)});
         },
         [this](const provider::Park& park) {
             // The log and the fan-out each cut the keys out of a gateway's words.

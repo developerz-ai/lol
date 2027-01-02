@@ -245,7 +245,9 @@ std::vector<std::string> gate_commands(std::string_view instructions) {
 
 asio::awaitable<std::expected<std::string, std::string>>
 PageReader::answer(std::string_view question, std::string_view page) {
-    const std::array vars{prompt::Var{"question", question}, prompt::Var{"page", page}};
+    constexpr std::size_t kRead = 200UZ * 1024; // about 50k tokens
+    const auto read = tools::utf8_prefix(page, kRead);
+    const std::array vars{prompt::Var{"question", question}, prompt::Var{"page", read}};
     auto text = prompt::render(template_, vars);
     if (!text) {
         co_return std::unexpected("prompts/web.md: " + text.error().message);
@@ -253,7 +255,7 @@ PageReader::answer(std::string_view question, std::string_view page) {
     provider::Request request;
     request.model = model_();
     request.messages.push_back(agent::user_message(std::move(*text)));
-    request.max_tokens = 4096;
+    request.reasoning = provider::Reasoning::low; // it finds and copies; the room is the answer's
     provider::NullSink sink;
     auto reply = co_await provider_.stream(request, sink);
     if (!reply) {
@@ -262,6 +264,12 @@ PageReader::answer(std::string_view question, std::string_view page) {
     auto answer = provider::text_of(*reply);
     if (answer.empty()) {
         co_return std::unexpected("the model returned no text");
+    }
+    if (read.size() < page.size()) {
+        answer += std::format("\n[only the first {} KB of {} KB were read: grep the saved file for "
+                              "what is missing]",
+                              read.size() / 1024,
+                              page.size() / 1024);
     }
     co_return answer;
 }

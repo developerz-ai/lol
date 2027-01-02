@@ -97,6 +97,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// A Browser::Spec::profile_dir below <scratch>/web that no other browser has: the agents of a
+// session look at pages side by side, and some providers give their calls the same ids.
+[[nodiscard]] std::filesystem::path fresh_profile(const std::filesystem::path& scratch);
+
 // Chrome or Chromium on PATH, then Playwright's download (what `npx playwright install chromium`
 // puts in ~/.cache/ms-playwright); empty when there is none.
 [[nodiscard]] std::filesystem::path find_browser();

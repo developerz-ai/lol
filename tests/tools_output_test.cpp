@@ -653,7 +653,7 @@ TEST_CASE("a key that ends on a line without its break yet is known in what is s
 }
 
 TEST_CASE("a line is cut in memory with the key that goes on in it from the lines around it",
-          "[tools][output][cut]") {
+          "[tools][output][cut][slow]") {
     // Failure first: a line over 4 KB was cut by itself, through a key that starts in a line above
     // or ends in one below. What stayed of that was one to nobody any more.
     const auto letters = [](std::size_t n, unsigned seed) {
@@ -941,7 +941,7 @@ TEST_CASE("a private key's header that is only named costs an output no failure"
 }
 
 TEST_CASE("whatever is shown of an output has no part of a key that goes over its lines",
-          "[tools][output][cut]") {
+          "[tools][output][cut][slow]") {
     // What a command's result, its reminder and its digest of failures show, scrubbed again as it
     // is stored and sent: wherever the key stands to the head, the 500 lines, a cut line and the
     // end, however it came in, and with a failure on its lines.

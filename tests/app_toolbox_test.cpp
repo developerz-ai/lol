@@ -488,14 +488,14 @@ TEST_CASE("toolbox: a write by any name outside the agent's files is refused", "
     std::string text;
     std::getline(in, text);
     CHECK(text == "old");
-    CHECK_FALSE(ownership.last_writer(other));
+    CHECK_FALSE(ownership.last_write(other));
 
     // Inside its own set it writes, and the audit can tell whose edit that was.
     const auto own = (root / "src/own/b.txt").string();
     const auto wrote = as("worker:src/own", "write_file", {{"path", own}, {"content", "x\n"}});
     INFO(wrote.content);
     CHECK_FALSE(wrote.is_error);
-    CHECK(ownership.last_writer(own) == "worker:src/own");
+    CHECK(test::must(ownership.last_write(own)).agent == "worker:src/own");
     // Main may not write into a claim either.
     CHECK(as("main", "write", {{"path", own}, {"content", "y\n"}}).is_error);
 }

@@ -501,3 +501,73 @@ TEST_CASE("e2e: lol -c on a model its provider lists no more goes on with the de
     REQUIRE_FALSE(requests.empty());
     CHECK_FALSE(requests.back().body.contains("claude-e2e-old"));
 }
+
+TEST_CASE("e2e: a project directory that was renamed keeps its sessions and typed lines", "[e2e]") {
+    const auto model = two_turns();
+    const auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first = world.run(repo->root(), {"-p", "OLDER-GOAL say hello"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    const auto renamed = repo->root().parent_path() / "renamed";
+    std::filesystem::rename(repo->root(), renamed);
+    const auto again = world.run(renamed, {"-c", "-p", "go on"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    INFO(model.misses_text());
+    CHECK(again->exit.code == 0);
+    CHECK(again->err.contains("was " + repo->root().string()));
+    const auto note = "The working directory was " + repo->root().string();
+    CHECK(std::ranges::any_of((*provider)->requests(), [&note](const HttpRequest& asked) {
+        return asked.body.contains(note) && asked.body.contains("OLDER-GOAL");
+    }));
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db").value();
+    const auto moved = lol::store::sessions::latest(db, renamed.string()).value();
+    REQUIRE(moved.size() == 1);
+    CHECK(moved.at(0).repo_root == renamed.string());
+    CHECK(lol::store::sessions::latest(db, repo->root().string()).value().empty());
+}
+
+TEST_CASE("e2e: the sessions of a directory that is gone are named, and come by their number",
+          "[e2e]") {
+    const auto model = two_turns();
+    const auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first = world.run(repo->root(), {"-p", "OLDER-GOAL say hello"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+    {
+        // As a lol before v1.21 left it: nothing says which directory that was.
+        auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db").value();
+        REQUIRE(db.exec("DELETE FROM kv WHERE key LIKE 'place:%'"));
+    }
+    const auto renamed = repo->root().parent_path() / "renamed";
+    std::filesystem::rename(repo->root(), renamed);
+
+    const auto none = world.run(renamed, {"-c", "-p", "go on"});
+    REQUIRE(none.has_value());
+    INFO(show(*none));
+    CHECK(none->exit.code == 2);
+    CHECK(none->err.contains("no session to resume here"));
+    CHECK(none->err.contains("OLDER-GOAL"));
+    CHECK(none->err.contains(repo->root().string()));
+    CHECK(none->err.contains("lol --resume=id:1"));
+
+    const auto named = world.run(renamed, {"--resume=id:1", "-p", "go on"});
+    REQUIRE(named.has_value());
+    INFO(show(*named));
+    INFO(model.misses_text());
+    CHECK(named->exit.code == 0);
+    CHECK((*provider)->requests().back().body.contains("OLDER-GOAL"));
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db").value();
+    CHECK(lol::store::sessions::latest(db, renamed.string()).value().size() == 1);
+}

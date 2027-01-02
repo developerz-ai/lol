@@ -246,6 +246,10 @@ public:
     // The sessions `/resume` offers here, newest first.
     [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();
 
+    // Where there is none: the last sessions of directories that are gone, one of which may be this
+    // one under an older name, each with what resumes it. Empty: none.
+    [[nodiscard]] std::string of_gone_dirs();
+
     // Between runs: an unfinished run waits for the user's next line, after a resume too.
     void pause();
     // Can another session be opened here? Not once a newer lol has migrated lol.db; this one goes
@@ -661,6 +665,8 @@ private:
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<store::Session, Error> choose_resumed();
+    // Takes over the sessions this directory had under the name it had before, and says so.
+    void adopt_moved();
     // `lol -c` from elsewhere in the repo goes on in the directory the session ran in, where its
     // history's relative paths point; when that is gone, main is told the directory changed.
     void follow_session_cwd(const store::Session& row);
@@ -706,6 +712,12 @@ private:
     void note_under_way(const provider::ToolCall& call);
     // That step is over, or the run is.
     void none_under_way();
+    // Keeps `row` for lol.db, and writes it at once unless saves fail already. Under db_mutex_.
+    void record_usage(store::UsageRow row);
+    // Writes `used_` and `title_`. Under db_mutex_.
+    store::Result<void> write_due();
+    // The same by themselves, not with a save.
+    void save_due();
     // What the user is told when saving begins to fail, and when it works again: hours of work that
     // would be lost with lol went on without a word. Under db_mutex_; to be said without it.
     [[nodiscard]] std::optional<std::string> saving_news(const store::Result<void>& saved,
@@ -716,6 +728,15 @@ private:
     // late on_exit never locks a dead mutex.
     std::mutex db_mutex_;
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
+
+    struct Used {
+        store::UsageRow row;
+        std::chrono::system_clock::time_point at;
+    };
+
+    // What lol.db has not taken yet, for the next save; under db_mutex_.
+    std::vector<Used> used_;
+    std::string title_;
     // Lines not stored yet. A lock of its own, held for no call: the REPL's thread never waits for
     // lol.db to take a line. Taken after db_mutex_.
     std::mutex typed_mutex_;

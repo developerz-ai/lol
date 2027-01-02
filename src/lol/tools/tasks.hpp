@@ -139,10 +139,6 @@ public:
 
     [[nodiscard]] pid_t pgid() const noexcept { return pgid_; }
 
-    [[nodiscard]] const std::filesystem::path& log_path() const noexcept {
-        return output_.spill_path();
-    }
-
     [[nodiscard]] const Strand& strand() const noexcept { return strand_; }
 
 private:
@@ -188,7 +184,6 @@ struct TaskInfo {
     std::string description{};
     pid_t pgid = 0;
     bool running = true;
-    std::filesystem::path log{};
     int exit_code = 0; // once it has ended
 };
 

@@ -52,7 +52,6 @@ public:
     // Each bill of the router's, as --max-cost counts it: also of a reply that was cut off,
     // stopped, or asked for again. Any thread.
     void on_usage(const provider::UsageRecord& record);
-    [[nodiscard]] double spent_above() const;
 
 private:
     struct Refusal {

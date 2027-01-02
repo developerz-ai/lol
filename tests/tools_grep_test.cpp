@@ -14,7 +14,9 @@
 #include <array>
 #include <cstdlib>
 #include <format>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using lol::test::put;
@@ -69,6 +71,26 @@ TEST_CASE("regex guard refuses nested quantifiers and allows the rest", "[tools]
                              "(a*){1}"}) {
         INFO(good);
         CHECK(search::check_regex(good).has_value());
+    }
+}
+
+TEST_CASE("regex: an escaped quote loses its backslash, and nothing else does", "[tools][grep]") {
+    CHECK(search::with_quotes_as_text(R"(\'a\`)") == "'a`");
+    CHECK(search::with_quotes_as_text(R"([\'"]\b\\'\\\')") == R"(['"]\b\\'\\')");
+    for (const std::string_view same : {R"(\Q\'\E)", R"(\\`)", "a'b", "\\", ""}) {
+        CHECK(search::with_quotes_as_text(same) == same);
+    }
+}
+
+TEST_CASE("regex: a carriage return is known by each of its names", "[tools][grep]") {
+    for (const std::string_view named :
+         {"\r", R"(;\r?\n)", R"([\r\n]+)", R"(\R)", R"(\x0D)", R"(\x{d})", R"(\x{0D})", R"(\cM)"}) {
+        CAPTURE(named);
+        CHECK(search::names_cr(named));
+    }
+    for (const std::string_view other : {R"(\n)", R"(\\r)", R"(\s+$)", "r", R"(\x0a)", ""}) {
+        CAPTURE(other);
+        CHECK_FALSE(search::names_cr(other));
     }
 }
 
@@ -469,6 +491,125 @@ TEST_CASE("grep: a prefix one alternative names is entered beside one that cover
         INFO(with_rg << ": " << r.content);
         CHECK(r.content.find("dist/out.cpp\n1:needle") != std::string::npos);
         CHECK(r.content.find("src/a.hpp\n1:needle") != std::string::npos);
+    });
+}
+
+TEST_CASE("grep: a directory in brackets is searched by its name, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "app/[slug]/page.tsx", "needle\n");
+    (void)put(h.dir, "app/s/page.tsx", "needle\n");
+    (void)put(h.dir, "app/[id].tsx", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        const auto found = [&](const char* glob) {
+            return h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}}).content;
+        };
+        INFO(with_rg);
+        CHECK(found("app/[slug]/page.tsx") == "app/[slug]/page.tsx\n1:needle");
+        CHECK(found("app/[slug]/**") == "app/[slug]/page.tsx\n1:needle");
+        CHECK(found("[id].tsx") == "app/[id].tsx\n1:needle");
+        CHECK(found("!app/[slug]/**") == "app/[id].tsx\n1:needle\n\napp/s/page.tsx\n1:needle");
+    });
+}
+
+TEST_CASE("grep: a glob that excludes a directory excludes what is below it, by either engine",
+          "[tools][grep]") {
+    // Without rg `!test*` left out the files of that name alone, and `!src/*` what stood in src
+    // itself.
+    ToolHarness h;
+    for (const auto* name :
+         {"tests/deep/a.c", "src/b/c.c", "src/d.c", ".cfg/e.c", "out/f.c", "lib/out", "g.c"}) {
+        (void)put(h.dir, name, "needle\n");
+    }
+    with_each_engine([&](bool with_rg) {
+        const auto files = [&](const char* glob) {
+            const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}});
+            std::string out;
+            for (const auto each : std::views::split(r.content, std::string_view("\n\n"))) {
+                const std::string_view file(each);
+                out += std::format("{}{}", out.empty() ? "" : " ", file.substr(0, file.find('\n')));
+            }
+            return out;
+        };
+        INFO(with_rg);
+        CHECK(files("!test*") == ".cfg/e.c g.c lib/out out/f.c src/b/c.c src/d.c");
+        CHECK(files("!src/*") == ".cfg/e.c g.c lib/out out/f.c tests/deep/a.c");
+        CHECK(files("!.*") == "g.c lib/out out/f.c src/b/c.c src/d.c tests/deep/a.c");
+        CHECK(files("!**/deep") == ".cfg/e.c g.c lib/out out/f.c src/b/c.c src/d.c");
+        CHECK(files("!{o*,*b}/") == ".cfg/e.c g.c src/d.c tests/deep/a.c"); // no file of that name
+    });
+}
+
+TEST_CASE("grep: a repository in the tree goes by its own ignore files, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "*.gen.c\n");
+    (void)put(h.dir, "a.gen.c", "needle\n");
+    (void)put(h.dir, "top/b.c", "needle\n");
+    (void)put(h.dir, "sub/b.gen.c", "needle\n");
+    (void)put(h.dir, "sub/out.c", "needle\n");
+    (void)put(h.dir, "sub/.gitignore", "out.c\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q sub"}}).is_error);
+    const auto search = [&](std::string_view want) {
+        with_each_engine([&](bool with_rg) {
+            const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
+            INFO(with_rg << ": " << r.content);
+            CHECK(r.content == want);
+        });
+    };
+    search("sub/b.gen.c\n1:needle\n\ntop/b.c\n1:needle"); // around it, no repository
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    search("sub/b.gen.c\n1:needle\n\ntop/b.c\n1:needle");
+    h.cwd = h.dir / "sub";
+    search("b.gen.c\n1:needle");
+}
+
+TEST_CASE("grep: a brace in an ignore file is a brace, by either engine", "[tools][grep]") {
+    // To rg it is a group: `*.{c,h}` hid both, and git hides neither.
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "*.{c,h}\n");
+    (void)put(h.dir, "a.c", "needle\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}}).content == "a.c\n1:needle");
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "**/*.{c}"}}).content ==
+              "a.c\n1:needle");
+    });
+}
+
+TEST_CASE("grep: a tracked file that an ignore rule hides is named when nothing matches",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "conf/\n*.lock\n");
+    (void)put(h.dir, "conf/app.yml", "needle: 1\n");
+    (void)put(h.dir, "conf/other.yml", "hay\n");
+    (void)put(h.dir, "conf/local.yml", "needle: 2\n"); // not tracked: hidden for a reason
+    (void)put(h.dir, "src/a.c", "hay\n");
+    REQUIRE_FALSE(
+        h.call(bash_tool(), {{"command", "git init -q && git add -f conf/app.yml conf/other.yml"}})
+            .is_error);
+    with_each_engine([&](bool with_rg) {
+        const auto grep = [&](boost::json::object args) {
+            args["pattern"] = "needle";
+            return h.call(grep_tool(), std::move(args)).content;
+        };
+        INFO(with_rg);
+        CHECK(grep({}) == "no matches\n[not searched, .gitignore hides it though git tracks it: "
+                          "conf/app.yml; name it as the path]");
+        CHECK(grep({{"glob", "*.c"}}) == "no matches");
+        CHECK(grep({{"path", "conf/app.yml"}}) == "conf/app.yml\n1:needle: 1");
+    });
+}
+
+TEST_CASE("grep: an escaped quote is the quote, by either engine", "[tools][grep]") {
+    // Boost reads \' and \` as the end and the start of the text.
+    ToolHarness h;
+    (void)put(h.dir, "a.js", "const a = 'x';\nconst b = `y`;\nz\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        CHECK(h.call(grep_tool(), {{"pattern", R"(\'x\')"}}).content == "a.js\n1:const a = 'x';");
+        CHECK(h.call(grep_tool(), {{"pattern", R"(\`.\`)"}}).content == "a.js\n2:const b = `y`;");
     });
 }
 

@@ -191,7 +191,12 @@ TEST_CASE("host defaults", "[provider][quirks]") {
     CHECK(openai.developer_role);
     CHECK(openai.prompt_cache_key);
 
+    // Only there is it documented that a request without a reply keeps the cache.
+    CHECK(quirks_for_host("api.anthropic.com").keep_warm);
+    CHECK_FALSE(generic.keep_warm);
+
     const auto openrouter = quirks_for_host("openrouter.ai");
+    CHECK_FALSE(openrouter.keep_warm);
     CHECK(openrouter.thinking == ThinkingFormat::openrouter);
     CHECK(openrouter.require_parameters);
     CHECK(openrouter.cache_marks);
@@ -251,6 +256,20 @@ TEST_CASE("behind a gateway the quirks are those of the vendor that serves the m
     CHECK(q.reasoning_on_every_turn == c.every_turn);
     CHECK(q.cache_marks == c.marks);
     CHECK(q.thinking == ThinkingFormat::openai); // the one spelling every relay knows
+}
+
+TEST_CASE("a GLM that always thinks is told its least level for off, on any host",
+          "[provider][quirks]") {
+    for (const auto* host : {"api.z.ai", "openrouter.ai", "router.example.com"}) {
+        CAPTURE(host);
+        for (const auto* model : {"glm-5.4", "z-ai/GLM-5.3-Flash"}) {
+            CAPTURE(model);
+            const auto q = quirks_for_model(quirks_for_host(host), host, model);
+            CHECK_FALSE(q.thinking_off);
+            CHECK_FALSE(q.effort_none);
+        }
+        CHECK(quirks_for_model(quirks_for_host(host), host, "glm-5.2").thinking_off);
+    }
 }
 
 TEST_CASE("a host of one vendor, OpenRouter and a local server keep their own quirks",

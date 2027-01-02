@@ -79,6 +79,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     }
     const auto base = args.contains("path") ? ctx.resolve(args.at("path").as_string()) : ctx.cwd;
     const auto pattern = meant_glob(args.at("pattern").as_string(), base, ctx.cwd);
+    const auto shown = shown_glob(args.at("pattern").as_string(), pattern);
     if (search::in_lol_state(base)) {
         co_return fail(search::lol_state_refused(search::display_path(base, ctx.cwd)));
     }
@@ -92,7 +93,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
             near ? std::format("; did you mean path \"{}\"?", search::display_path(*near, ctx.cwd))
                  : std::string()));
     }
-    auto alternatives = search::expand_braces(pattern);
+    auto alternatives = search::expand_glob(pattern);
     if (!alternatives) {
         co_return fail(alternatives.error());
     }
@@ -191,6 +192,20 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     }
     const auto total = newest.seen();
     const auto found = newest.take();
+    for (auto& job : jobs) {
+        if (!found.empty() || ignored.count > 0) {
+            break;
+        }
+        auto hidden = co_await gitq::tracked_ignored(job.options.root, ctx);
+        if (!hidden) {
+            co_return fail(hidden.error());
+        }
+        for (const auto& rel : *hidden) {
+            if (job.options.keep(rel)) {
+                ignored.add(search::display_path(job.options.root / rel, ctx.cwd));
+            }
+        }
+    }
     std::string out;
     std::string first_quoted;
     for (const auto& f : found) {
@@ -203,9 +218,9 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         out += '\n';
     }
     if (found.empty()) {
-        out = std::format("no files match {}\n", pattern);
+        out = std::format("no files match {}\n", shown);
         if (pattern.find('/') == std::string::npos) { // `*.ts` looks in this directory only
-            out += std::format("[in subdirectories too: glob {{pattern: \"**/{}\"}}]\n", pattern);
+            out += std::format("[in subdirectories too: glob {{pattern: \"**/{}\"}}]\n", shown);
         }
         if (ignored.count > 0) { // "no files" alone reads as "there is none"
             for (auto& name : ignored.names) {
@@ -217,7 +232,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         out += std::format("{} more; narrow the pattern (a directory prefix, an extension) or "
                            "search inside one: glob {{pattern: \"{}\", path: \"<dir>\"}}\n",
                            total - found.size(),
-                           pattern);
+                           shown);
     }
     if (!first_quoted.empty()) {
         out += search::quoted_note(first_quoted) + "\n";

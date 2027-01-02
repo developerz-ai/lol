@@ -1034,6 +1034,7 @@ asio::awaitable<agent::RunResult> Session::drive(Running& now,
     agent::EvidenceCollector evidence(
         *shell_, cwd_, [&tools, &now] { return evidence_start(tools, now.started); });
     evidence.use_ledger(&facts_->ledger()); // the judge asks about the run's own PRs
+    evidence.nobody_answers(asker_ == nullptr);
     const double spent_before = ledger_->totals().cost_usd.value_or(0.0);
     agent::Judging judging{
         .judge = *judge_,

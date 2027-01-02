@@ -133,8 +133,6 @@ public:
     [[nodiscard]] std::set<std::string> trees() const;
 
     [[nodiscard]] PlanProgress plan() const;
-    // The directory of this run's plan, once it landed.
-    [[nodiscard]] std::optional<std::filesystem::path> landed_plan() const;
     // Shell commands that ended since the program started: git may know more after each.
     [[nodiscard]] std::size_t commands() const;
 

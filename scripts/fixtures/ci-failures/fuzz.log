@@ -1,0 +1,10 @@
+2027-01-01T04:00:58.0000000Z ##[group]Run ci/fuzz.sh --seconds 300 --shard "$SHARD"
+2027-01-01T04:00:58.0000000Z ##[endgroup]
+2027-01-01T04:00:58.0000000Z fuzz: globs crashed: build/fuzz/crashes/globs-timeout-a0e351ee · artifact fuzz-crashes-3 · replay: ci/fuzz.sh --replay 41
+2027-01-01T04:00:58.0000000Z ==111723== ERROR: libFuzzer: timeout after 25 seconds
+2027-01-01T04:00:58.0000000Z     #0 0x6001a778fae5 in __sanitizer_print_stack_trace (/home/runner/work/lol/lol/build/fuzz/lol_fuzz_globs+0x10bae5)
+2027-01-01T04:00:58.0000000Z     #1 0x6001a76cf5fb in fuzzer::Fuzzer::AlarmCallback() (/home/runner/work/lol/lol/build/fuzz/lol_fuzz_globs+0x4b5fb)
+2027-01-01T04:00:58.0000000Z     #2 0x6001a77c57c7 in lol::text::glob_match(std::string_view, std::string_view) /home/runner/work/lol/lol/src/lol/text/glob.cpp:88:21
+2027-01-01T04:00:58.0000000Z     #3 0x6001a77c57c7 in LLVMFuzzerTestOneInput /home/runner/work/lol/lol/tests/fuzz/globs.cpp:24:9
+2027-01-01T04:00:58.0000000Z SUMMARY: libFuzzer: timeout
+2027-01-01T04:00:58.0000000Z ##[error]Process completed with exit code 1.

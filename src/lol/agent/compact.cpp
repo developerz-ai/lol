@@ -321,9 +321,7 @@ std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
     case CompactPolicy::Mode::automatic:
         break;
     }
-    const auto at = window > kBigWindow
-                        ? static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio)
-                        : full;
+    const auto at = std::min(kAutoCompactTokens, full);
     return dear_from > 0 ? std::min(at, dear_from * (100 - kBeforeDearPercent) / 100) : at;
 }
 

@@ -595,7 +595,7 @@ TEST_CASE("guards: secrets in added lines are found with file:line and no value"
     CHECK(hits[0].file == "src/config.py");
     CHECK(hits[0].line == 2);
     CHECK(hits[0].kind == row.kind);
-    const auto v = check_commit_diff(diff_adding("src/config.py", row.line));
+    const auto v = secrets_verdict(hits);
     REQUIRE_FALSE(allowed(v));
     CHECK(message(v).find("src/config.py:2") != std::string::npos);
     CHECK(message(v).find(".gitignore") != std::string::npos);
@@ -611,7 +611,6 @@ TEST_CASE("guards: a key right behind an escaped line break is a key", "[guards]
     const auto hits = scan_diff(diff_adding("notes.json", line));
     REQUIRE(hits.size() == 1);
     CHECK(hits.front().kind == "GitHub token");
-    CHECK_FALSE(allowed(check_commit_diff(diff_adding("notes.json", line))));
 }
 
 TEST_CASE("guards: key-looking text that is not a key passes", "[guards]") {
@@ -629,7 +628,6 @@ TEST_CASE("guards: key-looking text that is not a key passes", "[guards]") {
                  std::string("const kBegin = \"-----BEGIN RSA ") + "PRIVATE KEY-----\";");
     INFO(line);
     CHECK(scan_diff(diff_adding("README.md", line)).empty());
-    CHECK(allowed(check_commit_diff(diff_adding("README.md", line))));
 }
 
 TEST_CASE("guards: removed secrets and context lines are not hits", "[guards]") {
@@ -1526,7 +1524,6 @@ TEST_CASE("guards: a staged .env under a directory with a space is found", "[gua
     const auto hits = scan_diff(diff);
     REQUIRE(hits.size() == 1);
     CHECK(hits.front().file == "my app/.env");
-    CHECK_FALSE(allowed(check_commit_diff(diff)));
 }
 
 // ---- public text: GitHub writes and commit messages ---------------------------------------------

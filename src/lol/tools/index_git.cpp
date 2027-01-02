@@ -330,6 +330,27 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
     co_return std::shared_ptr<const search::Tracked>(answer, &answer->tracked);
 }
 
+asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+tracked_ignored(std::filesystem::path root, const Ctx& ctx) {
+    std::vector<std::string> out;
+    if (search::enclosing_repo(root).empty()) {
+        co_return out;
+    }
+    std::vector<std::string> args{"ls-files", "-z", "--cached", "--ignored", "--exclude-standard"};
+    auto listed = co_await git(std::move(args), root, ctx);
+    if (!listed) {
+        co_return std::unexpected(std::move(listed.error()));
+    }
+    fields(listed->value_or(std::string()), [&](std::string_view path) {
+        std::error_code ec;
+        if (std::filesystem::exists(root / path, ec) && !search::in_lol_state(root / path)) {
+            out.emplace_back(path);
+        }
+    });
+    sort_unique(out); // a path in conflict is listed once a side
+    co_return out;
+}
+
 std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {
     // "<mode> <oid> <stage>\t<path>"; gitlinks (160000) are left out: no blob to read. A path in
     // conflict (stages 1-3, any of which may be missing) is listed once without an oid: what it
@@ -418,6 +439,21 @@ repo_files(std::filesystem::path repo_root, const Ctx& ctx) {
     }
     co_return std::optional<RepoFiles>(
         RepoFiles{.indexed = parse_ls_files_stage(*indexed), .changes = parse_status(*changes)});
+}
+
+asio::awaitable<std::expected<std::optional<std::string>, std::string>>
+working_files(std::filesystem::path root, std::string below, std::string skip, const Ctx& ctx) {
+    std::vector<std::string> args{"ls-files",
+                                  "-z",
+                                  "--cached",
+                                  "--others",
+                                  "--exclude-standard",
+                                  "--",
+                                  ":(top,literal)" + below};
+    if (!skip.empty()) {
+        args.push_back(":(top,literal,exclude)" + skip);
+    }
+    co_return co_await git(std::move(args), root, ctx);
 }
 
 asio::awaitable<std::expected<std::optional<std::filesystem::path>, std::string>>

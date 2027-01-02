@@ -133,21 +133,6 @@ private:
     bool failed_ = false;
 };
 
-// Forwards every event to two sinks: the caller's (UI) and the assembler.
-class TeeSink final : public EventSink {
-public:
-    TeeSink(EventSink& first, EventSink& second) : first_(first), second_(second) {}
-
-    void on_event(const StreamEvent& event) override {
-        first_.on_event(event);
-        second_.on_event(event);
-    }
-
-private:
-    EventSink& first_;
-    EventSink& second_;
-};
-
 // Forwards every event, and calls `began` once, before the first one that is_output().
 class FirstOutput final : public EventSink {
 public:

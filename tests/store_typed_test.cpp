@@ -111,3 +111,17 @@ TEST_CASE("typed: only as many lines, and as much text, as the prompt takes", "[
     }
     CHECK(typed::lines(db, "/r").value().size() == 4);
 }
+
+TEST_CASE("typed: the lines of one session, as far as they have room", "[store]") {
+    const TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    const auto mine = session_in(db, "/r");
+    const auto other = session_in(db, "/r");
+    for (const auto* line : {"one", "two", "three"}) {
+        REQUIRE(typed::add(db, mine, "/r", line));
+        REQUIRE(typed::add(db, other, "/r", "not mine"));
+    }
+    CHECK(typed::of_session(db, mine, 100).value() == V{"one", "two", "three"});
+    CHECK(typed::of_session(db, mine, 7).value() == V{"one", "two"});
+    CHECK(typed::of_session(db, 99, 100).value().empty());
+}

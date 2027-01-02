@@ -254,6 +254,24 @@ write_atomic(const std::filesystem::path& p,
 [[nodiscard]] std::expected<void, std::string> write_private(const std::filesystem::path& p,
                                                              std::string_view content);
 
+// `id` as a part of a file's name that still tells whose it is: what is none of [A-Za-z0-9_-]
+// becomes `_` (`functions.grep:0` → `functions_grep_0`), and a long one is cut. Two ids may come to
+// the same.
+[[nodiscard]] std::string readable_stem(std::string_view id);
+
+// A new private file `<root>/<rel_dir>/<stem>-<n><extension>` (n = the first free number from 1)
+// holding `content`. Every component of `rel_dir` is created or opened without following symlinks
+// (a symlinked one is an error naming it), and the file is created exclusively with mode 0600
+// relative to that directory, so nothing outside `root` can be written and no earlier file is
+// replaced: agents and sessions share the directory, and some providers number the calls of each
+// reply anew. Returns the file's path.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+create_private_unique(const std::filesystem::path& root,
+                      const std::filesystem::path& rel_dir,
+                      std::string_view stem,
+                      std::string_view content,
+                      std::string_view extension = ".txt");
+
 // [begin, end) of the source replaced by `with`. Splices are sorted and never overlap.
 struct Splice {
     std::uint64_t begin = 0;

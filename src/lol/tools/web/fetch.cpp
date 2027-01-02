@@ -15,6 +15,7 @@
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/host.hpp"
 #include "lol/tools/web/html.hpp"
+#include "lol/tools/web/look.hpp"
 #include "lol/tools/web/summarizer.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -796,8 +797,7 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     const auto& limits = state->limits();
     auto chrome = std::make_shared<Chrome>(
         limits.browser,
-        ctx.scratch_dir / "web" /
-            std::format("chrome-{:016x}", hash_bytes(ctx.call_id + ctx.session_id)),
+        fresh_profile(ctx.scratch_dir),
         SpawnHooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
         ctx.services.secret_env,
         ctx.services.known());

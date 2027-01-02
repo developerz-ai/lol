@@ -262,10 +262,13 @@ private:
         return any;
     }
 
+    [[nodiscard]] bool thinks() const {
+        return request_.reasoning != Reasoning::off || !q_.thinking_off;
+    }
+
     // Only the thinking object says "off" (add_reasoning); elsewhere the model may think.
     [[nodiscard]] bool thinking_off() const {
-        return q_.thinking == ThinkingFormat::thinking_object &&
-               request_.reasoning == Reasoning::off;
+        return q_.thinking == ThinkingFormat::thinking_object && !thinks();
     }
 
     // Chat has no image in a tool message: images tools returned follow as one user turn, after
@@ -404,8 +407,11 @@ private:
             }
             break;
         case ThinkingFormat::qwen:
-            if (request_.reasoning != Reasoning::off || request_.reasons) {
-                out_.member("enable_thinking", request_.reasoning != Reasoning::off);
+            if (thinks() || request_.reasons) {
+                out_.member("enable_thinking", thinks());
+            }
+            if (thinks() && !request_.efforts.empty() && !level.empty()) {
+                out_.member("reasoning_effort", level); // unsaid, a Qwen takes high or xhigh
             }
             break;
         case ThinkingFormat::none:

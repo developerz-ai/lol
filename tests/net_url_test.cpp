@@ -71,47 +71,6 @@ TEST_CASE("url: splits scheme, host, port and target", "[net][url]") {
     CHECK(upper->target == "/X");            // paths stay case-sensitive
 }
 
-TEST_CASE("url: join_url handles base paths and /v1", "[net][url]") {
-    struct Case {
-        Case(std::string_view b, std::string_view p, std::string_view w)
-            : base(b), path(p), want(w) {}
-
-        std::string_view base;
-        std::string_view path;
-        std::string_view want;
-    };
-
-    for (const auto& c : {
-             Case{"https://api.x.com/v1",
-                  "/chat/completions",
-                  "https://api.x.com/v1/chat/completions"},
-             Case{"https://api.x.com/v1/",
-                  "/chat/completions",
-                  "https://api.x.com/v1/chat/completions"},
-             Case{"https://api.x.com", "/v1/messages", "https://api.x.com/v1/messages"},
-             Case{"https://api.x.com/", "/v1/messages", "https://api.x.com/v1/messages"},
-             Case{"https://api.x.com/v1", "/v1/messages", "https://api.x.com/v1/messages"},
-             Case{"https://r.x.com/api/v1", "/models", "https://r.x.com/api/v1/models"},
-             Case{"https://h/x?api-version=1", "/m?a=b", "https://h/x/m?api-version=1&a=b"},
-             Case{"http://localhost:8000/v1#f", "/responses", "http://localhost:8000/v1/responses"},
-             Case{"https://api.x.com/v10", "/v1/m", "https://api.x.com/v10/v1/m"},
-         }) {
-        INFO(c.base << " + " << c.path);
-        auto joined = lol::net::join_url(c.base, c.path);
-        REQUIRE(joined.has_value());
-        CHECK(*joined == c.want);
-    }
-    CHECK_FALSE(lol::net::join_url("https://h", "relative").has_value());
-    CHECK_FALSE(lol::net::join_url("ftp://h", "/x").has_value());
-    CHECK_FALSE(lol::net::join_url("::", "/x").has_value());
-    for (const std::string_view bad : {"/%", "/m?q=%", "/a%zz", "/m#frag"}) {
-        INFO(bad);
-        auto joined = lol::net::join_url("https://h/v1", bad); // an error, never a throw
-        REQUIRE_FALSE(joined.has_value());
-        CHECK(joined.error().code == Code::bad_url);
-    }
-}
-
 TEST_CASE("url: resolve_url follows Location semantics", "[net][url]") {
     struct Case {
         Case(std::string_view b, std::string_view r, std::string_view w)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/tools/fs.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -30,16 +32,7 @@ struct ContainedError {
 [[nodiscard]] std::expected<FileHead, ContainedError> read_head_inside(
     const std::filesystem::path& root, const std::filesystem::path& rel, std::size_t limit);
 
-// A new private file `<root>/<rel_dir>/<stem>-<n>.txt` (n = the first free number from 1) holding
-// `text`. Every component of `rel_dir` is created or opened without following symlinks (a
-// symlinked one is an error naming it), and the file is created exclusively with mode 0600
-// relative to that directory, so nothing outside `root` can be written and no earlier file is
-// replaced. Returns the file's path.
-[[nodiscard]] std::expected<std::filesystem::path, std::string>
-create_private_unique(const std::filesystem::path& root,
-                      const std::filesystem::path& rel_dir,
-                      std::string_view stem,
-                      std::string_view text);
+using tools::create_private_unique;
 
 // `s` without the leading and trailing characters that are in `chars`.
 [[nodiscard]] std::string_view trim_chars(std::string_view s, std::string_view chars);

@@ -264,12 +264,19 @@ bool tells_of_a_stop(std::string_view reminder) {
            (line.contains(" exited=143 (") || line.contains(" exited=130 ("));
 }
 
+// How long Claude's marks last unless they are asked to last an hour.
+constexpr std::chrono::minutes kShortCache{5};
+
 // How long a subagent waits for a quota: main waits for it meanwhile.
 constexpr std::chrono::hours kLongestPark{1};
 
 constexpr std::string_view kNoImages =
     "[image left out: this model cannot see images. Pick one that can (/model), or read it with "
     "a tool that describes it.]";
+
+constexpr std::string_view kTooManyBytes =
+    "[image left out: the request had grown larger than the provider takes. To see it, look at it "
+    "again, a large one smaller (crop, scale).]";
 
 provider::ToolResult error_result(const std::string& call_id, std::string text) {
     return provider::ToolResult{call_id, std::move(text), true};
@@ -590,7 +597,16 @@ Agent::wait_for_news(Hold hold,
         }
         alarm_->timer.expires_at(look_at);
         const auto from = now();
-        (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        if (hold == Hold::merged && agents == 0) { // mostly green, and then the run is over
+            (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        } else {
+            // The alarm first, and no coroutine of its own: one that starts later misses a ring.
+            (void)co_await asio::experimental::make_parallel_group(
+                alarm_->timer.async_wait(asio::deferred),
+                asio::co_spawn(strand_, keep_warm(), asio::deferred))
+                .async_wait(asio::experimental::wait_for_one(),
+                            asio::as_tuple(asio::use_awaitable));
+        }
         if (agents == 0) { // an agent at work is the run at work
             held_ += now() - from;
         }
@@ -633,6 +649,48 @@ bool Agent::cache_cold() const {
     }
     const auto age = wall_now(services_) - *sent_at_;
     return age < age.zero() || age > cache_life(history_); // before: a clock that was set back
+}
+
+asio::awaitable<void> Agent::keep_warm() {
+    asio::steady_timer timer(strand_);
+    bool warm = context_tokens() >= kWarmFrom;
+    while (warm && warmed_ < kWarmPerWait && warmed_in_all_ < kWarmInAll && !cache_cold() &&
+           cache_life(history_) <= kShortCache) {
+        timer.expires_after(
+            spec_.warm_every -
+            std::chrono::duration_cast<std::chrono::milliseconds>(wall_now(services_) - *sent_at_));
+        co_await timer.async_wait(asio::use_awaitable);
+        // Gone by now (the machine was asleep), it would be written anew for nobody.
+        warm = !cache_cold() && co_await warm_once();
+    }
+    timer.expires_at(asio::steady_timer::time_point::max());
+    co_await timer.async_wait(asio::use_awaitable);
+}
+
+asio::awaitable<bool> Agent::warm_once() {
+    auto req = request_shape();
+    req.keep_warm = true;
+    req.wait_out_outages = false;
+    req.messages = history_; // as it was sent: without the reply, and what came after it
+    bool reply = false;
+    while (!req.messages.empty() && !reply) {
+        reply = req.messages.back().role == provider::Role::assistant;
+        req.messages.pop_back();
+    }
+    const auto from = wall_now(services_);
+    try {
+        provider::NullSink sink;
+        const auto read = co_await services_.model.stream(req, sink);
+        if (!read || read->usage.cache_read == 0) {
+            co_return false;
+        }
+    } catch (const std::exception&) { // an Esc, or what was waited for is there
+        co_return false;
+    }
+    sent_at_ = from;
+    ++warmed_;
+    ++warmed_in_all_;
+    co_return true;
 }
 
 std::int64_t Agent::wanted_reply() const {
@@ -1759,6 +1817,7 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     ForwardSink sink(services_, spec_.name);
     const auto sig = signal();
     unsent_.clear();
+    warmed_ = 0;
     // This call tries the agent's model, then the rest of its list, in order: the next one
     // stands in for this call only (docs/idea/04 § Dynamic).
     std::vector<std::string> models;
@@ -1857,10 +1916,27 @@ asio::awaitable<bool> Agent::go_on_after_cut(const provider::Error& error) {
 }
 
 asio::awaitable<std::optional<TurnEnd>> Agent::after_error(const provider::Error& error) {
-    const bool overflow = provider::is_context_overflow(error); // the pictures are not to blame
+    const bool too_large = provider::over_size(error) && !names_an_image(error);
+    // The pictures are not to blame.
+    const bool overflow = provider::is_context_overflow(error) || too_large;
     const bool refused = provider::refuses_content(error);
     broken_since_ = error.broken_since;
     const auto was = history_;
+    if (too_large) {
+        // Half of it at once: what the vendor has cached is written anew from the first of them on,
+        // and that should not come back with every picture.
+        const auto dropped = drop_oldest_images(history_, error.request_bytes / 2, kTooManyBytes);
+        if (dropped > 0) {
+            forget_gone(was);
+            services_.observer.on_notice(
+                std::format("{}: {}; going on without the {} oldest picture{}",
+                            spec_.name,
+                            provider::describe(error),
+                            dropped,
+                            dropped == 1 ? "" : "s"));
+            co_return std::nullopt;
+        }
+    }
     if ((refused || error.only_this) && !std::exchange(content_left_out_, true) &&
         leave_out_last_output(history_, provider::describe(error))) {
         forget_gone(was);
@@ -2116,7 +2192,21 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
         std::vector<Ran> ran;
         dead_in_step_ = 0;
         co_await hold_looks(flat);
-        auto outcomes = co_await run_calls(ptrs, batch_of, ran);
+        std::vector<CallOutcome> outcomes;
+        if (std::ranges::contains(flat, "ask", &provider::ToolCall::name)) {
+            outcomes = co_await run_calls(ptrs, batch_of, ran); // the user may be away for hours
+        } else {
+            auto awaited =
+                co_await asio::experimental::make_parallel_group(
+                    asio::co_spawn(strand_, run_calls(ptrs, batch_of, ran), asio::deferred),
+                    asio::co_spawn(strand_, keep_warm(), asio::deferred))
+                    .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+            auto& [order, failed, done, stopped] = awaited;
+            if (failed) {
+                std::rethrow_exception(failed);
+            }
+            outcomes = std::move(done);
+        }
         const auto tried =
             flat.size() - static_cast<std::size_t>(std::ranges::count(ran, Ran::skipped));
         dead_steps_ = dead_in_step_ < tried ? 0 : dead_steps_ + (cut_at_ > 0 ? 2 : 1);

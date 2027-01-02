@@ -49,6 +49,9 @@ struct Request {
     // Whoever spawned the agent chose `reasoning` (`task {thinking}`), off included: no default
     // by tier and role replaces it.
     bool reasoning_chosen = false;
+    // The levels the model list says this model takes; empty: it does not say. The router sets it
+    // per target.
+    std::vector<Reasoning> efforts{};
     // lol chose the model, the user did not name it: only hosts that do not keep what is sent.
     // OpenRouter can be asked for that; no other gateway lol knows can.
     bool deny_data_collection = false;
@@ -82,6 +85,9 @@ struct Request {
     // The agent waited past 5 minutes between two calls once: cache marks last an hour (2x a write,
     // against rewriting all after each gap). The router sets it.
     bool cache_hour = false;
+    // The agent waits, and asks for nothing: what its last request cached, which this one repeats,
+    // is read again and so stays for another five minutes. Router::stream.
+    bool keep_warm = false;
     // How many times as long as usual its server may hold the line and send nothing but keep-alives
     // (Error::silent). The router sets it per target.
     int patience = 1;

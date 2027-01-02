@@ -2,7 +2,7 @@
 
 #include "lol/config/scrub.hpp"
 #include "lol/os/places.hpp"
-#include "lol/tools/fs.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/web/host.hpp"
@@ -35,6 +35,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <ranges>
 #include <system_error>
 #include <unordered_map>
@@ -851,6 +852,11 @@ std::string no_browser(std::string_view why, std::string_view fix, bool rooted) 
         os::kBrowserNeedsRoot ? "without root, " : "or ");
 }
 
+std::filesystem::path fresh_profile(const std::filesystem::path& scratch) {
+    std::random_device bits;
+    return scratch / "web" / std::format("chrome-{:08x}{:08x}", bits(), bits());
+}
+
 std::filesystem::path find_browser() {
     for (const auto* name :
          {"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"}) {
@@ -1010,10 +1016,10 @@ struct Seen {
     std::string saved{};      // where the picture is, or why it is not on disk
 };
 
-// What a page showed, its picture saved as `png`. Of its outline at most `room` bytes.
+// What a page showed, its picture saved. Of its outline at most `room` bytes.
 Seen describe(const LookAt& page,
               std::expected<Look, std::string> got,
-              const std::filesystem::path& png,
+              const Ctx& ctx,
               std::size_t room) {
     if (!got) {
         return {.text = std::format("## {}\nerror: {}", without_login(page.url), got.error())};
@@ -1033,11 +1039,8 @@ Seen describe(const LookAt& page,
                   outline.empty() ? "(empty: nothing on the page has a role or a name)" : outline)};
     list(seen.text, "console errors", got->errors);
     list(seen.text, "failed requests", got->failed);
-    std::error_code ec;
-    std::filesystem::create_directories(png.parent_path(), ec);
-    const auto saved = ec ? std::expected<void, std::string>(std::unexpected(ec.message()))
-                          : write_private(png, png_bytes(got->png_base64));
-    seen.saved = saved ? png.string() : std::format("not saved: {}", saved.error());
+    const auto saved = save_result(ctx, "web", png_bytes(got->png_base64), ".png");
+    seen.saved = saved ? saved->string() : std::format("not saved: {}", saved.error());
     seen.png_base64 = std::move(got->png_base64);
     return seen;
 }
@@ -1053,18 +1056,11 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
             "web: {}",
             no_browser("no Chrome or Chromium", "install --with-deps chromium", rooted)));
     }
-    const auto dir = ctx.scratch_dir / "web";
-    const auto id = [&](std::size_t i) { // by its place too: a page may be asked for twice
-        return std::format(
-            "{:016x}",
-            hash_bytes(std::format(
-                "{}\n{}\n{}\n{}", pages[i].url, pages[i].viewport.width, ctx.call_id, i)));
-    };
     // One limit for the whole look (decision 018): the browser's start counts against the page.
     const auto began = std::chrono::steady_clock::now();
     auto browser = co_await Browser::launch(
         {.exe = std::move(exe),
-         .profile_dir = dir / ("chrome-" + id(0)),
+         .profile_dir = fresh_profile(ctx.scratch_dir),
          .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
          .secret_env = ctx.services.secret_env,
          .known = ctx.services.known()});
@@ -1100,7 +1096,7 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
     for (std::size_t i = 0; i < pages.size(); ++i) {
         auto seen = describe(pages[i],
                              std::move(got[i]),
-                             dir / (id(i) + ".png"),
+                             ctx,
                              std::min(kMaxOutline, kMaxOutlines / pages.size()));
         result.content += result.content.empty() ? "" : "\n\n";
         result.content += seen.text;

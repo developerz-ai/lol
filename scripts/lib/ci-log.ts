@@ -24,8 +24,11 @@ const CATCH_FAILED = /^\S+?:\d+: FAILED:$/;
 const CATCH_ASSERT = /^[A-Z_]+\(.*\)$/;
 /** What ends an expansion besides its blank line: the next section of the block, a rule, a stage. */
 const CATCH_END = /^(?:with |explicitly )[\w ]*:$|^-{10,}$|^\.{10,}$|^bin\/check: |^##\[/;
-const SANITIZER = /^(?:==\d+==)?(?:WARNING|ERROR): \w+Sanitizer: |^\S+:\d+:\d+: runtime error: /;
-const SANITIZER_SUMMARY = /^SUMMARY: \w+Sanitizer: /;
+const SANITIZER =
+  /^(?:==\d+== ?)?(?:WARNING|ERROR): (?:\w+Sanitizer|libFuzzer): |^\S+:\d+:\d+: runtime error: /;
+const SANITIZER_SUMMARY = /^SUMMARY: (?:\w+Sanitizer|libFuzzer): /;
+/** ci/fuzz.sh: the target, its input, and where both are. */
+const FUZZ_CRASH = /^fuzz: \S+ crashed: /;
 const FRAME = /^#\d+ /;
 const CTEST_HEADER = 'The following tests FAILED:';
 const CTEST_ENTRY = /^\d+ - .+/;
@@ -150,7 +153,7 @@ export class Causes {
       this.inCtest = this.open(text);
       return;
     }
-    if (COMPILER.test(text)) this.open(text);
+    if (COMPILER.test(text) || FUZZ_CRASH.test(text)) this.open(text);
   }
 
   private keepLast(text: string): void {

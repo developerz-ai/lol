@@ -39,6 +39,11 @@ namespace lol::tools::gitq {
     std::expected<std::shared_ptr<const search::Tracked>, std::string>>
 tracked_prunables(std::filesystem::path root, const Ctx& ctx);
 
+// The files under `root` that git tracks though an ignore rule of its own matches them, relative to
+// it: a search goes by the rule, so one that finds nothing names these. None outside a repo.
+[[nodiscard]] boost::asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+tracked_ignored(std::filesystem::path root, const Ctx& ctx);
+
 // One tracked file of `git ls-files -s -z`: its blob id and its path from the repo root. No oid
 // for a path in conflict: its contents are the working tree's.
 struct IndexedFile {
@@ -67,6 +72,13 @@ struct RepoFiles {
 
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<RepoFiles>, std::string>>
 repo_files(std::filesystem::path repo_root, const Ctx& ctx);
+
+// The files of the checkout at `root` as they lie in the working tree, each path from there and
+// ended by a NUL: those git tracks, hidden by a .gitignore or not, and new ones it does not ignore.
+// One gone from the disk is among them, and one in conflict up to three times in a row. `below`: no others than those of
+// this directory or file ("" = all); `skip`: none of this directory. nullopt outside a repo.
+[[nodiscard]] boost::asio::awaitable<std::expected<std::optional<std::string>, std::string>>
+working_files(std::filesystem::path root, std::string below, std::string skip, const Ctx& ctx);
 
 // The work tree that holds `dir` (`git rev-parse --show-toplevel`): a linked worktree's own root,
 // not the main checkout's. nullopt outside a repo.

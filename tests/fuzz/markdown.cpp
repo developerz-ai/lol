@@ -18,7 +18,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const std::string_view text(reinterpret_cast<const char*>(data) + 1, size - 1);
     const std::size_t width = data[0] % 64; // 0 and 1 included: the narrowest terminals
     (void)lol::ui::render_markdown(text, width, lol::ui::Style{.color = (data[0] & 0x80U) != 0});
-    if (lol::ui::complete_prefix(text) > text.size()) {
+    lol::ui::BlockScanner scanner;
+    scanner.scan(text);
+    if (scanner.done() > text.size()) {
         __builtin_trap();
     }
     return 0;

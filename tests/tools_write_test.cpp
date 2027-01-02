@@ -437,7 +437,7 @@ TEST_CASE("write: a key that a text has twice with shared letters is there once"
     CHECK(slurp(h.dir, "a.env") == theirs);
 }
 
-TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][write]") {
+TEST_CASE("write: many keys cost a pass over the text, not one each", "[tools][write][slow]") {
     // Failure first: the text was searched from its start for each key that the file has.
     const std::string mark(lol::config::kRedacted);
     ToolHarness h;

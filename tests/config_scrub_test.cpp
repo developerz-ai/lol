@@ -917,7 +917,7 @@ TEST_CASE("scrub: a private key between its header and its END line is one at an
 }
 
 TEST_CASE("scrub: a private key is known by its structure, whatever its seed and its lines are",
-          "[config][scrub]") {
+          "[config][scrub][slow]") {
     // Failure first: an Ed25519 key with a seed of one byte over and over, wrapped at four letters.
     // Its lines are as alike as those of a list, and `read` showed them.
     struct Form {
@@ -1004,7 +1004,7 @@ TEST_CASE("scrub: the structure of a private key is found beside what is none of
 }
 
 TEST_CASE("scrub: a private key in the strings of a source is known, however they are joined",
-          "[config][scrub]") {
+          "[config][scrub][slow]") {
     // Failure first: a string of one `+` was taken for the sign that joins two of them, and that
     // sign for a letter where a tab stood in front of it, so the key was not as long as it says.
     struct Language {
@@ -2269,7 +2269,7 @@ TEST_CASE("scrub: a word between a private key's header and its END line is no k
 }
 
 TEST_CASE("scrub: a guess has a line's letters as far as a key is long, each read once",
-          "[config][scrub][cut]") {
+          "[config][scrub][cut][slow]") {
     // Failure first: with each of them went a copy of all that stood in front, so 4 MB of them on
     // one line took more than 14 GB.
     constexpr std::size_t kSize = 4UZ * 1024 * 1024;
@@ -2304,7 +2304,8 @@ TEST_CASE("scrub: a guess has a line's letters as far as a key is long, each rea
     }
 }
 
-TEST_CASE("scrub: a mark takes no header along of what stands behind it", "[config][scrub][cut]") {
+TEST_CASE("scrub: a mark takes no header along of what stands behind it",
+          "[config][scrub][cut][slow]") {
     // Failure first: a configured key that ends in the header of a private key, or in the name of a
     // signed parameter, went with the guess it shares letters with, and nothing told any more what
     // came behind it.

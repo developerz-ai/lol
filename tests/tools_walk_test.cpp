@@ -151,6 +151,14 @@ TEST_CASE("expand_braces and split_glob", "[tools][walk]") {
     CHECK(expand_braces("{a,{b,c}}").value_or(std::vector<std::string>{}) ==
           std::vector<std::string>{"a", "b", "c"});
 
+    // In a file glob one alternative is enough, as rg has it: `**/*.{c}` found nothing.
+    const auto globs = [](std::string_view glob) {
+        return expand_glob(glob).value_or(std::vector<std::string>{});
+    };
+    CHECK(globs("**/*.{c}") == std::vector<std::string>{"**/*.c"});
+    CHECK(globs("{x{y}}{1,2}") == std::vector<std::string>{"xy1", "xy2"});
+    CHECK(globs(R"(app/\{id\}/*.{c})") == std::vector<std::string>{R"(app/\{id\}/*.c)"});
+
     CHECK(split_glob("*.ts").prefix.empty());
     CHECK(split_glob("src/api/**/*.ts").prefix == "src/api");
     CHECK(split_glob("src/api/**/*.ts").rest == "**/*.ts");

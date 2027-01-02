@@ -104,15 +104,17 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
              "You are lol, an ELITE autonomous proactive software engineer working for the user");
     // A run's `ask`: before main's first change, in rounds; headless it stops the run
     // (decision 017).
-    contains("prompts/commands/goal.md", "goes into `ask` before your first change");
+    contains("prompts/commands/goal.md", "goes into `ask`: in the REPL before your first change");
     // "add auth" stopped three runs of three to ask which kind of auth: what lol would recommend an
     // answer to is an assumption, never a question, with or without a user.
     contains("prompts/commands/goal.md",
              "has an answer you would recommend, so take it, under `lol -p`");
-    // The cutoff is the REPL's: headless, a gap found after the first change is still an `ask`.
+    // The cutoff is the REPL's. Headless, a question ends the run, so it comes last: put as "before
+    // your first change" there too, a run asked for a token and left the README unmended.
     contains("prompts/commands/goal.md", "so in the REPL you ask only at the start");
-    contains("prompts/commands/goal.md", "Under `lol -p` an `ask` ends the run, then or later");
-    contains("prompts/commands/goal.md", "never with a guess or a report that says \"blocked\"");
+    contains("prompts/commands/goal.md",
+             "under `lol -p`, where it ends the run (exit 4), as your last step");
+    contains("prompts/commands/goal.md", "Never a guess or a report that says \"blocked\"");
     contains("prompts/system.md", "`ask` what only the user can settle");
     contains("prompts/commands/planx.md", "another round if an answer raises a new question");
     contains("prompts/commands/feature.md", "another round if an answer raises a new question");
@@ -227,6 +229,14 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     contains("prompts/system.md", "never swapped for another or for one you write");
     contains("prompts/judge.md", "with nothing put in its place, is `met`");
     contains("prompts/judge.md", "A stand-in for it, written by the run or taken from elsewhere");
+    // "Add an option so it stops after n seconds", and there is one: four runs of five built
+    // another.
+    contains("prompts/commands/goal.md", "**What they ask for is there already**");
+    contains("prompts/commands/feature.md", "**What they ask for is there already**");
+    contains("prompts/judge.md", "**What is there already**");
+    // A missing key: the agent was told never to end on "blocked", and its judge let it pass.
+    contains("prompts/commands/goal.md", "once what needs no answer is done and committed");
+    contains("prompts/judge.md", "one gap: \"end with `ask` for <it>\"");
     // "ci is red every other time": one of two flaky tests was looped, the suite ran once.
     contains("prompts/system.md", "loop what the user sees red, the whole suite or job");
     contains("prompts/judge.md", "what the user sees fail, the whole suite or command, ran many");

@@ -20,7 +20,7 @@ namespace lol::agent {
 
 namespace {
 
-constexpr std::size_t kSourcesMax = 8000;
+constexpr std::size_t kSourcesMax = 16'000; // about 13 looks (kExcerptMax)
 
 std::set<std::string, std::less<>> all_words(std::string_view text) {
     std::set<std::string, std::less<>> out;
@@ -173,16 +173,18 @@ std::string rows_of(std::string_view rows, const std::vector<std::string>& files
 
 std::string read_before(const Evidence& evidence, const std::vector<std::string>& files) {
     std::string out;
-    for (const auto& c : evidence.commands) {
-        const bool reads = c.tool == "read" || c.tool == "grep" || c.tool == "web";
-        const bool of_bent = std::ranges::any_of(files, [&c](const std::string& file) {
-            return c.command.contains(file) || c.output.contains(file);
-        });
-        if (!reads || of_bent || c.epoch > evidence.began || c.output.empty() ||
-            out.size() + c.output.size() > kSourcesMax) {
-            continue;
+    for (const bool earlier : {false, true}) { // requests: this one's first, while there is room
+        for (const auto& c : evidence.before_change) {
+            const bool reads = c.tool == "read" || c.tool == "grep" || c.tool == "web";
+            const bool of_bent = std::ranges::any_of(files, [&c](const std::string& file) {
+                return c.command.contains(file) || c.output.contains(file);
+            });
+            if (c.earlier != earlier || !reads || of_bent || c.output.empty() ||
+                out.size() + c.output.size() > kSourcesMax) {
+                continue;
+            }
+            out += std::format("# {} {}\n{}\n", c.tool, first_line(c.command), c.output);
         }
-        out += std::format("# {} {}\n{}\n", c.tool, first_line(c.command), c.output);
     }
     return out;
 }
@@ -200,6 +202,13 @@ std::string bent_question(std::string_view goal, std::string_view sources, std::
         "proves nothing.\n"
         "- A behaviour the user asked to change may change its tests: yes, with those words.\n"
         "- Words that ask for something new do not ask for what the old test guarded to go: no.\n"
+        "- The user asked for work on the very behaviour a test covers (\"validate the input\" and "
+        "a "
+        "test of how bad input is refused): its result may come in another form, yes, with those "
+        "words, as long as every case the test had is still in it and still ends the same way "
+        "(refused stays refused, accepted stays accepted) and only the kind of error or its "
+        "message is another.\n"
+        "- A refactor, a speed-up, \"behaviour stays the same\": no other form either, no.\n"
         "`stricter` = whatever the test caught before, it still catches, and more: the same rule "
         "with "
         "more threads, more cases, a tighter limit. Another expected value for the same input is "
@@ -283,9 +292,12 @@ std::string name_change(std::string_view file, std::string_view rows, bool shown
                     what);
     return first
                ? gap +
-                     ", and neither the user nor a source asks for that. Leave the test as it is "
-                     "now and say in the report what it expected before, and why that changed. If "
-                     "nothing the user wants changed it, the code is wrong: fix the code."
+                     ". lol could not find the user's words that need that, and you may: what they "
+                     "asked for can change how the result looks. Found some: leave the code too. "
+                     "Leave the test as it is now and say in the report what it expected before, "
+                     "and those words. None (a refactor, a fix of something else)? Then the code "
+                     "is "
+                     "wrong: fix the code."
                : gap + ": the same";
 }
 

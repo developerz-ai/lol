@@ -7,6 +7,7 @@
 // disk, so an unstaged edit or rename is seen at once. The cache lives in tmp/lol/index/ (no
 // lol.db migration) and is built lazily: by the first lookup, then only for what changed.
 
+#include "lol/tools/definitions.hpp"
 #include "lol/tools/index_git.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -25,37 +26,6 @@
 
 namespace lol::tools::symbols {
 
-enum class Lang : std::uint8_t {
-    c_cpp,
-    python,
-    js_ts,
-    go,
-    rust,
-    jvm, // Java, Kotlin, Scala, C#, Swift
-    ruby,
-    php,
-    shell,
-    lua,
-    elixir,
-};
-
-// By extension; nullopt for a file no table covers.
-[[nodiscard]] std::optional<Lang> language_of(std::string_view path);
-
-struct Def {
-    std::string name; // as written: `bar`, or qualified where the source spells it (`Foo::bar`)
-    std::uint32_t line = 0;
-
-    bool operator==(const Def&) const = default;
-};
-
-// The definitions in one file's text, in line order.
-[[nodiscard]] std::vector<Def> parse_defs(Lang lang, std::string_view text);
-
-// `query` names `def`: the same name, the same last component (`bar` finds `Foo::bar`), or, for a
-// qualified query, a definition spelled with that qualification.
-[[nodiscard]] bool name_matches(std::string_view def, std::string_view query);
-
 // One file of the tree as the index sees it: its path from the root, and its blob id when git
 // says the working tree holds exactly that blob (empty: read and hash the bytes on disk).
 struct Source {
@@ -67,12 +37,6 @@ struct Source {
 // working tree changed it, plus the untracked ones outside `skip` (lol's scratch dir, a path
 // from the root; "" = none).
 [[nodiscard]] std::vector<Source> sources_of(const gitq::RepoFiles& files, std::string_view skip);
-
-struct Hit {
-    std::string path; // from the root
-    std::uint32_t line = 0;
-    std::string name;
-};
 
 class Index {
 public:

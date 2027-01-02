@@ -16,6 +16,8 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -36,9 +38,11 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1676,6 +1680,56 @@ TEST_CASE("each session's background tasks log to their own files", "[tools][bas
     }));
     CHECK(read_file(first).value_or("") == "from-s1\n");
     CHECK(read_file(second).value_or("") == "from-s2\n");
+}
+
+TEST_CASE("the tasks are listed while commands move to the background",
+          "[tools][bash][concurrency]") {
+    // A foreground command opens its log only when it moves there, and under another name where an
+    // earlier call left one. The list read that name while the job's strand wrote it.
+    constexpr int kTasks = 24;
+    const lol::test::TempDir dir;
+    asio::io_context io;
+    std::vector<std::jthread> pool;
+    auto work = asio::make_work_guard(io); // gone before the pool is joined
+    for (int i = 0; i < 2; ++i) {
+        pool.emplace_back([&io] { io.run(); });
+    }
+    const auto reminders = std::make_shared<Reminders>();
+    std::latch ended(kTasks);
+    std::size_t listed = 0;
+    {
+        TaskTable tasks(kTasks);
+        tasks.on_end([&ended](const std::string&, const Job&) { ended.count_down(); });
+        const std::jthread reader([&](const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+                listed = std::max(listed, tasks.list().size());
+            }
+        });
+        for (int i = 0; i < kTasks; ++i) {
+            const auto log = put(dir, std::format("call_{}.log", i), "an earlier call's\n");
+            auto job = Job::start(io.get_executor(),
+                                  JobSpec{.spawn = SpawnSpec{.argv = {"sh", "-c", "echo mine"},
+                                                             .cwd = dir.path(),
+                                                             .env = child_environment({})},
+                                          .log = log});
+            REQUIRE(job);
+            REQUIRE(tasks.adopt(std::format("bg_{}", i), *job, "", reminders));
+        }
+        ended.wait();
+    }
+    work.reset();
+    pool.clear();
+    CHECK(listed > 0);
+    const auto said = reminders->drain();
+    REQUIRE(said.size() == kTasks);
+    for (int i = 0; i < kTasks; ++i) {
+        const auto own = dir / std::format("call_{}.2.log", i);
+        CHECK(std::ranges::any_of(said, [&](const auto& text) {
+            return text.ends_with("full output: " + own.string());
+        }));
+        CHECK(read_file(own).value_or("") == "mine\n");
+        CHECK(slurp(dir, std::format("call_{}.log", i)) == "an earlier call's\n");
+    }
 }
 
 TEST_CASE("until returns at the ready line and leaves the command running",

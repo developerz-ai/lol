@@ -151,7 +151,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src \
             -e LOL_VERSION="$version" -e VCPKG_ROOT=/src/.vcpkg-root \
             -e VCPKG_BINARY_SOURCES="clear;files,/src/.vcpkg-cache,readwrite" \
-            -e CCACHE_DIR=/src/.ccache-musl -e CCACHE_MAXSIZE=500M \
+            -e CI=true -e CCACHE_DIR=/src/.ccache-musl -e CCACHE_MAXSIZE=1G \
             "$image" sh ci/build-musl.sh
       # Nothing is saved on a tag: a cache saved under a tag's ref is restored by no other run.
       - name: Save vcpkg packages
@@ -218,7 +218,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 1G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

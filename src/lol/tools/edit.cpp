@@ -1299,6 +1299,7 @@ struct Rule {
     std::optional<search::Alphabet> alphabet{};
     boost::regex narrow_re = boost::regex();
     bool refers_back = false; // then the characters of the file need bytes of their own too
+    bool names_cr = false;    // a regex for the bytes of a CRLF file as they are
     bool foreign = false;     // a literal `old` the file's encoding lacks: Spec::foreign
 };
 
@@ -1319,12 +1320,14 @@ std::expected<std::vector<Rule>, std::string> rules_of(const Args& args) {
             return std::unexpected(std::format("edit {}: old is empty", n));
         }
         if (o.contains("regex") && o.at("regex").as_bool()) {
+            r.old = search::with_quotes_as_text(r.old);
             if (auto safe = search::check_regex(r.old); !safe) {
                 return std::unexpected(std::format("edit {}: {}", n, safe.error()));
             }
             try {
                 r.re.emplace(r.old, kRegexFlags);
                 r.refers_back = search::refers_back(r.old);
+                r.names_cr = search::names_cr(r.old);
                 r.alphabet = search::Alphabet::of(r.old, false);
                 if (r.alphabet) {
                     r.narrow_re.assign(r.alphabet->pattern(), kRegexFlags);
@@ -1361,7 +1364,7 @@ struct GlobRoot {
 
 std::expected<std::vector<GlobRoot>, std::string> glob_roots(const std::string& pattern,
                                                              const Ctx& ctx) {
-    auto alternatives = search::expand_braces(pattern);
+    auto alternatives = search::expand_glob(pattern);
     if (!alternatives) {
         return std::unexpected(alternatives.error());
     }
@@ -1374,6 +1377,30 @@ std::expected<std::vector<GlobRoot>, std::string> glob_roots(const std::string& 
                                  .prefixed = !split.prefix.empty()});
     }
     return roots;
+}
+
+// Why a glob that names tracked files matches none: an ignore rule hides them from every walk.
+boost::asio::awaitable<std::expected<std::string, std::string>>
+hidden_note(const std::vector<GlobRoot>& roots, const Ctx& ctx) {
+    search::FirstFew hidden;
+    for (const auto& r : roots) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(r.root, ec)) {
+            continue;
+        }
+        auto tracked = co_await gitq::tracked_ignored(r.root, ctx);
+        if (!tracked) {
+            co_return std::unexpected(std::move(tracked.error()));
+        }
+        for (const auto& rel : *tracked) {
+            if (search::wildmatch(r.rest, rel)) {
+                hidden.add(search::quoted_name(search::display_path(r.root / rel, ctx.cwd)));
+            }
+        }
+    }
+    co_return hidden.count == 0
+        ? std::string()
+        : std::format("; .gitignore hides {}: name it as path", hidden.list());
 }
 
 // The files the roots name, as the glob tool finds them (.gitignore honoured, tracked build output
@@ -1438,9 +1465,10 @@ std::string same_character(std::size_t edit) {
         edit);
 }
 
-// Every match of every rule in `text` (raw bytes), as splices; `owned` keeps regex replacements. A
-// match that is as `new` has it counts in `per_rule` and is no splice.
-std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text,
+// Every match of every rule in `raw`, as splices of it; `owned` keeps regex replacements. A match
+// that is as `new` has it counts in `per_rule` and is no splice. `old` is looked for in the file's
+// text as it is with `\n` line ends; a regex that names a `\r`, in the bytes as they are.
+std::expected<std::vector<Splice>, std::string> matches_in(std::string_view raw,
                                                            std::span<const Rule> rules,
                                                            bool crlf,
                                                            Keys& keys,
@@ -1448,11 +1476,18 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                                                            std::vector<std::size_t>& per_rule,
                                                            std::size_t& added,
                                                            std::size_t& removed) {
+    std::optional<edit::Normalized> lines; // of a file that has a CRLF
+    if (raw.contains("\r\n")) {
+        lines.emplace(raw);
+    }
     std::vector<Tagged> found;
     std::size_t plan_bytes = 0; // distinct regex expansions held
     std::string_view mark;      // in owned.back()
     for (std::size_t i = 0; i < rules.size(); ++i) {
         const auto& r = rules[i];
+        const bool by_line = lines && !r.names_cr;
+        const std::string_view text = by_line ? std::string_view(lines->text()) : raw;
+        const auto in_raw = [&](std::size_t at) { return by_line ? lines->raw_offset(at) : at; };
         if (r.re) {
             // The line breaks `new` spells are the file's; a capture keeps its own bytes.
             const auto with_template = edit::with_endings(r.with, crlf);
@@ -1482,9 +1517,9 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                 (own ? *own : *r.alphabet).narrow(text, narrowed, &starts);
             }
             const std::string_view subject = wide ? narrowed : text;
-            const auto in_text = [&](const char* at) {
+            const auto offset = [&](const char* at) {
                 const auto n = static_cast<std::size_t>(at - subject.data());
-                return wide ? starts[n] : n;
+                return in_raw(wide ? starts[n] : n);
             };
             std::vector<std::string_view> groups;
             try {
@@ -1507,10 +1542,10 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                                                owned.empty() ? 0 : owned.back().size());
                     groups.clear();
                     for (const auto& group : m) {
-                        groups.push_back(group.matched ? text.substr(in_text(group.first),
-                                                                     in_text(group.second) -
-                                                                         in_text(group.first))
-                                                       : std::string_view());
+                        groups.push_back(
+                            group.matched ? raw.substr(offset(group.first),
+                                                       offset(group.second) - offset(group.first))
+                                          : std::string_view());
                     }
                     if (by_gap &&
                         !std::ranges::all_of(groups | std::views::drop(1), search::is_ascii)) {
@@ -1533,7 +1568,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                         mark = config::mark_in(owned.back());
                     }
                     const auto& with = owned.back();
-                    const std::uint64_t begin = in_text(m[0].first);
+                    const std::uint64_t begin = offset(m[0].first);
                     const std::uint64_t len = groups[0].size();
                     if (auto kept = keeps_key(keys, begin, len, mark); !kept) {
                         return std::unexpected(std::move(kept.error()));
@@ -1541,7 +1576,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
                     found.push_back(
                         Tagged{.splice = {.begin = begin, .end = begin + len, .with = with},
                                .edit = i + 1});
-                    removed += edit::count_lines(text.substr(begin, len));
+                    removed += edit::count_lines(raw.substr(begin, len));
                     added += edit::count_lines(with);
                 }
             } catch (const std::runtime_error& err) {
@@ -1553,32 +1588,31 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
         if (r.foreign) {
             continue;
         }
-        const auto& old = owned.emplace_back(edit::with_endings(r.old, crlf));
         const auto& with = owned.emplace_back(edit::with_endings(r.with, crlf));
         mark = config::mark_in(with);
         std::size_t from = 0;
         while (from <= text.size()) {
-            const auto at = simd::find_literal(text.substr(from), old);
+            const auto at = simd::find_literal(text.substr(from), r.old);
             if (at == simd::kNpos) {
                 break;
             }
             if (found.size() >= kMaxMatches) {
                 return std::unexpected(too_many(std::format("edit {}", i + 1)));
             }
-            const auto begin = from + at;
             ++per_rule[i];
-            if (old == with) {
+            if (r.old == r.with) {
                 break; // as `new` has it, here and further on
             }
-            if (auto kept = keeps_key(keys, begin, old.size(), mark); !kept) {
+            from += at + r.old.size();
+            const std::uint64_t begin = in_raw(from - r.old.size());
+            const std::uint64_t end = in_raw(from);
+            if (auto kept = keeps_key(keys, begin, end - begin, mark); !kept) {
                 return std::unexpected(std::move(kept.error()));
             }
             found.push_back(
-                Tagged{.splice = {.begin = begin, .end = begin + old.size(), .with = with},
-                       .edit = i + 1});
+                Tagged{.splice = {.begin = begin, .end = end, .with = with}, .edit = i + 1});
             removed += edit::count_lines(r.old);
             added += edit::count_lines(r.with);
-            from = begin + old.size();
         }
     }
     auto out = ordered(std::move(found));
@@ -1586,7 +1620,7 @@ std::expected<std::vector<Splice>, std::string> matches_in(std::string_view text
         return std::unexpected(std::format("edits {} and {} overlap at line {}; merge them",
                                            out.error().first,
                                            out.error().second,
-                                           edit::line_of(text, out.error().at)));
+                                           edit::line_of(raw, out.error().at)));
     }
     return std::move(*out);
 }
@@ -1971,8 +2005,9 @@ boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
     job.rules = std::move(*rules);
     std::vector<std::filesystem::path> files;
     if (job.globbed) {
-        job.what = meant_glob(args.at("paths").as_string(), ctx.cwd, ctx.cwd);
-        auto roots = glob_roots(job.what, ctx);
+        const auto meant = meant_glob(args.at("paths").as_string(), ctx.cwd, ctx.cwd);
+        job.what = shown_glob(args.at("paths").as_string(), meant);
+        auto roots = glob_roots(meant, ctx);
         if (!roots) {
             co_return fail(roots.error());
         }
@@ -1988,7 +2023,7 @@ boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
             r.tracked = std::move(*tracked);
         }
         // Named locals: GCC ICEs on a braced temporary inside co_await.
-        auto walk = [roots = std::move(*roots),
+        auto walk = [roots = *roots,
                      what = job.what,
                      cwd = ctx.cwd,
                      scratch = ctx.scratch_dir,
@@ -2001,7 +2036,9 @@ boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
         }
         files = std::move(*globbed);
         if (files.empty()) {
-            co_return fail(std::format("no files match {}", job.what));
+            const auto hidden = co_await hidden_note(*roots, ctx);
+            co_return fail(hidden ? std::format("no files match {}{}", job.what, *hidden)
+                                  : hidden.error());
         }
     } else {
         files.push_back(ctx.resolve(args.at("path").as_string()));

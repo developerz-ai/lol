@@ -25,14 +25,6 @@ struct Url {
 
 [[nodiscard]] std::expected<Url, Error> parse_url(std::string_view text);
 
-// Base URL + API path, the way provider configs need it:
-//   join_url("https://api.x.com/v1", "/chat/completions") -> ".../v1/chat/completions"
-//   join_url("https://api.x.com/v1/", "/v1/messages")     -> ".../v1/messages"  (no "/v1/v1")
-//   join_url("https://h/x?api-version=1", "/m?a=b")       -> "https://h/x/m?api-version=1&a=b"
-// `path` must start with '/'.
-[[nodiscard]] std::expected<std::string, Error> join_url(std::string_view base,
-                                                         std::string_view path);
-
 // RFC 3986 reference resolution, for `Location` headers.
 [[nodiscard]] std::expected<std::string, Error> resolve_url(std::string_view base,
                                                             std::string_view reference);

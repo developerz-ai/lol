@@ -267,6 +267,16 @@ Scopes with_scope(const Scopes& scopes, Scope scope) {
         ScopeChain{.scope = scopes->scope, .outer = with_scope(scopes->outer, std::move(scope))});
 }
 
+// `scopes` without git's own files, which come last: a repository goes by no rule of the one it
+// lies in. What the search tools are told holds on.
+Scopes without_git(const Scopes& scopes) {
+    if (!scopes || scopes->scope.kind == 0) {
+        return nullptr;
+    }
+    return std::make_shared<const ScopeChain>(
+        ScopeChain{.scope = scopes->scope, .outer = without_git(scopes->outer)});
+}
+
 // `buf` is the caller's scratch for scopes above the walk root (their lead is prepended), so a
 // lookup allocates only while the buffer grows.
 bool ignored_in(const Scopes& scopes, std::string_view rel, bool is_dir, std::string& buf) {
@@ -312,6 +322,12 @@ public:
         }
     }
 
+    [[nodiscard]] bool has(std::string_view wanted) const {
+        bool found = false;
+        each([&](const char* name, unsigned char) { return !(found = wanted == name); });
+        return found;
+    }
+
     // each(name, d_type) for every entry but `.` and `..`, until it returns false. The name is a C
     // string: a system call may take it.
     template <class Each>
@@ -348,7 +364,7 @@ unsigned char type_of(int dir, const char* name, unsigned char listed) {
 Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t strip) {
     std::array<bool, kIgnoreFiles.size()> there{};
     listing.each([&there](const char* name, unsigned char) {
-        for (std::size_t i = 0; i < there.size(); ++i) {
+        for (std::size_t i = 0; i < there.size() && *name == '.'; ++i) {
             there.at(i) = there.at(i) || std::string_view(kIgnoreFiles.at(i)) == name;
         }
         return true;
@@ -504,6 +520,7 @@ public:
         stats.pruned = std::move(pruned_);
         stats.ignored = std::move(ignored_);
         stats.rg_differs = rg_differs_.load();
+        stats.nested = nested_.load();
         return stats;
     }
 
@@ -833,6 +850,23 @@ private:
         }
     }
 
+    // The scopes of a repository met below the root (a submodule, a clone), for its top.
+    [[nodiscard]] Scopes of_nested_repo(const Scopes& outer, const std::string& rel) {
+        for (const auto* s = outer.get(); s != nullptr; s = s->outer.get()) {
+            if (s->scope.kind == 0) {
+                nested_.store(true);
+            }
+        }
+        auto scopes = without_git(outer);
+        const auto common = git_common_dir(std::filesystem::path(root_path_) / rel);
+        auto own = common.empty() ? IgnoreRules() : load_rules(common / "info" / "exclude");
+        if (!own.empty()) {
+            scopes = with_scope(
+                scopes, Scope{.rules = std::move(own), .lead = {}, .strip = rel.size() + 1});
+        }
+        return scopes;
+    }
+
     // Reads one directory into its node and queues its subdirectories; always publishes the node,
     // so the emitting thread never waits for ever.
     void list(std::size_t self, Task& task) {
@@ -875,6 +909,9 @@ private:
         auto scopes = std::move(task.scopes);
         const bool obey = opt_.rules != Rules::none;
         if (obey) {
+            if (!at_root && listing.has(".git")) {
+                scopes = of_nested_repo(scopes, task.rel);
+            }
             const auto outer = scopes;
             scopes = with_own_rules(
                 std::move(scopes), dir.get(), listing, at_root ? 0 : task.rel.size() + 1);
@@ -1101,6 +1138,7 @@ private:
     FirstFew pruned_;
     FirstFew ignored_;
     std::atomic<bool> rg_differs_{false};
+    std::atomic<bool> nested_{false};
     std::atomic<std::size_t> asleep_{0};
     std::mutex idle_m_;
     std::condition_variable idle_;
@@ -1158,7 +1196,8 @@ std::size_t saturating_mul(std::size_t a, std::size_t b, std::size_t cap) {
 // How many alternatives `pattern` expands to, counted on views without building any, saturating
 // at `cap`. Each comma group multiplies, its alternatives (with their own nested groups) add.
 // Nesting deeper than 32 counts as over the cap (the recursion stays shallow).
-std::size_t count_alternatives(std::string_view pattern, std::size_t cap, int nesting = 0) {
+std::size_t
+count_alternatives(std::string_view pattern, bool lone, std::size_t cap, int nesting = 0) {
     constexpr int kMaxNesting = 32;
     if (nesting > kMaxNesting) {
         return cap;
@@ -1192,14 +1231,15 @@ std::size_t count_alternatives(std::string_view pattern, std::size_t cap, int ne
         if (close == std::string_view::npos) {
             break; // an unclosed brace is literal from here on
         }
-        if (!commas.empty()) {
+        if (!commas.empty() || lone) {
             std::size_t sum = 0;
             std::size_t start = i + 1;
             commas.push_back(close);
             for (const auto end : commas) {
-                sum = std::min(
-                    cap,
-                    sum + count_alternatives(pattern.substr(start, end - start), cap, nesting + 1));
+                sum =
+                    std::min(cap,
+                             sum + count_alternatives(
+                                       pattern.substr(start, end - start), lone, cap, nesting + 1));
                 start = end + 1;
             }
             total = saturating_mul(total, sum, cap);
@@ -1210,7 +1250,10 @@ std::size_t count_alternatives(std::string_view pattern, std::size_t cap, int ne
 }
 
 // Appends the alternatives of `pattern` to `out`; false once `out` would pass `limit`.
-bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::size_t limit) {
+bool expand_into(std::string_view pattern,
+                 bool lone,
+                 std::vector<std::string>& out,
+                 std::size_t limit) {
     std::size_t open = std::string_view::npos;
     int depth = 0;
     std::vector<std::size_t> commas;
@@ -1229,7 +1272,7 @@ bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::s
             commas.push_back(i);
         } else if (c == '}' && depth > 0) {
             --depth;
-            if (depth != 0 || commas.empty()) {
+            if (depth != 0 || (commas.empty() && !lone)) {
                 continue; // nested, or "{x}" which is literal
             }
             const auto head = pattern.substr(0, open);
@@ -1240,7 +1283,7 @@ bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::s
                 std::string alt(head);
                 alt += pattern.substr(start, end - start);
                 alt += tail;
-                if (!expand_into(alt, out, limit)) {
+                if (!expand_into(alt, lone, out, limit)) {
                     return false;
                 }
                 start = end + 1;
@@ -1255,13 +1298,12 @@ bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::s
     return true;
 }
 
-} // namespace
-
-std::expected<std::vector<std::string>, std::string> expand_braces(std::string_view pattern) {
+// `lone`: braces around a single alternative go too.
+std::expected<std::vector<std::string>, std::string> expand(std::string_view pattern, bool lone) {
     std::vector<std::string> out;
     // Counted first: thousands of groups must be refused before any copy of the pattern is made.
-    if (count_alternatives(pattern, kMaxBraceAlternatives + 1) > kMaxBraceAlternatives ||
-        !expand_into(pattern, out, kMaxBraceAlternatives)) {
+    if (count_alternatives(pattern, lone, kMaxBraceAlternatives + 1) > kMaxBraceAlternatives ||
+        !expand_into(pattern, lone, out, kMaxBraceAlternatives)) {
         return std::unexpected(std::format(
             "pattern `{}` expands to more than {} brace alternatives; split it or use a broader "
             "glob",
@@ -1269,6 +1311,16 @@ std::expected<std::vector<std::string>, std::string> expand_braces(std::string_v
             kMaxBraceAlternatives));
     }
     return out;
+}
+
+} // namespace
+
+std::expected<std::vector<std::string>, std::string> expand_braces(std::string_view pattern) {
+    return expand(pattern, false);
+}
+
+std::expected<std::vector<std::string>, std::string> expand_glob(std::string_view pattern) {
+    return expand(pattern, true);
 }
 
 GlobSplit split_glob(std::string_view pattern) {
@@ -1330,7 +1382,8 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
         if (line.empty() || line.front() == '#') {
             continue;
         }
-        out.rg_differs_ = out.rg_differs_ || line == "!" || line.contains("[:");
+        out.rg_differs_ =
+            out.rg_differs_ || line == "!" || line.contains("[:") || line.contains('{');
         Rule r;
         if (line.front() == '!') {
             r.negate = true;

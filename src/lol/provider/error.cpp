@@ -398,6 +398,16 @@ bool over_rate_size(const Error& error) {
            error.body.contains("Request too large") && error.body.contains("tokens per min");
 }
 
+bool over_size(const Error& error) {
+    if (error.output_started ||
+        (error.kind != ErrorKind::http && error.kind != ErrorKind::stream)) {
+        return false;
+    }
+    return error.status == 413
+               ? !is_context_overflow(error)
+               : error.status == 400 && error.body.contains("payload size exceeds the limit");
+}
+
 bool is_retryable(const Error& error) {
     return !error.output_started && !error.only_this && passes_by_itself(error);
 }

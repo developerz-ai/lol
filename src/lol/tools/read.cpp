@@ -47,6 +47,8 @@ constexpr std::size_t kPageReserve = 2UZ * 1024;
 // Less than this left of the step: say so instead of showing a sliver of a page.
 constexpr std::size_t kMinPage = 4UZ * 1024;
 constexpr std::size_t kMaxDiffList = 64UZ * 1024 * 1024;
+constexpr std::uint64_t kSmallDiff = 300; // lines, and
+constexpr std::size_t kSmallDiffBytes = 24UZ * 1024;
 constexpr milliseconds kGitDeadline{120'000};
 constexpr std::size_t kMaxListing = 200;
 constexpr std::size_t kMaxImageBytes = 5UZ * 1024 * 1024;
@@ -489,12 +491,16 @@ std::int64_t first_line_of(std::int64_t offset, std::uint64_t total) {
 }
 
 // `N: text` for lines [offset, offset+limit) of text in memory.
-TextPage numbered(std::string_view text, std::int64_t offset, std::int64_t limit, Page page) {
+TextPage numbered(std::string_view text,
+                  std::int64_t offset,
+                  std::int64_t limit,
+                  Page page,
+                  std::string call = {}) {
     text = without_bom(text);
     const auto total = static_cast<std::uint64_t>(std::ranges::count(text, '\n')) +
                        (text.empty() || text.ends_with('\n') ? 0 : 1);
     offset = first_line_of(offset, total);
-    Pager pager(offset, limit, page);
+    Pager pager(offset, limit, page, std::move(call));
     Keys keys(text, page.known, shown_at_most(page, limit));
     std::uint64_t line = 0;
     std::size_t pos = 0;
@@ -786,6 +792,18 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
             co_return ok(std::format("diff {}: no changes", range));
         }
         text += std::move(pager).finish(files.size(), "the range", "files");
+        // A small one at once: the list alone cost a call more for each file in it.
+        if (added + removed <= kSmallDiff && !args.contains("offset") && !args.contains("limit")) {
+            spec = git_spec(ctx, {"git", "diff", "--no-color", "--no-ext-diff", range, "--"});
+            auto hunks = co_await run_command(
+                std::move(spec), ctx.services.known(), kSmallDiffBytes, kGitDeadline);
+            if (hunks && hunks->exit_code == 0 && !hunks->truncated &&
+                text.size() + 2 * hunks->out.size() < page.bytes) {
+                const auto call = std::format("diff: \"{}\"", range);
+                co_return ok(std::format(
+                    "{}\n\n{}", text, numbered(hunks->out, 1, kDefaultLimit, page, call).text));
+            }
+        }
         // The next call, concrete: the file with the most churn first.
         const auto top = std::ranges::find_if(files, [](const Churn& f) { return !f.binary; });
         if (top != files.end()) {
@@ -1018,7 +1036,7 @@ Tool read_tool() {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "first line; -50: the last 50"},
                 "limit": {"type": "integer", "description": "lines, default 2000"},
-                "diff": {"type": "string", "description": "base..head: files by churn; with path, its hunks"}
+                "diff": {"type": "string", "description": "as HEAD~1..HEAD: files by churn; with path, hunks"}
             }
         })json"),
         .run = run_read,

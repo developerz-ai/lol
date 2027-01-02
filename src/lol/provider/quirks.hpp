@@ -31,7 +31,8 @@ enum class ThinkingFormat : std::uint8_t {
 // is a 400, and one it is not told is its own default, the dearest there is (z.ai and Kimi: max).
 enum class Efforts : std::uint8_t {
     low_medium_high, // as asked
-    low_high,        // no medium: it goes as high (z.ai, DeepSeek, Kimi: low, high, max)
+    low_high,        // no medium: it goes as high (z.ai, DeepSeek, Kimi: low, high, max), unless
+                     // the model list names one (Quirks::listed_levels)
     none,            // takes no level
 };
 
@@ -41,6 +42,8 @@ struct Quirks {
     Efforts efforts = Efforts::low_medium_high;
     bool effort_none = false;       // effort "none" turns thinking off; else "low" is least
     bool over_high = true;          // xhigh and max, where the model list names them
+    bool listed_levels = true;      // medium too, over Efforts::low_high
+    bool thinking_off = true;       // the vendor's switch for off; else off is the least level
     bool developer_role = false;    // system prompt as role "developer"
     bool usage_in_streaming = true; // stream_options.include_usage
     bool non_null_assistant_content = false;  // "" instead of null on tool-call-only turns
@@ -58,6 +61,10 @@ struct Quirks {
     bool require_parameters = false;          // OpenRouter provider.require_parameters
     bool billed_cost = false; // usage.cost is what the call cost, in USD (OpenRouter)
     bool cache_ttl = true;    // Anthropic format: `ttl: "1h"` on cache marks
+    // Request::keep_warm, `max_tokens: 0`: documented for Anthropic's own API alone
+    // (platform.claude.com, Prompt caching § Pre-warming the cache). What a gateway in between
+    // makes of it, or bills for it, nobody says.
+    bool keep_warm = false;
 
     bool operator==(const Quirks&) const = default;
 };
@@ -91,6 +98,7 @@ enum class ThinkingForm : std::uint8_t {
 // `quirks` (the host's) as `model` needs them. A host lol does not know is a gateway: what counts
 // is the vendor that serves the model behind it, as the model's name says it (Request::stands_for
 // where the gateway's own word is another). A known host keeps its own set.
+// Of a model that always thinks, on any host: off is its least level.
 [[nodiscard]] Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model);
 
 // The vendor caches this model's prompt where a `cache_control` block says so (Claude, and Qwen,
@@ -111,7 +119,8 @@ enum class ThinkingForm : std::uint8_t {
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back (and on every turn, when it was sent already), tools beside a tool
 // history, a name on tool results, an assistant turn after tool results. An effort of "none" that
-// is refused ("Reasoning is mandatory for this endpoint") is "low" from then on. A refusal counts
+// is refused ("Reasoning is mandatory for this endpoint") is "low" from then on, and so is the
+// vendor's switch for off ("thinking.type only supports enabled"). A refusal counts
 // only for a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions
 // one lol did not send teaches nothing. Returns true when something changed, so the caller may
 // retry once with the new set.

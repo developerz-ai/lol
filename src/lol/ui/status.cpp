@@ -286,10 +286,6 @@ std::string idle_line(const RunView& run, std::size_t width, const Style& style)
     return line;
 }
 
-std::string flight_map(const RunView& run, std::size_t width, const Style& style) {
-    return run.stages.empty() ? std::string{} : map_row(run, width, style).line;
-}
-
 std::string paused_line(std::string_view goal, std::size_t width, const Style& style) {
     constexpr std::string_view kHead = " ⏸ paused";
     constexpr std::string_view kHint = " · your next line continues it, /clear drops it";

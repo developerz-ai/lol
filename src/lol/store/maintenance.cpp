@@ -4,6 +4,7 @@
 #include "lol/config/scratchpad.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
+#include "lol/store/places.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/sql.hpp"
@@ -17,10 +18,12 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <condition_variable>
 #include <format>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -53,12 +56,6 @@ std::optional<TimePoint> touched(const fs::path& path) {
 bool exists(const fs::path& path) {
     std::error_code ec;
     return fs::exists(path, ec);
-}
-
-// True only when the path is known to be absent: an unreadable parent (EACCES) is not "gone".
-bool known_absent(const fs::path& path) {
-    std::error_code ec;
-    return fs::status(path, ec).type() == fs::file_type::not_found;
 }
 
 // A real directory, not a symlink to one.
@@ -246,10 +243,52 @@ private:
     sqlite3* db_;
 };
 
+// Deletes the copies of model lists, probes and scores in a format that a later lol replaced
+// (`catalog:v5:…` once there is a `catalog:v6:…`): nobody else does, and each is up to 1 MB. An
+// older lol still in use fetches its own again.
+Result<void> drop_old_lists(Db& db) {
+    constexpr std::array<std::string_view, 7> kLists{"catalog:v",
+                                                     "enriched:catalog:v",
+                                                     "relisted:catalog:v",
+                                                     "refreshing:catalog:v",
+                                                     "models.dev:v",
+                                                     "epoch.eci:v",
+                                                     "probe:v"};
+    for (const auto list : kLists) {
+        std::map<int, std::vector<std::string>> keys; // by the format's number
+        const auto read = detail::guard([&] {
+            auto q = db.stmt("SELECT key FROM kv WHERE key >= ?1 AND key < ?1 || ':'");
+            q->bind(1, std::string{list});
+            while (q->executeStep()) {
+                auto key = q->getColumn(0).getString();
+                int format = 0;
+                const auto* const end = key.data() + key.size();
+                if (std::from_chars(key.data() + list.size(), end, format).ec == std::errc{}) {
+                    keys[format].push_back(std::move(key));
+                }
+            }
+        });
+        if (!read) {
+            return read;
+        }
+        if (!keys.empty()) {
+            keys.erase(std::prev(keys.end()));
+        }
+        for (const auto& [format, old] : keys) {
+            for (const auto& key : old) {
+                if (auto erased = kv::erase(db, key); !erased) {
+                    return erased;
+                }
+            }
+        }
+    }
+    return {};
+}
+
 } // namespace
 
-Maintenance::Maintenance(Db& db, Paths paths, Now now, std::int64_t vacuum_from)
-    : db_(&db), paths_(std::move(paths)), now_(std::move(now)), vacuum_from_(vacuum_from) {
+Maintenance::Maintenance(Db& db, Paths paths, Now now, std::int64_t shrink_from)
+    : db_(&db), paths_(std::move(paths)), now_(std::move(now)), shrink_from_(shrink_from) {
 }
 
 Result<bool> Maintenance::claim() {
@@ -378,9 +417,15 @@ Result<std::string> Maintenance::sessions() {
         }
         pruned += dropped->size();
         // The repo (or the cwd outside a repo) no longer exists: nothing can resume there. Unless
-        // its parent is gone too (a disk not mounted, a moved home), or it may come back (moved,
-        // restored): its sessions go once none was used for 7 days.
-        if (!known_absent(scope) || !exists(fs::path{scope}.parent_path().string())) {
+        // its parent is gone too (a disk not mounted, a moved home), or it may come back or be
+        // somewhere else (restored, renamed): its sessions go once none was used for 30 days.
+        if (!places::gone(scope)) {
+            if (auto noted = places::note(*db_, scope); !noted) {
+                return std::unexpected(noted.error());
+            }
+            continue;
+        }
+        if (!exists(fs::path{scope}.parent_path().string())) {
             continue;
         }
         auto left = sessions::latest(*db_, scope);
@@ -401,6 +446,9 @@ Result<std::string> Maintenance::sessions() {
             }
             gone += removed->size();
         }
+    }
+    if (auto forgotten = places::forget_empty(*db_); !forgotten) {
+        return std::unexpected(forgotten.error());
     }
     return std::format("pruned {} sessions, dropped {} of deleted dirs", pruned, gone);
 }
@@ -570,11 +618,50 @@ Result<std::string> Maintenance::heavy() {
     return std::format("freed {} dead heavy rows", *swept);
 }
 
+Result<std::string> Maintenance::give_back(std::int64_t free) {
+    // A step holds the write lock for some ms and then leaves it to the others for longer. Measured
+    // on a 2 GB lol.db with 40 other programs at work: a save beside it waited 0.3 s at most, and
+    // 79 s for a VACUUM.
+    constexpr int kPages = 100;
+    constexpr std::chrono::milliseconds kPause{50};
+    auto& db = db_->raw();
+    const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();
+    const auto step = std::format("PRAGMA incremental_vacuum({})", kPages);
+    std::mutex mutex;
+    std::condition_variable_any wait;
+    std::int64_t given = 0;
+    while (given < free) {
+        const int code = db.tryExec(step);
+        if (code == SQLITE_BUSY) {
+            break; // somebody writes for long: the rest is tomorrow's
+        }
+        if (code != SQLITE_OK) {
+            throw SQLite::Exception(db.getHandle(), code);
+        }
+        const auto left = db.execAndGet("PRAGMA freelist_count").getInt64();
+        if (left >= free - given) {
+            break; // others free as much meanwhile: the rest is tomorrow's
+        }
+        given = free - left;
+        std::unique_lock lock(mutex);
+        (void)wait.wait_for(lock, stop_, kPause, [] { return false; });
+        if (stop_.stop_requested()) {
+            return fail(Code::interrupted, "stopped before the next step");
+        }
+    }
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    return std::format("checkpointed, gave back {} MB", (given * page_size) >> 20U);
+}
+
 Result<std::string> Maintenance::database() {
     const auto stopped = [] {
         return fail(Code::interrupted, "stopped before the next statement");
     };
-    auto stats = detail::guard([&]() -> Result<std::string> {
+    if (auto dropped = drop_old_lists(*db_); !dropped) {
+        return std::unexpected(dropped.error());
+    }
+    return detail::guard([&]() -> Result<std::string> {
+        constexpr int kIncremental = 2;
         auto& db = db_->raw();
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         if (stop_.stop_requested()) {
@@ -586,13 +673,26 @@ Result<std::string> Maintenance::database() {
         const auto free_pages = db.execAndGet("PRAGMA freelist_count").getInt64();
         const auto pages = db.execAndGet("PRAGMA page_count").getInt64();
         const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();
-        if (pages == 0 || free_pages * 4 <= pages || pages * page_size < vacuum_from_) {
+        if (pages == 0 || free_pages * 4 <= pages || pages * page_size < shrink_from_) {
             return std::string{"checkpointed"};
         }
-        // A VACUUM holds the write lock for as long as it rewrites (seconds at 1 GB): another lol
-        // would wait on every save. Tomorrow's run tries again.
+        if (db.execAndGet("PRAGMA auto_vacuum").getInt() == kIncremental) {
+            return give_back(free_pages);
+        }
+        // A lol.db that a lol before v1.21 made gives nothing back in steps until it was rewritten
+        // once. That VACUUM holds the write lock for as long as it takes (seconds at 1 GB): another
+        // lol would wait on every save. Tomorrow's run tries again.
         if (another_lol_live()) {
             return std::string{"checkpointed (no VACUUM: another lol is live)"};
+        }
+        // It writes what stays twice, a temporary copy and the WAL. As much again is for whoever
+        // else writes to that disk meanwhile.
+        const auto needs = static_cast<std::uintmax_t>((pages - free_pages) * page_size) * 3;
+        std::error_code unknown;
+        const auto disk = fs::space(db_->path().parent_path(), unknown);
+        if (!unknown && disk.available < needs) {
+            return std::format("checkpointed (no VACUUM: it wants {} MB of free disk)",
+                               needs >> 20U);
         }
         if (stop_.stop_requested()) {
             return stopped();
@@ -601,12 +701,12 @@ Result<std::string> Maintenance::database() {
         // it wrote truncated after.
         {
             const TempOnDisk on_disk(db);
+            db.exec("PRAGMA auto_vacuum = INCREMENTAL"); // the VACUUM makes it so
             db.exec("VACUUM");
         }
         db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         return std::string{"checkpointed, vacuumed"};
     });
-    return stats;
 }
 
 } // namespace lol::store

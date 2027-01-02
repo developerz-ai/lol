@@ -87,6 +87,9 @@ describe('scanTree findings', () => {
     // An escaped line break before an @ is no local part; before an address it hides nothing.
     expect(rules(`'see\\n${at}a.png'`)).toEqual([]);
     expect(rules(`'see\\njane${at}corp.io'`)).toEqual([RULES.email]);
+    // SSH names a key exchange by who made it up.
+    expect(rules(`KexAlgorithms curve25519-sha256${at}libssh.org,x`)).toEqual([]);
+    expect(rules(`mail jane${at}libssh.org`)).toEqual([RULES.email]);
   });
 
   test('a private key block is flagged, in a binary file too; a public key is not', () => {
