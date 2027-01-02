@@ -164,7 +164,7 @@ e2eTest(
       ['Read', 'Edit'],
     ] as const) {
       await press(there);
-      await until(`!${FIELD}.checkVisibility()`);
+      await until(`!${FIELD}.checkVisibility({ visibilityProperty: true })`);
       await press(back);
       await until(isTyping);
       await pressKey(page, 'Control+z');
@@ -174,7 +174,7 @@ e2eTest(
     }
     // From the changes as well: it leads to the text, where the undo is.
     await press('Changes');
-    await until(`!${FIELD}.checkVisibility()`);
+    await until(`!${FIELD}.checkVisibility({ visibilityProperty: true })`);
     await press('Discard');
     await until(isTyping);
     expect(await value()).toBe(before);

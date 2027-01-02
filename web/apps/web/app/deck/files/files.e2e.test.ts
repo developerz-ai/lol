@@ -75,7 +75,9 @@ e2eTest('a long file keeps its place between Read and Edit, and is all there', a
     run<number>(`document.querySelector('dialog section ${tag}').scrollHeight`);
   expect(Math.abs((await height('textarea')) - (await height('pre')))).toBeLessThan(20);
   await press('Read');
-  await until(`!document.querySelector('dialog textarea').checkVisibility()`);
+  await until(
+    `!document.querySelector('dialog textarea').checkVisibility({ visibilityProperty: true })`,
+  );
   expect(await top()).toBe(before);
 
   // To the end of the widest line: its last word is in sight, and so are the numbers.

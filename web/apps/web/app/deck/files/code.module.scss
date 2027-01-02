@@ -30,8 +30,11 @@
   font-variant-ligatures: none;
   tab-size: 2;
 
+  // Out of sight and without room, but still there: Firefox forgets what the undo of a field knows
+  // as soon as it makes its box anew, for `display: none` or another `position` around it.
   &[hidden] {
-    display: none;
+    flex: 0 0 0;
+    visibility: hidden;
   }
 
   // iOS zooms the page into any field below 16 px.
@@ -95,6 +98,12 @@
   tab-size: inherit;
   white-space: pre;
   overflow: hidden;
+
+  // As `.view`.
+  &[hidden] {
+    display: block;
+    visibility: hidden;
+  }
 
   &::selection {
     background: t.role('chart-1', 0.35);
