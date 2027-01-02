@@ -375,5 +375,18 @@
       "stream_rss_mb": 26.523,
       "first_token_ms": 6.047
     }
+  },
+  {
+    "release": "v1.19.0",
+    "date": "2027-01-02",
+    "machine": "AMD EPYC 9V74 80-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/53226331706",
+    "metrics": {
+      "startup_ms": 0.784,
+      "binary_mb": 15.243,
+      "idle_rss_mb": 13.078,
+      "stream_rss_mb": 21.266,
+      "first_token_ms": 8.459
+    }
   }
 ]
