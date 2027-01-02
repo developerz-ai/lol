@@ -140,7 +140,8 @@ TEST_CASE("guards: the refusal of a merge guesses neither the PR nor its reposit
             "gh api -X PUT repos/contents/contents/pulls/7/merge",
             "gh api -X PUT \"repos/$(cat r)/pulls/7/merge\"",
             R"j(gh api graphql -f query='mutation { a(t: "# \" \\") mergePullRequest(x: 1) }')j",
-            "gh api graphql -f query='mutation { # lands it\n mergePullRequest(input: {}) }'",
+            "gh api graphql -f query='mutation { # lands it\r mergePullRequest(input: {}) }'",
+            "gh api graphql -f query='mutation { ...mutation mergePullRequest # x\n (i: {}) }'",
             "gh api -X PUT repos/o/r/pulls/7/merge#x",
             "EP=repos/o/r/pulls/7/merge; gh api -X PUT $EP",
             "API=repos/o/r/pulls; for n in 7 8; do gh api -X PUT $API/$n/merge; done",
@@ -165,7 +166,6 @@ TEST_CASE("guards: what only speaks of a merge, or takes one back, runs", "[guar
              "gh pr merge --help",
              "gh pr merge -h",
              "gh pr merge 7 -h=false", // gh knows no such option, and says how it is used
-             "gh api graphql -f query='query mergePullRequest($n: Int!) { x(number: $n) }'",
              "echo docs | xargs grep -rn 'gh pr merge'",
              "find . -name '*.md' -exec grep -l 'gh pr merge' {} +",
              "gh pr merge 7 --disable-auto",
@@ -174,9 +174,6 @@ TEST_CASE("guards: what only speaks of a merge, or takes one back, runs", "[guar
              "gh api -X PUT repos/o/r/contents/a -f message=repos/o/r/pulls/7/merge",
              "gh api -X PUT repos/o/r/contents/pulls/7/merge -f content=YQ==", // a file there
              "gh pr merge 7 --disable-auto=false --disable-auto",
-             "gh api graphql -f query='{ x } # mergePullRequest(input: {})'",
-             R"j(gh api graphql -f query='mutation { addComment(body: "mergePullRequest(x)") }')j",
-             R"j(gh api graphql -f query='mutation { a(b: """say "mergePullRequest(x)" """) }')j",
              "gh api -X PUT repos/o/r/pulls/7/update-branch",
              "gh pr view 7 --json state,mergeCommit,mergeable",
              "gh pr list --search 'is:merged merge'",

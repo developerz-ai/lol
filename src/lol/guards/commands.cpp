@@ -431,41 +431,6 @@ GhLine read_gh(std::span<const std::string> args) {
     return out;
 }
 
-// Where the string or the comment that `query` starts with is over.
-std::size_t end_of_text(std::string_view query) {
-    constexpr std::string_view kBlock = "\"\"\"";
-    if (query.starts_with(kBlock)) {
-        auto end = query.find(kBlock, kBlock.size());
-        while (end != query.npos && query[end - 1] == '\\') { // the one escape in there
-            end = query.find(kBlock, end + kBlock.size());
-        }
-        return end == query.npos ? query.size() : end + kBlock.size();
-    }
-    const bool is_comment = query[0] == '#';
-    for (std::size_t i = 1; i < query.size(); ++i) {
-        if (query[i] == '\n' || (!is_comment && query[i] == '"')) {
-            return i + 1;
-        }
-        if (!is_comment && query[i] == '\\') {
-            ++i;
-        }
-    }
-    return query.size();
-}
-
-// A GraphQL query without what its strings and comments say.
-std::string without_text(std::string_view query) {
-    std::string out;
-    for (auto at = query.find_first_of("\"#"); at != query.npos; at = query.find_first_of("\"#")) {
-        out += query.substr(0, at);
-        out += ' ';
-        query.remove_prefix(at);
-        query.remove_prefix(end_of_text(query));
-    }
-    out += query;
-    return out;
-}
-
 // What a `gh api graphql` line sends as its query, and not what it filters the answer by or gives a
 // variable: `-f query=…`, `-F query=@-` and the body of `--input -`, which the here-document has.
 std::vector<std::string> graphql_sent(const GhLine& line, std::string_view input) {
@@ -478,11 +443,11 @@ std::vector<std::string> graphql_sent(const GhLine& line, std::string_view input
             const auto body = boost::json::parse(input, failed);
             const auto* const query = failed ? nullptr : body.find_pointer("/query", failed);
             out.emplace_back(query != nullptr && query->is_string()
-                                 ? without_text(query->get_string())
-                                 : std::string(input)); // no JSON that can be read: all of it
+                                 ? std::string_view(query->get_string())
+                                 : input); // no JSON that can be read: all of it
         } else if (std::ranges::contains(kField, name) && value.starts_with(kQuery)) {
             const auto query = value.substr(kQuery.size());
-            out.emplace_back(without_text(query == "@-" ? input : query));
+            out.emplace_back(query == "@-" ? input : query);
         }
     }
     return out;
@@ -498,24 +463,13 @@ bool merges_pr(const GhLine& line, std::string_view input) {
     if (named.empty() || named[0] != "api") {
         return false;
     }
-    // By its call, `mergePullRequest (input: …)`: a comment or a filter may have the name too.
+    // By the name alone, also in a comment of the query: lol does not read GraphQL, and a query
+    // that only asks can be written without it.
     static constexpr std::array<std::string_view, 3> kMutations{
         "mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"};
     const auto mutates = [](std::string_view text) {
-        return std::ranges::any_of(kMutations, [text](std::string_view name) {
-            for (auto at = text.find(name); at != std::string_view::npos;
-                 at = text.find(name, at + 1)) {
-                const auto next = text.find_first_not_of(" \t\r\n,", at + name.size());
-                const auto before = text.substr(0, text.find_last_not_of(" \t\r\n,", at - 1) + 1);
-                // `query mergePullRequest($n: Int!) {` only names itself so.
-                const bool is_title = at > 0 && before.size() < at &&
-                                      (before.ends_with("query") || before.ends_with("mutation"));
-                if (next != std::string_view::npos && text[next] == '(' && !is_title) {
-                    return true;
-                }
-            }
-            return false;
-        });
+        return std::ranges::any_of(kMutations,
+                                   [text](std::string_view name) { return text.contains(name); });
     };
     const auto is_graphql = [](std::string_view word) {
         return word == "graphql" || word.ends_with("/graphql");

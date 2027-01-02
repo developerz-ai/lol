@@ -407,8 +407,16 @@ std::optional<Match> find(std::string_view text, std::string_view old) {
             const bool before = fo.origin.front() > 0;
             const auto last = unseen_before(old, fo, fo.text.size());
             const bool behind = last.begin < last.end;
+            // A byte that is no character, in a file of Latin-1 or a broken one, is none within
+            // one.
+            const auto splits = [&](std::size_t k) {
+                return simd::utf8_floor(text, ft.origin[k]) != ft.origin[k];
+            };
             std::vector<Span> spans;
             for (const auto s : find_all(ft.text, fo.text)) {
+                if (splits(s.begin) || splits(s.end)) {
+                    continue;
+                }
                 const auto first = unseen_before(text, ft, s.begin);
                 const auto next = unseen_before(text, ft, s.end);
                 // Those between two matches belong to the first.
