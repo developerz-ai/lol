@@ -175,11 +175,8 @@ export const createTreeModel = (of: TreeModelOf) => {
      * Does what the field was for; it rejects with why not, and the field stays. A new file stands
      * open as soon as it is there.
      */
-    name: async (
-      { kind, path: was }: Naming,
-      path: string,
-      waiting: () => Waiting,
-    ): Promise<void> => {
+    name: async (now: Naming, path: string, waiting: () => Waiting): Promise<void> => {
+      const { kind, path: was } = now;
       const isNew = was === undefined;
       const write = (): void => {
         const made: Draft = { text: '', ends: '\n', stamp: EMPTY_STAMP };
@@ -198,6 +195,8 @@ export const createTreeModel = (of: TreeModelOf) => {
       state.unfold(way);
       // The field stays until its row is there, or there would be neither for a moment.
       await folders.open(way);
+      // By then it can be the one for the next name.
+      if (untrack(field) !== now) return;
       setActive(path);
       setField(undefined);
     },

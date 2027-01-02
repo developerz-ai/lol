@@ -8,6 +8,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/index_git.hpp"
+#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -282,7 +283,36 @@ std::string_view shell_of(std::string_view tag) {
     if (name == "bash") {
         return "bash";
     }
-    return name.empty() || name == "sh" || name == "shell" || name == "zsh" ? "sh" : "";
+    if (name == "zsh") {
+        return "zsh";
+    }
+    return name.empty() || name == "sh" || name == "shell" ? "sh" : "";
+}
+
+// `command` with an `x` for all that a shell takes as it stands: what is in quotes, they
+// themselves, and what is behind a backslash. nullopt: it goes on in the next line.
+std::optional<std::string> without_quoted(std::string_view command) {
+    std::string out{command};
+    char quote = '\0';
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const bool escapes = c == '\\' && quote != '\'';
+        if (escapes && i + 1 == out.size()) {
+            return std::nullopt;
+        }
+        if (quote == '\0' && !escapes && c != '"' && c != '\'') {
+            continue;
+        }
+        out[i] = 'x';
+        if (escapes) {
+            out[++i] = 'x';
+        } else if (quote == '\0') {
+            quote = c;
+        } else if (c == quote) {
+            quote = '\0';
+        }
+    }
+    return quote == '\0' ? std::optional{std::move(out)} : std::nullopt;
 }
 
 // Whether `command`, which has no comment any more, looks like a line for a shell. What does not,
@@ -291,22 +321,35 @@ std::string_view shell_of(std::string_view tag) {
 // is used (`<dir>`, `[--all]`), a file's name (`docs/setup.md`, `scripts/`), an agent's own command
 // (`/setup`), and one that goes on in the next line.
 bool is_command(std::string_view command) {
-    const auto first = command.substr(0, command.find_first_of(" \t"));
-    const auto rest = trim(command.substr(first.size()));
+    const auto bare = without_quoted(command);
+    if (!bare) {
+        return false;
+    }
+    if (bare->starts_with("[ ") || bare->starts_with("[[ ")) { // a test, and what depends on it
+        return bare->contains("] && ") || bare->contains("] || ");
+    }
+    const auto length = std::min(bare->find_first_of(" \t"), bare->size());
+    const auto rest = trim(std::string_view{*bare}.substr(length));
+    std::string first{command.substr(0, length)};
+    const auto quotes = std::erase_if(first, [](char c) { return c == '"' || c == '\''; });
     if (first.empty() || first == "$" ||
+        (quotes > 0 && !first.contains('/') && !first.contains('=')) ||
         (std::isalpha(static_cast<unsigned char>(first.front())) == 0 &&
          !std::string_view{"./~_$("}.contains(first.front())) ||
-        std::string_view{":$%>#"}.contains(first.back()) || rest.starts_with('=') ||
-        command.ends_with('\\')) {
+        std::string_view{":,$%>#"}.contains(first.back()) || rest.starts_with('=')) {
         return false;
     }
     // Not a redirect (`<(`, `< seed.sql`), nor a test (`[ -f x ]`).
-    const auto angle = command.substr(std::min(command.find('<'), command.size()));
-    const auto square = command.substr(std::min(command.find(" ["), command.size()));
-    if ((angle.size() > 1 && std::isalpha(static_cast<unsigned char>(angle[1])) != 0 &&
-         angle.contains('>')) ||
-        (!square.empty() && !square.starts_with(" [ "))) {
+    const auto angle = bare->substr(std::min(bare->find('<'), bare->size()));
+    if (angle.size() > 1 && std::isalpha(static_cast<unsigned char>(angle[1])) != 0 &&
+        angle.contains('>')) {
         return false;
+    }
+    for (auto at = bare->find(" ["); at != std::string::npos; at = bare->find(" [", at + 1)) {
+        const auto square = std::string_view{*bare}.substr(at);
+        if (!square.starts_with(" [ ") && !square.starts_with(" [[ ")) {
+            return false;
+        }
     }
     if (first.starts_with('/') && first.rfind('/') == 0) {
         return false;
@@ -1177,6 +1220,9 @@ std::expected<Prepared, Error> prepare_worktree(const fs::path& start,
             return std::unexpected(text.error());
         }
         out.setup = setup_command(*text);
+        if (out.setup && tools::find_program(out.setup->shell).empty()) {
+            out.setup->shell = "sh"; // most lines are the same for it
+        }
     }
     if (out.setup) {
         out.wt.setup = out.setup->line;

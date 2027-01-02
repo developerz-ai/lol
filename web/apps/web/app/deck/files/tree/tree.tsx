@@ -17,6 +17,7 @@ import {
 } from 'solid-js';
 import { isApple } from '../../parts/key-names';
 import { useT } from '../../parts/text';
+import { useToast } from '../../parts/toast';
 import { Trouble } from '../../parts/trouble';
 import { later } from '../../term/browser-host';
 import { above } from '../paths';
@@ -62,6 +63,7 @@ export const holdsFiles = (event: DragEvent): boolean =>
 
 export function Tree(props: TreeProps): JSX.Element {
   const t = useT();
+  const toast = useToast();
   const { model, state } = untrack(() => ({ model: props.model, state: props.state }));
   let root!: HTMLElement;
   const lines = new Map<string, HTMLElement>();
@@ -311,19 +313,25 @@ export function Tree(props: TreeProps): JSX.Element {
                         );
                       }}
                     </Match>
-                    <Match when={naming()}>
-                      {(field) => (
+                    <Match when={naming()} keyed>
+                      {(now) => (
                         <NameField
-                          naming={field()}
+                          naming={now}
                           top={state.dir()}
                           level={level()}
                           list={(dir) => model.folders.of(dir).list}
-                          onName={async (path, waiting) => {
-                            const now = field();
-                            await model.name(now, path, waiting);
-                            // A new file is there to be written in: it has them.
-                            if (now.kind === 'dir' || now.path !== undefined) takeDrawn();
-                          }}
+                          onName={(path, waiting) =>
+                            model.name(now, path, waiting).then(
+                              () => {
+                                // A new file is there to be written in, and so is the next field.
+                                if (!naming() && (now.kind === 'dir' || now.path)) takeDrawn();
+                              },
+                              (error) => {
+                                if (naming() === now) throw error;
+                                toast.fail(error);
+                              },
+                            )
+                          }
                           onLeave={(isBack) => {
                             model.leave();
                             if (isBack) takeDrawn();

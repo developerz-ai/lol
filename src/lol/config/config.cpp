@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <format>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -538,15 +539,40 @@ constexpr std::string_view kHead =
     "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\" (none: "
     "keyless)";
 
-// The comments of `text` that have a line of their own, but for lol's.
-std::string comments_of(std::string_view text) {
+// The lines that a value goes on in after its first, as one in """ does.
+void note_values(const toml::node& node, std::set<std::size_t>& lines) {
+    if (const auto* table = node.as_table()) {
+        table->for_each([&](const auto& value) { note_values(value, lines); });
+    } else if (const auto* array = node.as_array()) {
+        array->for_each([&](const auto& value) { note_values(value, lines); });
+    } else {
+        for (auto line = node.source().begin.line + 1; line <= node.source().end.line; ++line) {
+            lines.insert(line);
+        }
+    }
+}
+
+// The comments of `text` that have a line of their own, but for lol's and those in `block`. None of
+// a text that is no TOML: what looks like one there may be a line of a key.
+std::string comments_of(std::string_view text, std::string_view block) {
+    std::set<std::size_t> in_value;
+    try {
+        note_values(toml::parse(text), in_value);
+    } catch (const toml::parse_error&) {
+        return {};
+    }
+    const auto from = block.empty() ? text.size() : text.find(block);
     std::string out;
     std::size_t next = 0;
+    std::size_t number = 0;
     for (std::size_t at = 0; at < text.size(); at = next) {
         next = std::min(text.find('\n', at), text.size() - 1) + 1;
+        ++number;
         const auto line = text.substr(at, next - at);
         const auto first = line.find_first_not_of(" \t");
-        if (first != std::string_view::npos && line[first] == '#' && !line.starts_with(kHead)) {
+        const bool in_block = at >= from && at < from + block.size();
+        if (first != std::string_view::npos && line[first] == '#' && !in_block &&
+            !line.starts_with(kHead) && !in_value.contains(number)) {
             out += line;
         }
     }
@@ -563,11 +589,7 @@ bool is_bare(std::string_view text) {
 // [search]. Of `old`, the file it replaces, the lines of lol on the web and the comments stay.
 std::string serialize(const Config& config, std::string_view old) {
     auto block = web_block(old);
-    const auto at = block.empty() ? old.size() : old.find(block);
-    auto out = std::format("{}\n{}{}",
-                           kHead,
-                           comments_of(old.substr(0, at)),
-                           comments_of(old.substr(at + block.size())));
+    auto out = std::format("{}\n{}", kHead, comments_of(old, block));
     for (const auto& provider : config.providers) {
         if (!provider.from_web) {
             out += "\n" + table_of(provider);

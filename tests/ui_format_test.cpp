@@ -190,6 +190,16 @@ TEST_CASE("ui format: a day starts at the user's midnight, also when the clocks 
         CHECK(show::day_start(change + 3h) == change - 20h);
     }
     {
+        // Half an hour, from 23:30 to 00:30, of a zone that there is not: the day has neither of
+        // the two midnights that its offsets give.
+        const lol::test::ScopedEnv half{{"TZ", "AAA-2BBB-3,J100/23:30,J300/3"}};
+        ::tzset();
+        const auto change = sys_days{year{2026} / 4 / 10} + 21h + 30min;
+        CHECK(show::day_start(change + 10h) == change);
+        CHECK(show::day_start(change) == change);
+        CHECK(show::day_start(change - 1s) == sys_days{year{2026} / 4 / 9} + 22h);
+    }
+    {
         // In Nuuk they go from 23:00 to 24:00, and from 24:00 back to 23:00. The first by its day
         // in 2026: a Mac does not read `M3.5.0/-1`, the evening before a Sunday, and takes UTC.
         const lol::test::ScopedEnv nuuk{{"TZ", "WGT2WGST,J87/23,M10.5.0/0"}};

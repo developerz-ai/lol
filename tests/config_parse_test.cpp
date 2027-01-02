@@ -587,6 +587,20 @@ TEST_CASE("config: a file that is written anew keeps the marks of lol on the web
         CHECK(text.find("# none yet") == text.rfind("# none yet"));
         CHECK(text.contains("\n# mine\n# below\n"));
     }
+    SECTION("and takes no line of a key for a comment") {
+        const auto key = std::string{"key = \"\"\"\n#secret\n  # of\n\"\"\"\n"};
+        const auto gone = [&](Config& c) {
+            add_row(c);
+            c.providers.erase(c.providers.begin());
+        };
+        const auto text = Saved{
+            "# mine\n[old]\nurl = \"https://old.example\"\n" + key + "# below\n" + zai +
+            std::string{
+                kBlock}}.after(gone);
+        CHECK(text.contains("\n# mine\n# below\n"));
+        CHECK_FALSE(text.contains("#secret"));
+        CHECK_FALSE(text.contains("# of"));
+    }
     SECTION("below as many lines of comments as a file can have") {
         // Each of them began a new search for the marks: minutes, and ctest ends this after two.
         std::string many;

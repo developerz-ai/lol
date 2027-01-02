@@ -47,8 +47,8 @@ export function NameField(props: {
   let early = '';
   let page: HTMLTextAreaElement | undefined;
   const waiting = (): Waiting => {
-    const on = document.activeElement;
-    return { early, isHere: on === field || on === page };
+    const own: readonly unknown[] = [field, page];
+    return { early, isHere: own.includes(document.activeElement) };
   };
   const fault = createMemo(() => faultOf({ dir, typed: typed(), was, list: props.list }));
   const said = (): string | undefined => {
@@ -81,10 +81,9 @@ export function NameField(props: {
     try {
       await props.onName(path, waiting);
     } catch (error) {
-      const { isHere } = waiting();
+      if (waiting().isHere) field.focus();
       setWhy(problemOf(error));
       setIsBusy(false);
-      if (isHere) field.focus();
     }
   };
   return (

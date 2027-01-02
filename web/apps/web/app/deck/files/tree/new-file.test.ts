@@ -181,6 +181,28 @@ const newFile = (it: Driver): void => {
     await it.until(() => fault() === 'Not here.');
     expect(focused()).toBe('notes.txt');
   });
+
+  test('the field for the next name, opened meanwhile, stays as it is', async () => {
+    await open();
+    for (const isRefused of [false, true]) {
+      const answer = await makeLate(isRefused ? 'o.ts' : 'n.ts', isRefused);
+      await key('src', 'ArrowDown');
+      await it.press('New file');
+      // It is another one, and not that of the name that is waited for.
+      await it.until(() => field().value === '' && !field().readOnly);
+      await type('next.ts');
+      answer();
+      await it.until(() =>
+        isRefused ? it.text().includes('Not here.') : names().includes('n.ts'),
+      );
+      await it.settle();
+      expect([field().value, document.activeElement === (field() as never)]).toEqual([
+        'next.ts',
+        true,
+      ]);
+      await fire(field() as never, 'keydown', { key: 'Escape' });
+    }
+  });
 };
 
 describeStage('shells', newFile, { globals: treeGlobals });

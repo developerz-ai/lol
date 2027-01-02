@@ -167,6 +167,12 @@ TEST_CASE("app: setup_command runs nothing that only stands where a command coul
                              "npm ci <dir>",
                              "npm ci [--all]",
                              "npm ci \\",
+                             "npm ci \"a",
+                             "\"npm ci\"",
+                             "\"./src/index.js\",",
+                             "[ \"a\", \"b\" ]",
+                             "[ -d node_modules ]",
+                             "npm ci \"a b\" [--all]",
                              "...",
                              "/init",
                              "docs/setup.md",
@@ -197,6 +203,7 @@ TEST_CASE("app: setup_command runs nothing that only stands where a command coul
     CHECK(line_of(block("Setup", "sh", "CI=1 npm ci")) == "CI=1 npm ci");
     CHECK(line_of(block("Setup", "shell", "cd web && npm ci")) == "cd web && npm ci");
     CHECK(line_of(block("Setup", "zsh", "./setup.py")) == "./setup.py");
+    CHECK(setup_command(block("Setup", "zsh", "npm ci")).value_or(SetupCommand{}).shell == "zsh");
     CHECK(line_of(block("Setup", "bash title=\"once\"", "npm ci  # [deps]")) == "npm ci  # [deps]");
     CHECK(line_of("## Setup\n~~~bash\nnpm ci\n~~~\n") == "npm ci");
     CHECK(line_of("## Setup\n```json\n{}\n```\n```bash\nnpm ci\n```\n") == "npm ci");
@@ -206,7 +213,17 @@ TEST_CASE("app: setup_command runs nothing that only stands where a command coul
     CHECK(line_of(block("Commands", "", "/opt/shop/bin/setup")) == "/opt/shop/bin/setup");
     CHECK(line_of("- Setup command: `scripts/setup.sh`\n") == "scripts/setup.sh");
     CHECK(line_of(block("Setup", "", "sqlite3 dev.db < seed.sql")) == "sqlite3 dev.db < seed.sql");
-    CHECK(line_of(block("Setup", "", "[ -d node_modules ] || npm ci")).empty()); // not by its look
+    for (const auto* line : {"[ -d node_modules ] || npm ci",
+                             "[[ ! -f .env ]] && cp .env.example .env",
+                             R"("./my tools/setup.sh")",
+                             R"('/opt/my tools/bin/setup' --all)",
+                             R"(./my\ tools/setup.sh)",
+                             R"(./setup.sh "deps [local]" '<all>')",
+                             R"(NODE_OPTIONS="--a --b" npm ci)"}) {
+        CHECK(line_of(block("Setup", "", line)) == line);
+        CHECK(line_of(block("Commands", "", std::format("{}   # install deps", line))) ==
+              std::format("{}   # install deps", line));
+    }
     CHECK(line_of(block("Setup", "", "test -d x || [ -d y ]")) == "test -d x || [ -d y ]");
 }
 
@@ -281,6 +298,37 @@ TEST_CASE("app: the setup is read from AGENTS.md where CLAUDE.md names none", "[
     const auto both = ensure_worktree(root, "both", git.runner(), git.runner());
     REQUIRE(both.has_value());
     CHECK(slurp(both->path / "setups") == "claude\n");
+}
+
+TEST_CASE("app: the setup runs in the shell its block names, or in sh without that one", "[app]") {
+    for (const bool is_there : {true, false}) {
+        TempDir dir;
+        GitRunner git{dir.path()};
+        const auto root = make_repo(git, dir.path(), false);
+        write_file(root / "CLAUDE.md", "## Setup\n```zsh\ntypeset -a deps=(one two)\n```\n");
+        git.git(root, {"add", "CLAUDE.md"});
+        git.git(root, {"commit", "-q", "-m", "setup"});
+        const auto bin = dir.path() / "bin";
+        write_file(bin / "zsh", "#!/bin/sh\n");
+        if (is_there) {
+            std::filesystem::permissions(bin / "zsh", std::filesystem::perms::owner_all);
+        } else if (std::filesystem::exists("/bin/zsh") || std::filesystem::exists("/usr/bin/zsh")) {
+            continue; // every Mac has it
+        }
+        const auto own = std::format("{}:/usr/bin:/bin", bin.string());
+        const lol::test::ScopedEnv path{{"PATH", own.c_str()}};
+        std::string shell;
+        const auto wt = ensure_worktree(
+            root, "wt", git.runner(), [&](std::span<const std::string> argv, const auto&) {
+                shell = argv.front();
+                CommandResult done;
+                done.exit = 0;
+                return std::expected<CommandResult, std::string>{std::move(done)};
+            });
+        INFO((wt ? std::string{} : wt.error().message));
+        REQUIRE(wt.has_value());
+        CHECK(shell == (is_there ? "zsh" : "sh"));
+    }
 }
 
 TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
