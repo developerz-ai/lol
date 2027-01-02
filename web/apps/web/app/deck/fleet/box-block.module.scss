@@ -64,6 +64,12 @@
   color: t.role('fg-strong');
   text-decoration: none;
 
+  // For a finger all of its row leads there, not its letters alone.
+  @include t.respond-down(md) {
+    display: block;
+    padding-block: t.rem(10px);
+  }
+
   &:hover {
     color: t.role('fg-strong');
     text-decoration: underline;

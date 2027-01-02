@@ -9,6 +9,7 @@ import { iconArrowRight } from '@ultimat3/ui/icons/arrow-right';
 import { iconArrowUp } from '@ultimat3/ui/icons/arrow-up';
 import { iconClipboardPaste } from '@ultimat3/ui/icons/clipboard-paste';
 import { For, onCleanup } from 'solid-js';
+import { keepFocus } from '../parts/keep-focus';
 import { useT } from '../parts/text';
 import { later } from './browser-host';
 import styles from './key-bar.module.scss';
@@ -24,8 +25,6 @@ export interface KeyBarProps {
 }
 
 const SIGNS = ['|', '/', '-', '~'] as const;
-
-const keepFocus = (event: MouseEvent): void => event.preventDefault();
 
 function Key(props: {
   readonly label: string;

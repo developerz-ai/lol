@@ -17,6 +17,7 @@ import {
   untrack,
 } from 'solid-js';
 import { asShown } from '../../parts/from-relay';
+import { keepFocus } from '../../parts/keep-focus';
 import { PathText } from '../../parts/path-text';
 import { useT } from '../../parts/text';
 import { FileIcon } from '../file-icon';
@@ -32,8 +33,6 @@ const SWITCHES: readonly (readonly [Exclude<keyof Sought, 'text'>, IconGlyph])[]
   ['isWord', iconWholeWord],
   ['isPattern', iconRegex],
 ];
-
-const keepFocus = (event: MouseEvent): void => event.preventDefault();
 
 export interface SearchSideProps {
   readonly search: Search;
