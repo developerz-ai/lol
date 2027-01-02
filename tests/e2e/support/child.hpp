@@ -93,6 +93,7 @@ struct Captured {
     Exit exit;
     std::string out;
     std::string err;
+    std::string log; // the end of lol's own, which alone has the why of what it left out
 };
 
 [[nodiscard]] std::expected<Captured, std::string>

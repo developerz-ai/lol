@@ -2,7 +2,12 @@
 
 #include "fixture_repo.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <format>
+#include <fstream>
+#include <iterator>
+#include <utility>
 
 #ifndef LOL_E2E_BINARY
 #error "LOL_E2E_BINARY must name the lol binary (set by CMake)"
@@ -77,7 +82,11 @@ std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& 
                                            child->out(),
                                            child->err()));
     }
-    return Captured{.exit = *exit, .out = child->out(), .err = child->err()};
+    std::ifstream file(home() / ".lol" / "logs" / "lol.log");
+    std::string log{std::istreambuf_iterator<char>(file), {}};
+    constexpr std::size_t kEnd = 4000;
+    log.erase(0, log.size() - std::min(log.size(), kEnd));
+    return Captured{.exit = *exit, .out = child->out(), .err = child->err(), .log = std::move(log)};
 }
 
 std::expected<Child, std::string> LolWorld::start(const std::filesystem::path& cwd,
@@ -107,11 +116,12 @@ std::optional<Exit> quit(Child& repl) {
 }
 
 std::string show(const Captured& c) {
-    return std::format("exit {} (signal {})\n--- stdout\n{}\n--- stderr\n{}",
+    return std::format("exit {} (signal {})\n--- stdout\n{}\n--- stderr\n{}\n--- lol.log\n{}",
                        c.exit.code,
                        c.exit.signal,
                        c.out,
-                       c.err);
+                       c.err,
+                       c.log);
 }
 
 } // namespace lol::e2e

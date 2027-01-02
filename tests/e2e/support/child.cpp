@@ -440,7 +440,7 @@ std::expected<Captured, std::string> run_capture(std::vector<std::string> argv,
     if (!exit) {
         return std::unexpected(std::format("timed out after {} ms", timeout.count()));
     }
-    return Captured{.exit = *exit, .out = child->out(), .err = child->err()};
+    return Captured{.exit = *exit, .out = child->out(), .err = child->err(), .log = {}};
 }
 
 std::vector<std::string> inherited_env() {

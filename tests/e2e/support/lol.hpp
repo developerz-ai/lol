@@ -66,7 +66,7 @@ private:
 // before it took the terminal back from a command. Empty when it is still there after a minute.
 [[nodiscard]] std::optional<Exit> quit(Child& repl);
 
-// "exit N" + both streams, for assertion messages.
+// "exit N" + both streams + the end of the log, for assertion messages.
 [[nodiscard]] std::string show(const Captured& c);
 
 } // namespace lol::e2e
