@@ -92,6 +92,15 @@ struct Unanswered {
     std::string said; // its first line, cut
 };
 
+// A review that asks for something: it requests changes, or a person's has words of its own beside
+// its threads. By a person of the repository or a bot, and not taken back by a later approval.
+struct Review {
+    std::string id;
+    std::string author;
+    std::string said;     // its first line, cut; may be empty
+    bool changes = false; // it requests them
+};
+
 // Those among `comments` (answers marked: threads.hpp); never the PR author's own.
 [[nodiscard]] std::vector<Unanswered> unanswered_of(std::span<const ConversationComment> comments,
                                                     std::string_view opener,
@@ -122,6 +131,7 @@ struct PrFacts {
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
     std::vector<Unanswered> unanswered;                        // of the whole conversation
+    std::vector<Review> reviews;                               // of the newest 100
     std::vector<std::string> changes_by; // whose latest review requests changes
     std::vector<std::string> unapproved; // workflows that wait for a maintainer to allow them
     std::string dropped; // the merge queue's last drop, in words; empty: none, or an earlier head's

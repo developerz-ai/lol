@@ -377,6 +377,13 @@ std::string to_json(const WorkState& state) {
     if (!state.plan.empty()) {
         o["plan"] = state.plan;
     }
+    if (const auto& [prs, told] = state.reviews; !prs.empty()) {
+        json::object shown;
+        for (const auto& [what, updated] : told) {
+            shown[what] = updated;
+        }
+        o["reviews"] = json::object{{"prs", array_of(prs)}, {"told", std::move(shown)}};
+    }
     // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
     return simd::valid_utf8(json::serialize(o));
 }
@@ -433,6 +440,15 @@ WorkState work_state_from(std::string_view text) {
                       .rows = list_at(v->get_object(), "rows")};
     }
     state.plan = text_at(*o, "plan");
+    if (const auto* v = o->if_contains("reviews"); v != nullptr && v->is_object()) {
+        const auto& reviews = v->get_object();
+        state.reviews.prs = list_at(reviews, "prs");
+        if (const auto* told = reviews.if_contains("told"); told != nullptr && told->is_object()) {
+            for (const auto& [what, updated] : told->get_object()) {
+                state.reviews.told.emplace_back(what, text_at(told->get_object(), what));
+            }
+        }
+    }
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {

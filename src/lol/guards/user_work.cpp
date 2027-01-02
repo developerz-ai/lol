@@ -358,14 +358,6 @@ bool each_part(std::string_view words, Visit visit) {
     return false;
 }
 
-// Calls `asked(part)` for each part of `words` that asks for a removal, until it returns true.
-template <class Asked>
-bool removal_parts(std::string_view words, Asked asked) {
-    return each_part(words, [&asked](std::string_view part, Part kind) {
-        return kind == Part::asks && asked(part);
-    });
-}
-
 // Where a part that asks names what stays: "delete everything except notes.txt".
 std::size_t exception_at(std::string_view part) {
     static constexpr WordList kExcept{
@@ -452,15 +444,7 @@ bool names_the_untracked(std::string_view part) {
 } // namespace
 
 bool asks_to_remove(std::string_view words) {
-    return removal_parts(words, [](std::string_view) { return true; });
-}
-
-bool asks_to_remove_all(std::string_view words) {
-    return removal_parts(words, names_the_whole);
-}
-
-bool asks_to_remove_untracked(std::string_view words) {
-    return removal_parts(words, names_the_untracked);
+    return each_part(words, [](std::string_view, Part kind) { return kind == Part::asks; });
 }
 
 bool names(std::string_view words, std::string_view file) {

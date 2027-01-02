@@ -37,10 +37,21 @@ enum class FormState : std::uint8_t {
     cancelled,
 };
 
+// What typing finds of a row besides what it shows.
+struct Beyond {
+    std::string whole; // what the row has room for the start of
+    std::string said;  // found word for word alone: in a long text any letters follow each other
+};
+
 class Picker {
 public:
-    // `numbered`: rows show 1…9 and a digit picks that row at once (`/resume`).
-    Picker(std::string title, std::vector<std::string> items, bool numbered = false);
+    // `numbered`: rows show 1…9 and a digit picks that row at once (`/resume`). `beyond`: one for
+    // each item, or none. Rows that have the words as typed come first, then those that `said`
+    // them, then what fuzzy_score finds; equal ones stay in their order.
+    Picker(std::string title,
+           std::vector<std::string> items,
+           bool numbered = false,
+           std::vector<Beyond> beyond = {});
     // Models in blocks, searched as people type them.
     Picker(std::string title, ModelList models);
 
@@ -63,6 +74,7 @@ private:
 
     std::string title_;
     std::vector<std::string> items_;
+    std::vector<Beyond> beyond_;      // `whole` with the item before it, `said` in small letters
     std::optional<ModelList> models_; // in place of `items_`
     bool numbered_ = false;
     std::string query_;
@@ -122,10 +134,11 @@ struct SessionSummary {
 
 // NOLINTEND(readability-redundant-member-init)
 
-// The rows for a Picker of that many columns, each whole in it. In a narrow one the plan's name
-// goes first, then the end of the titles, down to 20 columns, then row by row the PRs, the tokens
-// and, in one of about 50 columns, the progress; the end of a long reason goes before that. The
-// start of the state and of the title stay.
+// The rows for a Picker of that many columns, each whole in it. The titles have 30 columns, and
+// what the widest row leaves of a wide one. In a narrow one the plan's name goes first, then the
+// end of the titles, down to 20 columns, then row by row the PRs, the tokens and, in one of about
+// 50 columns, the progress; the end of a long reason goes before that. The start of the state and
+// of the title stay.
 [[nodiscard]] std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions,
                                                    std::size_t width);
 

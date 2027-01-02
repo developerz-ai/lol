@@ -3,6 +3,7 @@
 #include "lol/config/private_dir.hpp"
 #include "lol/os/fd.hpp"
 #include "lol/store/process.hpp"
+#include "lol/store/sql.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -103,6 +104,10 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
                                     "Try again",
                                     path.string()));
         case Taken::failed:
+            if (errno == ENOLCK || errno == ENOSYS || errno == EOPNOTSUPP) {
+                return std::unexpected(
+                    detail::cannot_open(locks_dir, {.error = errno, .locks = true}));
+            }
             return fail(Code::io, std::format("cannot lock {}: {}", path.string(), errno_text()));
         }
         // The holder we raced may have unlinked this inode just before we locked it: only a lock

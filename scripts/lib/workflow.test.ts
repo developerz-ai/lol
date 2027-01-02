@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { jobIds, jobRuns, parseLegs, parseWebLegs } from './workflow';
+import { jobIds, jobRuns, parseLegs, parseMacosLegs, parseWebLegs } from './workflow';
 
 const yaml = `
 on: push
@@ -38,6 +38,21 @@ test("web/'s legs are their own list: none is taken for a compiler's leg, or the
   const web = '        - { name: web-unit, part: "unit,contract 1/2" }\n';
   expect(parseWebLegs(yaml + web)).toEqual([{ name: 'web-unit', part: 'unit,contract 1/2' }]);
   expect(parseLegs(yaml + web)).toEqual(parseLegs(yaml));
+});
+
+test("macOS's machines are their own list too", () => {
+  const macos = [
+    '        - { macos: 1, part: 1/2, args: "" }',
+    '        - { macos: e2e, part: e2e, args: "-R ^e2e/", nightly: true }',
+    '',
+  ].join('\n');
+  expect(parseMacosLegs(yaml + macos)).toEqual([
+    { name: '1', part: '1/2', args: '', nightly: false },
+    { name: 'e2e', part: 'e2e', args: '-R ^e2e/', nightly: true },
+  ]);
+  expect(parseMacosLegs(yaml)).toEqual([]);
+  expect(parseLegs(yaml + macos)).toEqual(parseLegs(yaml));
+  expect(parseWebLegs(yaml + macos)).toEqual([]);
 });
 
 test('job ids', () => {

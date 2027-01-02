@@ -142,7 +142,7 @@ lol reads what each source exposes, no config. Built, all three:
 
   | Vendor | How it caches | What lol does |
   |---|---|---|
-  | Claude (Anthropic, a gateway, OpenRouter) | at marks, 4 at most, 20 blocks back | tools, system, the last two user turns; an hour long once an agent waited over 5 minutes between two calls |
+  | Claude (Anthropic, a gateway, OpenRouter) | at marks, 4 at most, 20 blocks back | tools, system, the last two user turns; while an agent waits for its own work, Anthropic's own API is asked to read the cache again every 4 minutes; anywhere else, and after the user's pauses, the marks last an hour once an agent waited over 5 minutes between two calls |
   | Qwen (Alibaba, OpenRouter) | at marks; without them, not surely | system and the last two turns |
   | OpenAI before GPT-5.6 | by itself, writing is free; `prompt_cache_key` keeps a conversation on one machine | the key, one per agent; the system prompt first in `input`, as `instructions` are billed uncached |
   | OpenAI from GPT-5.6 on | by itself, writing costs a quarter more; the key says who may read it | one key for the session, and a mark (`prompt_cache_breakpoint`) where the part that agents of one role share ends, so a worker reads the prompt and tools the one before it wrote; a one-shot call (judge, pulse) says `prompt_cache_options: {mode: explicit}`, marks nothing and pays for no writing |

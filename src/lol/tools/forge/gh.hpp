@@ -72,6 +72,28 @@ struct MergeWatch : WaitHandle {
     std::atomic<bool> outdone = false;
 };
 
+// A PR that waits for a person's review (review.cpp), as it stands now, for whoever shows it.
+struct InReview {
+    std::int64_t pr = 0;
+    std::string url;
+    std::string head_sha;
+    std::string state; // kWaitsForReview · open · merged · closed
+    std::string said;  // for the user, when main does not hear of it; else empty
+};
+
+inline constexpr std::string_view kWaitsForReview = "waits for review";
+
+// What the next lol on this session needs to go on with those of the project.
+struct ReviewsKept {
+    std::vector<std::string> prs;                          // urls
+    std::vector<std::pair<std::string, std::string>> told; // ForgeState::note_told
+};
+
+// The looks at a PR that waits for a person's review (review.cpp).
+struct ReviewWatch : WaitHandle {
+    bool of_project = true; // not of another repository the run works in, too
+};
+
 // What does not change while a session runs: the repository a directory's remote names, its
 // default branch, and the gh login's role there. Read once per session and directory, never per
 // poll or per call.
@@ -121,8 +143,10 @@ public:
 
     // A PR comment shown to an agent of this session, as it read at `updated` (GitHub's
     // updatedAt), or the commits of a PR's branch that are only here: a merge is held for it once,
-    // and once more when it changed. True the first time.
+    // and once more when it changed. Also what is no news to the watch of a review: a thread, a
+    // review, a PR's verdict. True the first time.
     bool note_told(const std::string& what, const std::string& updated);
+    [[nodiscard]] bool told(const std::string& what, const std::string& updated) const;
 
     // The heads of a PR (by its url) whose CI failed for a reason of their own since one passed:
     // how many, with this one.
@@ -164,6 +188,17 @@ public:
     add_watch(std::string base, Landing landing, std::shared_ptr<void> held);
     // The merges into the branch of `watch` after its own, the newest last.
     [[nodiscard]] std::vector<Landing> newer_than(const MergeWatch& watch) const;
+
+    // The watch of a PR (by its url) that waits for a person's review; null when it has one, or
+    // kMostReviews others do.
+    static constexpr std::size_t kMostReviews = 5;
+    [[nodiscard]] std::shared_ptr<ReviewWatch> add_review(const std::string& pr_url,
+                                                          bool of_project);
+    [[nodiscard]] std::vector<std::string> in_review() const; // the urls of those watched
+    // lol merges it itself.
+    void end_review(const std::string& pr_url);
+    [[nodiscard]] ReviewsKept reviews_kept() const;
+
     [[nodiscard]] std::size_t live_waits() const;
     // Tells every pr wait and watch to stop at its next wake (session end).
     void stop_waits() noexcept;
@@ -178,6 +213,16 @@ public:
     // on, for whoever is still there.
     std::chrono::milliseconds merge_hold{std::chrono::minutes(20)};
     int wait_error_limit = 5; // consecutive failed re-checks before the wait wakes with the error
+    // Told when a PR begins to wait for a person's review and when that is over, from any thread.
+    // Empty: this lol ends with its run, and watches none.
+    std::function<void(const InReview&)> on_review;
+    // The project's checkout, for those looks: a worker's worktree may be gone by then.
+    std::filesystem::path home;
+    // People take hours, and a look costs of the hourly quota the user's own gh has, too. `first`
+    // is also how long nothing new must come before main is woken: a review has many comments.
+    std::chrono::milliseconds review_first{std::chrono::minutes(1)};
+    std::chrono::milliseconds review_max{std::chrono::minutes(5)};
+    std::chrono::hours review_most{std::chrono::days(7)};
     // GitHub's rate limits (403/429, the secondary limit): a refused call is asked again after
     // Retry-After when gh shows one, else after rate_backoff doubling each time, plus up to a
     // fifth of jitter; at most rate_retries times. `sleep` null: a timer on the caller's executor.
@@ -197,8 +242,8 @@ private:
     std::map<std::pair<std::int64_t, std::string>, Unknown> unknown_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
-    std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
-    std::map<std::string, std::set<std::string>> red_;   // by PR url: heads that failed in a row
+    std::map<std::string, std::string> told_;          // comment id, its updatedAt
+    std::map<std::string, std::set<std::string>> red_; // by PR url: heads that failed in a row
     std::map<std::string, Conversation> conversations_;
     std::map<std::int64_t, std::string> receipts_;
     std::map<std::filesystem::path, RepoInfo> repos_; // by cwd: its remote names the repository
@@ -206,6 +251,7 @@ private:
     std::set<std::string> merging_;                        // PR urls
     std::map<std::string, std::vector<Landing>> landings_; // by base: all watched, by `merged`
     std::vector<std::shared_ptr<MergeWatch>> watches_;     // oldest first
+    std::map<std::string, std::shared_ptr<ReviewWatch>> reviews_; // by PR url
 };
 
 class GhRunner {

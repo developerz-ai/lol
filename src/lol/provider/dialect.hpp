@@ -10,6 +10,7 @@
 #include "lol/provider/request.hpp"
 
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace lol::provider {
@@ -20,6 +21,9 @@ namespace lol::provider {
 [[nodiscard]] net::Request encode_openai_responses(const Endpoint& endpoint,
                                                    const Request& request);
 [[nodiscard]] net::Request encode(const Endpoint& endpoint, const Request& request);
+
+// What a reply to Request::keep_warm, which is no stream, says it took; nullopt: it is none.
+[[nodiscard]] std::optional<Usage> usage_of_warming(std::string_view body);
 
 // The thinking form an Anthropic-format request uses for its model: Endpoint::thinking (learned
 // from a 400), else Request::thinking_form (the list), else thinking_form_for(model).

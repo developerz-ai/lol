@@ -9,6 +9,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/tools/forge/gh.hpp"
 #include "lol/tools/state.hpp"
 
 #include <cstdint>
@@ -86,6 +87,7 @@ struct WorkState {
     bool estimated = false; // part of what the session used is lol's own count
     LastReport last{};
     std::string plan{}; // the directory of one the session wrote and has not built: for /feature
+    tools::forge::ReviewsKept reviews{}; // PRs that wait for a person's review
 };
 
 [[nodiscard]] std::string to_json(const WorkState& state);

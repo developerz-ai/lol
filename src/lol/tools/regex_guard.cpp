@@ -317,6 +317,34 @@ bool exact_in_bytes(std::string_view p) {
     return true;
 }
 
+std::string with_quotes_as_text(std::string_view p) {
+    std::string out;
+    for (std::size_t i = 0; i < p.size();) {
+        const auto rest = p.substr(i);
+        const auto size = rest.starts_with("\\Q")  ? quoted_end(p, i) - i
+                          : rest.starts_with('\\') ? std::size_t{2}
+                                                   : std::size_t{1};
+        const bool quote = rest.starts_with("\\'") || rest.starts_with("\\`");
+        out += rest.substr(quote ? 1 : 0, quote ? 1 : size);
+        i += size;
+    }
+    return out;
+}
+
+bool names_cr(std::string_view p) {
+    bool found = p.contains('\r');
+    each_escape(p, [&found](std::string_view escape) {
+        constexpr std::array<std::string_view, 5> kSpelled{"r", "x0d", "x{d}", "x{0d}", "cm"};
+        found = found || std::ranges::any_of(kSpelled, [escape](std::string_view cr) {
+                    return std::ranges::equal(escape.substr(0, cr.size()), cr, [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) == b;
+                    });
+                });
+        return !found;
+    });
+    return found;
+}
+
 std::string required_literal(std::string_view p) {
     std::string best;
     std::string run;

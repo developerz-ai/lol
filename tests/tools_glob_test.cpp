@@ -336,6 +336,58 @@ TEST_CASE("glob: a file .gitignore hides is no \"there is none\"", "[tools][glob
           "box1/.env.box, box2/.env.box, box3/.env.box, box4/.env.box and 4 more]");
 }
 
+TEST_CASE("glob: a directory in brackets is found by its name", "[tools][glob]") {
+    // `app/[slug]/page.tsx` was the class of s, l, u and g: "no files match" a path that was there.
+    ToolHarness h;
+    touch(put(h.dir, "app/[slug]/page.tsx", "x"), 2);
+    touch(put(h.dir, "app/s/page.tsx", "x"), 1);
+    const auto found = [&h](const char* pattern) {
+        return h.call(glob_tool(), {{"pattern", pattern}}).content;
+    };
+    CHECK(found("app/[slug]/page.tsx") == "app/[slug]/page.tsx");
+    CHECK(found("app/[slug]/**") == "app/[slug]/page.tsx");
+    CHECK(found("**/[slug]/*.tsx") == "app/s/page.tsx\napp/[slug]/page.tsx");
+    CHECK(found("app/[rs]/*.tsx") == "app/s/page.tsx"); // no such directory: a class
+    CHECK(found("app/[slug]/*.css") == "no files match app/[slug]/*.css");
+}
+
+TEST_CASE("glob: a tracked file that an ignore rule hides is named when nothing matches",
+          "[tools][glob]") {
+    // Failure first: in a directory the walk never enters, it was "no files match" and no word
+    // more.
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "/conf/\n");
+    (void)put(h.dir, "conf/app.example.yml", "x");
+    (void)put(h.dir, "conf/app.yml", "x");
+    REQUIRE_FALSE(
+        h.call(bash_tool(), {{"command", "git init -q && git add -f conf/app.example.yml"}})
+            .is_error);
+    CHECK(h.call(glob_tool(), {{"pattern", "**/app*.yml"}}).content ==
+          "no files match **/app*.yml\n[not listed, .gitignore hides it: conf/app.example.yml]");
+    std::filesystem::remove(h.dir / "conf/app.example.yml"); // in the index alone: no file
+    CHECK(h.call(glob_tool(), {{"pattern", "**/app*.yml"}}).content ==
+          "no files match **/app*.yml");
+}
+
+TEST_CASE("glob: a repository in the tree goes by its own ignore files", "[tools][glob]") {
+    // A submodule's files were hidden by the rules of the repository around it, which git never
+    // asks there.
+    ToolHarness h;
+    (void)put(h.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    (void)put(h.dir, ".gitignore", "*.gen.c\n");
+    (void)put(h.dir, "a.gen.c", "x");
+    (void)put(h.dir, "sub/.git/HEAD", "ref: refs/heads/main\n");
+    (void)put(h.dir, "sub/.git/info/exclude", "mine.c\n");
+    (void)put(h.dir, "sub/.gitignore", "out.c\n");
+    for (const auto* name : {"sub/b.gen.c", "sub/mine.c", "sub/out.c", "sub/src/mine.c"}) {
+        (void)put(h.dir, name, "x");
+    }
+    CHECK(h.call(glob_tool(), {{"pattern", "**/*.c"}}).content == "sub/b.gen.c");
+    // What the search tools are told holds in every repository below.
+    (void)put(h.dir, ".ignore", "b.*\n");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/*.c"}}).content.starts_with("no files match"));
+}
+
 TEST_CASE("glob: a pattern outside the path is listed from its own root", "[tools][glob]") {
     ToolHarness h;
     touch(put(h.dir, "a/in.ts", "x"), 3);

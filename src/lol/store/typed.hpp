@@ -30,4 +30,8 @@ add(Db& db, std::int64_t session_id, std::string_view repo, std::string_view lin
 [[nodiscard]] Result<std::vector<std::string>>
 lines(Db& db, std::string_view repo, std::span<const std::int64_t> except = {});
 
+// What was entered in the session, oldest first, up to `bytes` of it: for a search over sessions.
+[[nodiscard]] Result<std::vector<std::string>>
+of_session(Db& db, std::int64_t session_id, std::size_t bytes);
+
 } // namespace lol::store::typed

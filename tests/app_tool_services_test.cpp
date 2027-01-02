@@ -4,6 +4,7 @@
 #include "lol/store/db.hpp"
 #include "lol/store/heavy.hpp"
 
+#include "support/agent_fakes.hpp"
 #include "support/temp_dir.hpp"
 #include "support/tools_fakes.hpp"
 
@@ -210,6 +211,29 @@ TEST_CASE("heavy queue: a command that waits is told of once, with who has the s
     REQUIRE(over(three));
     CHECK(three.get().has_value());
     CHECK(told.size() == 2);
+}
+
+TEST_CASE("page reader: what of a long page was not read stands in the answer", "[app]") {
+    namespace fakes = lol::agent::test;
+    fakes::FakeProvider model;
+    PageReader reader(
+        model, [] { return std::string("cheap"); }, "Question: {{question}}\nPage:\n{{page}}");
+    const auto ask = [&](std::string_view page) {
+        return fakes::run_async([&](auto) { return reader.answer("which version?", page); });
+    };
+    model.push(fakes::say("2.1"));
+    CHECK(ask("version 2.1") == "2.1");
+    model.push(fakes::say("2.1"));
+    const auto cut = ask(std::string(700UZ * 1024, 'p'));
+    REQUIRE(cut);
+    CHECK(cut->starts_with("2.1\n"));
+    CHECK(cut->contains("only the first 200 KB of 700 KB were read"));
+    const auto sent = model.requests();
+    REQUIRE(sent.size() == 2);
+    // Failure first: 169k tokens went out whole, and the reply's 4,096 were all thinking.
+    CHECK(fakes::last_text(sent[1]).size() < 201UZ * 1024);
+    CHECK(sent[1].reasoning == provider::Reasoning::low);
+    CHECK(sent[1].max_tokens >= 8192);
 }
 
 TEST_CASE("gate commands: the lines of the Commands block that say gate", "[app]") {

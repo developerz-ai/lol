@@ -413,6 +413,53 @@ TEST_CASE("e2e: lol -p --json sends the questions as an ask event before done", 
     CHECK(events.back().at("exit").as_int64() == 4);
 }
 
+namespace {
+
+const std::string kBlocked = report("README.md is fixed. The deploy is blocked: no DEPLOY_TOKEN");
+constexpr std::string_view kNobody = "Nobody is at the keyboard: an `ask` ends the run";
+
+} // namespace
+
+TEST_CASE("e2e: lol -p that reports a missing key as blocked is sent back, and ends with exit 4",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Say{kBlocked}},
+         {Call{
+             "t0",
+             "ask",
+             R"({"questions":[{"q":"Where is DEPLOY_TOKEN?","options":["I set it now","skip the deploy"]}]})"}},
+         {Say{report("GUESSED")}}});
+    model.judge(
+        {ScriptedModel::not_met("end with `ask`, naming DEPLOY_TOKEN"), ScriptedModel::met()});
+    Repl world{model};
+    const auto ran = world.world().run(world.root(), {"-p", "fix the readme, then deploy"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    // Failure first: the judge took the report for done, as it could not know that an answer was
+    // to be had, and a script read exit 0 for a deploy that never was.
+    CHECK(world.asked_with(kNobody) == 1);
+    CHECK(ran->exit.code == 4);
+    CHECK(ran->out.contains("1. Where is DEPLOY_TOKEN?"));
+    CHECK_FALSE(ran->out.contains("GUESSED"));
+    CHECK(model.judge_calls() == 1); // the question is the end: no verdict on it
+}
+
+TEST_CASE("e2e: at the prompt a run that reports a missing key as blocked is over", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{kBlocked}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("/goal fix the readme, then deploy");
+    REQUIRE(repl.done());
+    CHECK(repl.shows("no DEPLOY_TOKEN"));
+    // There `ask` is refused after the first change: a judge told otherwise would send it round.
+    CHECK(repl.asked_with(kNobody) == 0);
+    CHECK(model.judge_calls() == 1);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: a worker's ask is refused: it reports the gap to main", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Call{"t0", "task", R"({"prompt":"ASKING-WORKER","why":"test"})"}},

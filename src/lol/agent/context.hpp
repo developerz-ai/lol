@@ -66,11 +66,9 @@ inline constexpr std::size_t kTreeEntries = 200;
 [[nodiscard]] std::string tree_of_paths(std::string_view paths,
                                         std::size_t max_entries = kTreeEntries);
 
-// The one command probe_environment() runs: the branch and counts, the remotes after
-// kRemotesMarker, then the tree's paths after kTreeMarker (tracked and untracked files, ignore
-// rules honoured).
+// What probe_environment() asks git, side by side: the branch and counts, with the remotes after
+// kRemotesMarker, and the tree's paths (tracked and untracked files, ignore rules honoured).
 inline constexpr std::string_view kRemotesMarker = "--- lol remotes ---";
-inline constexpr std::string_view kTreeMarker = "--- lol tree ---";
 
 [[nodiscard]] boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, std::filesystem::path cwd, std::string model, std::string staff);

@@ -96,52 +96,6 @@ std::expected<Url, Error> parse_url(std::string_view text) {
     return url;
 }
 
-std::expected<std::string, Error> join_url(std::string_view base, std::string_view path) {
-    if (!path.starts_with('/')) {
-        return std::unexpected(bad_url("API path must start with '/'"));
-    }
-    // Validated before use: Boost.URL's setters throw on a malformed percent escape.
-    if (auto ref = urls::parse_relative_ref(path); !ref || ref->has_fragment()) {
-        return std::unexpected(bad_url(ref ? "API path has a fragment" : ref.error().message()));
-    }
-    auto parsed = urls::parse_uri(base);
-    if (!parsed) {
-        return std::unexpected(bad_url(parsed.error().message()));
-    }
-    if (!parse_url(base)) {
-        return std::unexpected(bad_url("only http and https are supported"));
-    }
-    urls::url url = *parsed;
-    url.remove_fragment();
-
-    std::string_view extra_query;
-    if (const auto q = path.find('?'); q != std::string_view::npos) {
-        extra_query = path.substr(q + 1);
-        path = path.substr(0, q);
-    }
-    std::string joined(url.encoded_path());
-    while (joined.ends_with('/')) {
-        joined.pop_back();
-    }
-    if (joined.ends_with("/v1") && (path == "/v1" || path.starts_with("/v1/"))) {
-        path.remove_prefix(3);
-    }
-    joined += path;
-    if (joined.empty()) {
-        joined = "/";
-    }
-    url.set_encoded_path(joined);
-    if (!extra_query.empty()) {
-        std::string query(url.encoded_query());
-        if (!query.empty()) {
-            query += '&';
-        }
-        query += extra_query;
-        url.set_encoded_query(query);
-    }
-    return std::string(url.buffer());
-}
-
 std::expected<std::string, Error> resolve_url(std::string_view base, std::string_view reference) {
     auto base_view = urls::parse_uri(base);
     if (!base_view) {

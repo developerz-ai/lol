@@ -38,6 +38,10 @@ std::string trimmed(std::string_view s) {
     return std::string(s);
 }
 
+bool at_work(const WaitHandle& h) {
+    return !h.done && !h.stop;
+}
+
 } // namespace
 
 ForgeState::~ForgeState() {
@@ -100,7 +104,14 @@ std::optional<Blame> ForgeState::judged(std::int64_t job) const {
 
 bool ForgeState::note_told(const std::string& what, const std::string& updated) {
     const std::scoped_lock lock(mutex_);
-    return told_.emplace(what, updated).second;
+    const auto [it, first] = told_.try_emplace(what, updated);
+    return first || std::exchange(it->second, updated) != updated;
+}
+
+bool ForgeState::told(const std::string& what, const std::string& updated) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = told_.find(what);
+    return it != told_.end() && it->second == updated;
 }
 
 std::size_t ForgeState::note_red(const std::string& pr_url, const std::string& sha) {
@@ -211,11 +222,58 @@ std::vector<ForgeState::Landing> ForgeState::newer_than(const MergeWatch& watch)
     return {std::next(own), there.end()};
 }
 
+std::shared_ptr<ReviewWatch> ForgeState::add_review(const std::string& pr_url, bool of_project) {
+    auto watch = std::make_shared<ReviewWatch>();
+    watch->of_project = of_project;
+    const std::scoped_lock lock(mutex_);
+    std::erase_if(reviews_, [](const auto& r) { return !at_work(*r.second); });
+    if (reviews_.contains(pr_url) || reviews_.size() >= kMostReviews) {
+        return nullptr;
+    }
+    return reviews_.emplace(pr_url, std::move(watch)).first->second;
+}
+
+std::vector<std::string> ForgeState::in_review() const {
+    std::vector<std::string> out;
+    const std::scoped_lock lock(mutex_);
+    for (const auto& [url, watch] : reviews_) {
+        if (at_work(*watch)) {
+            out.push_back(url);
+        }
+    }
+    return out;
+}
+
+void ForgeState::end_review(const std::string& pr_url) {
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = reviews_.find(pr_url); it != reviews_.end()) {
+        it->second->stop = true;
+    }
+}
+
+ReviewsKept ForgeState::reviews_kept() const {
+    ReviewsKept out;
+    const std::scoped_lock lock(mutex_);
+    for (const auto& [url, watch] : reviews_) {
+        if (watch->of_project && at_work(*watch)) {
+            out.prs.push_back(url);
+        }
+    }
+    if (!out.prs.empty()) {
+        // GitHub's ids alone: a verdict, or what is not pushed, is looked at anew.
+        std::ranges::copy_if(told_, std::back_inserter(out.told), [](const auto& told) {
+            return !told.first.contains(' ');
+        });
+    }
+    return out;
+}
+
 std::size_t ForgeState::live_waits() const {
     const auto live = [](const auto& w) { return !w->done.load(); };
     const std::scoped_lock lock(mutex_);
-    return static_cast<std::size_t>(std::ranges::count_if(waits_, live) +
-                                    std::ranges::count_if(watches_, live));
+    return static_cast<std::size_t>(
+        std::ranges::count_if(waits_, live) + std::ranges::count_if(watches_, live) +
+        std::ranges::count_if(reviews_, [&](const auto& r) { return live(r.second); }));
 }
 
 void ForgeState::stop_waits() noexcept {
@@ -225,6 +283,9 @@ void ForgeState::stop_waits() noexcept {
     }
     for (const auto& w : watches_) {
         w->stop = true;
+    }
+    for (const auto& [url, watch] : reviews_) {
+        watch->stop = true;
     }
 }
 

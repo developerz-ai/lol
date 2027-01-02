@@ -69,6 +69,9 @@ struct Request {
     // How the model list says this model takes thinking (Anthropic format); the router sets it per
     // target. Unset: a form learned from a 400, else the model's name decides.
     std::optional<ThinkingForm> thinking_form{};
+    // The levels the model list says this model takes; empty: it does not say. The router sets it
+    // per target.
+    std::vector<Reasoning> efforts{};
     // What `model` is where a gateway says so and the id does not (ModelInfo::stands_for): which
     // quirks, cache marks and thinking it takes goes by this name. The router sets it per target.
     std::string stands_for{};
@@ -82,6 +85,9 @@ struct Request {
     // The agent waited past 5 minutes between two calls once: cache marks last an hour (2x a write,
     // against rewriting all after each gap). The router sets it.
     bool cache_hour = false;
+    // The agent waits, and asks for nothing: what its last request cached, which this one repeats,
+    // is read again and so stays for another five minutes. Router::stream.
+    bool keep_warm = false;
     // How many times as long as usual its server may hold the line and send nothing but keep-alives
     // (Error::silent). The router sets it per target.
     int patience = 1;

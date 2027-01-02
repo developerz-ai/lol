@@ -330,7 +330,7 @@ TEST_CASE("cut: a long line of a file, read and searched", "[tools][read][grep][
 }
 
 TEST_CASE("cut: a long line of a mapped file, where a token's prefix is on the edge",
-          "[tools][read][cut]") {
+          "[tools][read][cut][slow]") {
     // Only the start of the line is read from such a file, so what follows the edge is not known:
     // the letters that say what the secret is may stay, which everybody has, and not one of its
     // own.

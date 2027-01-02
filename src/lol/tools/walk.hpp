@@ -33,10 +33,14 @@ namespace lol::tools::search {
 // (`a/**/b` also matches `a/b`), `[...]` classes with `!`/`^` negation and ranges, `\` escapes.
 [[nodiscard]] bool wildmatch(std::string_view pattern, std::string_view path);
 
-// `{a,b}` alternatives expanded (nested braces too); a pattern without braces is returned as is.
-// More than 1024 alternatives is an error, never a partial list.
+// `{a,b}` alternatives expanded (nested braces too), as a shell does: `{x}` stays as it is. A
+// pattern without braces is returned as is. More than 1024 alternatives is an error, never a
+// partial list.
 [[nodiscard]] std::expected<std::vector<std::string>, std::string>
 expand_braces(std::string_view pattern);
+// The same for a file glob, as rg has it: `*.{c}` is `*.c`.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+expand_glob(std::string_view pattern);
 
 // The longest leading run of '/'-separated segments with no glob metacharacter, and the rest:
 // "src/api/**/*.ts" → {"src/api", "**/*.ts"}.
@@ -59,7 +63,8 @@ public:
     [[nodiscard]] bool empty() const noexcept { return rules_.empty() && !rg_differs_; }
 
     // A line of the file means something else to rg than to git: a lone `!` (nothing to git; to rg
-    // it brings back every name) or a class with a name in it (`[[:digit:]]`).
+    // it brings back every name), a class with a name in it (`[[:digit:]]`) or a brace, which is
+    // one to git.
     [[nodiscard]] bool rg_differs() const noexcept { return rg_differs_; }
 
 private:
@@ -225,6 +230,7 @@ struct WalkStats {
     // `enter` names (with a `/`; "" is the root).
     FirstFew ignored{};
     bool rg_differs = false;    // IgnoreRules::rg_differs of an ignore file it went by
+    bool nested = false;        // a repository below the root, where git's rules around it end
     std::size_t peak_ahead = 0; // the most entries ever listed and not yet emitted
 };
 

@@ -1,7 +1,7 @@
 #include "lol/tools/mcp/gateway.hpp"
 
 #include "lol/config/scrub.hpp"
-#include "lol/tools/fs.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/jsonrpc.hpp"
@@ -133,28 +133,20 @@ std::string place_pictures(ToolResult& r, std::vector<Image> more, std::size_t c
         }
         const auto why = fits ? std::format("is picture {} of this result", number)
                               : std::format("over the {}-byte picture cap", cap);
-        const auto path = ctx.scratch_dir / "mcp" / "images" /
-                          std::format("{}-{}{}",
-                                      safe_stem(ctx.call_id.empty() ? "call" : ctx.call_id),
-                                      number,
-                                      known->second);
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (auto w = ec ? std::expected<void, std::string>(std::unexpected(ec.message()))
-                        : write_private(path, *bytes);
-            !w) {
+        const auto saved = save_result(ctx, "mcp/images", *bytes, known->second);
+        if (!saved) {
             notes += std::format("\n[image {} ({} bytes) {}, and saving it failed: {}]",
                                  type,
                                  bytes->size(),
                                  why,
-                                 w.error());
+                                 saved.error());
             continue;
         }
         notes += std::format("\n[image {} ({} bytes) {}, saved to {}; read it to see it]",
                              type,
                              bytes->size(),
                              why,
-                             path.string());
+                             saved->string());
     }
     return notes;
 }

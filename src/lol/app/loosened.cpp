@@ -1,6 +1,5 @@
 #include "lol/app/loosened.hpp"
 
-#include "lol/app/log.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
@@ -15,14 +14,13 @@
 namespace lol::app {
 
 namespace fs = std::filesystem;
-namespace asio = boost::asio;
 
 namespace {
 
 constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
 
 // What the file `name` holds, scanned as a diff that adds it; nothing for data.
-ProcessShell::Scan scan_as_new(const fs::path& top, std::string_view name) {
+Loosened scan_as_new(const fs::path& top, std::string_view name) {
     std::error_code ec;
     if (name.empty() || !fs::is_regular_file(fs::symlink_status(top / name, ec))) {
         return {};
@@ -43,7 +41,7 @@ ProcessShell::Scan scan_as_new(const fs::path& top, std::string_view name) {
     }
     guards::LooseningScanner scanner;
     scanner.feed(diff);
-    ProcessShell::Scan out{.rows = scanner.finish()};
+    Loosened out{.rows = scanner.finish()};
     out.floors = scanner.floors();
     return out;
 }
@@ -155,78 +153,46 @@ std::string shown(std::vector<guards::Loosening> rows, std::string_view record, 
 
 } // namespace
 
-asio::awaitable<std::optional<Loosened>>
-loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
-    if (commit.empty()) {
-        co_return Loosened{};
+std::optional<Loosened> loosened_by(const std::optional<TreeChange>& change) {
+    if (!change) {
+        return std::nullopt;
     }
-    auto tracked = co_await shell.loosened(commit, cwd);
-    if (!tracked) {
-        log::warn("gate check: git diff: {}", tracked.error());
-        co_return std::nullopt;
-    }
-    Loosened out{.rows = std::move(tracked->rows), .floors = std::move(tracked->floors)};
-    const auto fresh = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
-                                          "git ls-files -z --others --exclude-standard",
-                                          cwd);
-    if (!fresh || fresh->exit_code != 0) {
-        log::warn("gate check: git: {}", fresh ? fresh->output : fresh.error());
-        co_return std::nullopt;
-    }
-    std::string_view listing = fresh->output;
-    if (fresh->truncated) {
-        // The last name may be cut: only whole ones are read, and the report says the rest.
-        listing = listing.substr(0, listing.rfind('\0') + 1);
+    Loosened out{.rows = change->loosened, .floors = change->floors, .top = change->top};
+    if (!change->every_fresh) {
         out.rows.push_back(unscanned_new_files());
     }
-    // The checkout's root on a line, then the names of the new files, each ended by a NUL.
-    const auto eol = std::min(listing.find('\n'), listing.size());
-    out.top = listing.substr(0, eol);
-    listing.remove_prefix(std::min(eol + 1, listing.size()));
-    for (const auto name : std::views::split(listing, '\0')) {
-        auto added = scan_as_new(out.top, std::string_view{name});
+    for (const auto& name : change->fresh) {
+        auto added = scan_as_new(change->top, name);
         std::ranges::move(added.rows, std::back_inserter(out.rows));
         std::ranges::move(added.floors, std::back_inserter(out.floors));
     }
-    co_return out;
+    return out;
 }
 
-asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
-                                           fs::path cwd,
-                                           RunStart start,
-                                           std::optional<Loosened> before,
-                                           std::size_t most) {
-    if (!before || start.commit.empty()) {
-        co_return std::string{};
+std::string
+loosened_rows(const RunChange& change, const std::optional<Loosened>& before, std::size_t most) {
+    if (!before || change.since.empty()) {
+        return {};
     }
-    const auto since = start.commit.substr(0, 12);
-    const auto baseline = co_await gate_baseline(shell, cwd, std::move(start));
-    if (!baseline) { // measured from the start, others' merged work would stand here as the run's
-        log::warn("gate check: baseline: {}", baseline.error());
-        co_return std::format(
-            "Cannot tell what this run changed in the tests since {}: {}", since, baseline.error());
+    if (!change.baseline) {
+        return std::format("Cannot tell what this run changed in the tests since {}: {}",
+                           change.since.substr(0, 12),
+                           change.baseline.error());
     }
-    auto now = co_await loosened_since(shell, cwd, baseline->tree);
+    auto now = loosened_by(change.now);
     if (!now) {
-        co_return std::string{};
+        return {};
     }
-    if (baseline->commits) { // what a commit holds and the tree does not is what a PR would say
-        auto committed = co_await shell.loosened(baseline->tree, std::move(cwd), "HEAD");
-        if (!committed) {
-            log::warn("gate check: git diff: {}", committed.error());
-            co_return std::string{};
-        }
-        for (auto& l : beyond(now->rows, beyond(before->rows, std::move(committed->rows)))) {
-            l.what += " (in a commit; put back in the working tree only)";
-            now->rows.push_back(std::move(l));
-        }
+    for (auto& l : beyond(now->rows, beyond(before->rows, change.committed.loosened))) {
+        l.what += " (in a commit; put back in the working tree only)";
+        now->rows.push_back(std::move(l));
     }
     auto rows = beyond(before->rows, std::move(now->rows));
     tell_floors(before->floors, now->top, rows);
-    std::erase_if(rows, [&baseline](const guards::Loosening& l) {
-        return baseline->unknown.contains(l.file);
+    std::erase_if(rows, [&change](const guards::Loosening& l) {
+        return change.baseline->unknown.contains(l.file);
     });
-    co_return shown(std::move(rows), baseline->tree, most);
+    return shown(std::move(rows), change.baseline->tree, most);
 }
 
 namespace {

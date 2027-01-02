@@ -69,9 +69,6 @@ public:
     // (writes()); nullopt = no edit tool wrote it since (a command did, if anything).
     [[nodiscard]] std::optional<LastWrite> last_write(const std::filesystem::path& path,
                                                       std::uint64_t since = 0) const;
-    // last_write()'s agent.
-    [[nodiscard]] std::optional<std::string> last_writer(const std::filesystem::path& path,
-                                                         std::uint64_t since = 0) const;
     // The files whose last write since then was another agent's than `agent`, repo-relative, with
     // the fingerprint it left; not one whose result is not known.
     [[nodiscard]] std::map<std::string, std::uint64_t> left_by_others(std::string_view agent,
@@ -109,9 +106,12 @@ private:
         std::uint64_t seq = 0;
     };
 
-    // A claim's literal directory part, resolved through symlinked directories like relative().
-    [[nodiscard]] std::string resolve_claim(std::string_view glob) const;
-    [[nodiscard]] std::optional<std::string> owner_locked(std::string_view rel) const;
+    // A claim as it is compared: its names told from its wildcards, and its literal directory part
+    // resolved through symlinked directories like relative().
+    [[nodiscard]] std::string resolve_claim(std::string_view given) const;
+    // A segment that is there as it is spelled is a name: `app/{id}/**`.
+    [[nodiscard]] std::string with_names(std::string_view glob) const;
+    [[nodiscard]] std::optional<std::string> owner_locked(std::string_view path) const;
     [[nodiscard]] std::expected<void, std::string> allowed_locked(std::string_view agent,
                                                                   std::string_view rel) const;
     // A claim of another agent, made before the `seq`-th, that has the path `spelled` names, or all

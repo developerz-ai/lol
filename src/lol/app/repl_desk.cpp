@@ -9,11 +9,13 @@
 #include "lol/app/new_release.hpp"
 #include "lol/app/plan_status.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/stored_history.hpp"
 #include "lol/app/thread.hpp"
 #include "lol/app/unfinished.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
 #include "lol/ui/format.hpp"
@@ -1093,7 +1095,8 @@ void ReplDesk::autocompact(const std::string& typed) {
             options.push_back({.word = word, .means = compacts(word)});
         }
         options.front().means =
-            "the default: 70% of a window over 500k, else when full. Here " + options.front().means;
+            "the default: 200k tokens, or when a smaller window is full. Here " +
+            options.front().means;
         const auto now = session_.autocompact().str();
         if (!std::ranges::contains(options, now, &ui::Choice::Option::word)) {
             // One typed once: in its place among the others.
@@ -1224,7 +1227,7 @@ void ReplDesk::resume(const std::string& args) {
     }
     std::erase_if(*recent, [this](const store::Session& s) { return s.id == session_.id(); });
     if (recent->empty()) {
-        say("/resume: no other session here");
+        say("/resume: no other session here" + session_.of_gone_dirs());
         return;
     }
     std::size_t index = 0;
@@ -1791,6 +1794,39 @@ ui::SessionSummary summary_of(const store::Session& session,
     return out;
 }
 
+namespace {
+
+// The whole titles, and what was typed in each session.
+std::vector<ui::Beyond> beyond_rows(std::span<const store::Session> sessions,
+                                    std::span<const ui::SessionSummary> summaries,
+                                    const std::filesystem::path& file) {
+    constexpr std::size_t kSaid = std::size_t{16} << 10U; // of a session: more is a pasted file
+    constexpr std::chrono::milliseconds kWait{200};       // for a lol.db that somebody locks
+    auto db = store::Db::open_to_read(file, kWait);
+    if (!db) {
+        log::warn("typed lines: {}", db.error().message);
+    }
+    std::vector<ui::Beyond> out;
+    out.reserve(sessions.size());
+    for (std::size_t i = 0; i < sessions.size(); ++i) {
+        ui::Beyond beyond{.whole = ui::show::one_line(summaries[i].title), .said = {}};
+        const auto lines = db ? store::typed::of_session(*db, sessions[i].id, kSaid)
+                              : store::Result<std::vector<std::string>>{};
+        for (const auto& line : lines.value_or(std::vector<std::string>{})) {
+            if (const auto pieces = typed_from_json(line)) {
+                for (const auto& piece : *pieces) {
+                    beyond.said += piece.text;
+                }
+            }
+            beyond.said += '\n'; // no word goes over two lines
+        }
+        out.push_back(std::move(beyond));
+    }
+    return out;
+}
+
+} // namespace
+
 std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
                                                const ui::Style& style,
                                                std::span<const store::Session> sessions,
@@ -1811,7 +1847,10 @@ std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
         return std::unexpected(
             Error{.exit = Exit::config, .message = keys.error().message, .fix = {}});
     }
-    ui::Picker picker{"/resume", ui::resume_rows(summaries, screen.size().cols), true};
+    ui::Picker picker{"/resume",
+                      ui::resume_rows(summaries, screen.size().cols),
+                      true,
+                      beyond_rows(sessions, summaries, paths->db())};
     LeavingKeys leaving(**keys, std::move(leaves));
     auto picked = ui::run_picker(screen, leaving, picker, style);
     screen.set_frame({});

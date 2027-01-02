@@ -4,18 +4,15 @@
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/looks.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
 
-#include <boost/asio/any_io_executor.hpp>
-#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
-#include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
 #include <array>
@@ -41,63 +38,6 @@ namespace lol::tools::forge {
 namespace asio = boost::asio;
 
 namespace {
-
-struct WaitTiming {
-    std::chrono::milliseconds first;
-    std::chrono::milliseconds max;
-    int error_limit = 0;
-};
-
-// However the coroutine that holds this ends: the wait is over, and nobody waits for it any more.
-struct Done {
-    WaitHandle& h;
-
-    explicit Done(WaitHandle& handle) : h(handle) {}
-
-    Done(const Done&) = delete;
-    Done& operator=(const Done&) = delete;
-    Done(Done&&) = delete;
-    Done& operator=(Done&&) = delete;
-
-    ~Done() {
-        h.done = true;
-        h.let_go();
-    }
-};
-
-// When to look again: the pause before a look, each longer than the last, and how many looks in a
-// row failed. (The timing is a copy, so a wait that starts after the runner is gone never reads
-// it.)
-class Looks {
-public:
-    Looks(const asio::any_io_executor& ex,
-          std::shared_ptr<WaitHandle> handle,
-          WaitTiming timing,
-          std::chrono::milliseconds before_first)
-        : timer_(ex), handle_(std::move(handle)), timing_(timing), pause_(before_first) {}
-
-    // Waits for the next look. False: the session is over, and with it the runner.
-    asio::awaitable<bool> next() {
-        timer_.expires_after(pause_);
-        (void)co_await timer_.async_wait(asio::as_tuple(asio::use_awaitable));
-        pause_ = std::min(std::max(pause_ * 2, timing_.first), timing_.max);
-        co_return !handle_->stop;
-    }
-
-    void soon() { pause_ = timing_.first; }
-
-    // How many in a row, once they are too many; else 0.
-    int failed() { return ++errors_ >= timing_.error_limit ? errors_ : 0; }
-
-    void worked() { errors_ = 0; }
-
-private:
-    asio::steady_timer timer_;
-    std::shared_ptr<WaitHandle> handle_;
-    WaitTiming timing_;
-    std::chrono::milliseconds pause_;
-    int errors_ = 0;
-};
 
 // Runs on services.executor. `handle->stop` is set when the session's forge state goes away; it is
 // checked before the runner is first touched and after every suspension, before it is touched
@@ -145,6 +85,7 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                 looks.soon(); // GitHub needs a moment to show it as running
                 continue;
             }
+            note_shown(gh->state(), *s);
             // The merge queue took it from here: what it put on the base is this session's too.
             const auto& f = s->facts;
             const auto watched = f.state == "MERGED" && gh->state().merging(f.url)

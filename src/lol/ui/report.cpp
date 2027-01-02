@@ -77,7 +77,9 @@ std::vector<std::string> pr_items(const std::vector<PrOutcome>& prs) {
 
 std::string report_head(const Report& r, std::size_t width, const Style& style) {
     const auto merged = std::ranges::count(r.prs, "merged", &PrOutcome::state);
-    const auto open = std::ranges::count(r.prs, "open", &PrOutcome::state);
+    const auto open = std::ranges::count_if(r.prs, [](const PrOutcome& pr) {
+        return pr.state == "open" || pr.state == "waits for review";
+    });
     // What a reader wants first stands first: a narrow row loses its end.
     std::string head = text::sanitize(r.outcome);
     if (merged > 0) {

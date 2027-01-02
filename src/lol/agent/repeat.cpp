@@ -75,6 +75,16 @@ std::size_t drawn_name(std::string_view rest) {
     return drawn ? first : 0;
 }
 
+// The size of what makes the name of a call's file the only one, when `rest` starts with it: `-2`
+// of `call_0-2.txt`, `.2` of `call_0.2.log`. 0: it does not.
+std::size_t file_number(std::string_view rest) {
+    if (!rest.starts_with('-') && !rest.starts_with('.')) {
+        return 0;
+    }
+    const auto end = std::min(rest.find_first_not_of("0123456789", 1), rest.size());
+    return end > 1 && rest.substr(end).starts_with('.') ? end : 0;
+}
+
 // How many bytes of `line` from `at` on are another at each run (gist()); 0: none are.
 std::size_t passing(std::string_view line,
                     std::size_t at,
@@ -83,7 +93,7 @@ std::size_t passing(std::string_view line,
     const auto rest = line.substr(at);
     for (const auto name : names) {
         if (!name.empty() && rest.starts_with(name)) {
-            return name.size();
+            return name.size() + file_number(rest.substr(name.size()));
         }
     }
     const char before = at > 0 ? line[at - 1] : ' ';
@@ -255,7 +265,8 @@ std::string_view repeatable(std::string_view tool, std::string_view result) {
 
 std::uint64_t gist(std::string_view result, std::string_view call_id, std::string_view temp) {
     const auto log = call_id.empty() ? std::string{} : tools::safe_stem(call_id);
-    const std::array names{call_id, std::string_view{log}};
+    const auto saved = tools::readable_stem(call_id);
+    const std::array names{call_id, std::string_view{log}, std::string_view{saved}};
     std::uint64_t sum = 0;
     while (!result.empty()) {
         const auto line = next_piece(result, '\n');

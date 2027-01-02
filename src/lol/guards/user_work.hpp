@@ -53,15 +53,6 @@ struct UserWork {
 // name goes. "Write clean code", "a DELETE endpoint" ask for nothing of the user's files.
 [[nodiscard]] bool asks_to_remove(std::string_view words);
 
-// Do they ask for the uncommitted changes or the tree as a whole to go ("discard my changes",
-// "reset everything", "clean up this repo")? Only then may a bulk command (`git checkout .`,
-// `git clean`, `reset --hard`) lose what they name nowhere.
-[[nodiscard]] bool asks_to_remove_all(std::string_view words);
-
-// Do they ask for the untracked files as a whole to go ("remove untracked files")? Then those may
-// go, and no tracked edit.
-[[nodiscard]] bool asks_to_remove_untracked(std::string_view words);
-
 // Do `words` name `file` (its path, its name, or a directory it is in)?
 [[nodiscard]] bool names(std::string_view words, std::string_view file);
 

@@ -74,26 +74,6 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
         .exit_code = ran->exit, .output = std::move(output), .truncated = ran->truncated};
 }
 
-boost::asio::awaitable<std::expected<ProcessShell::Scan, std::string>>
-ProcessShell::loosened(std::string commit, std::filesystem::path cwd, std::string to) {
-    // Named first: GCC 14 cannot compile a braced list with temporaries inside a co_await.
-    std::vector<std::string> argv{
-        "git", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", std::move(commit)};
-    if (!to.empty()) {
-        argv.push_back(std::move(to));
-    }
-    DiffScanner scanner;
-    const auto ran = co_await stream(std::move(argv),
-                                     std::move(cwd),
-                                     [&scanner](std::string_view chunk) { scanner.feed(chunk); });
-    if (!ran) {
-        co_return std::unexpected(ran.error());
-    }
-    Scan out{.rows = scanner.finish()};
-    out.floors = scanner.floors();
-    co_return out;
-}
-
 boost::asio::awaitable<std::expected<void, std::string>>
 ProcessShell::stream(std::vector<std::string> argv,
                      std::filesystem::path cwd,

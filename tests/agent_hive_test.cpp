@@ -9,6 +9,7 @@
 #include "support/agent_fakes.hpp"
 #include "support/platform.hpp"
 #include "support/sanitized.hpp"
+#include "support/tools_fakes.hpp"
 #include <unistd.h>
 
 #include <boost/asio/deferred.hpp>
@@ -351,11 +352,12 @@ TEST_CASE("hive: two worktree workers land two PRs at once, each reported as its
     CHECK(worker.system.contains("WT=.claude/worktrees/auth (branch lol/auth)"));
     CHECK(worker.system.contains("FILES=every file of your worktree"));
     // Its claim is its worktree: inside it wrote, outside it was refused.
-    CHECK(rig.ownership.last_writer(rig.dir.path() / ".claude/worktrees/auth/src/a.cpp") ==
-          "worker:auth");
-    CHECK(rig.ownership.last_writer(rig.dir.path() / ".claude/worktrees/billing/src/a.cpp") ==
-          "worker:billing");
-    CHECK_FALSE(rig.ownership.last_writer(rig.dir.path() / "src/main.cpp"));
+    const auto writer_of = [&rig](const char* path) {
+        return lol::test::must(rig.ownership.last_write(rig.dir.path() / path)).agent;
+    };
+    CHECK(writer_of(".claude/worktrees/auth/src/a.cpp") == "worker:auth");
+    CHECK(writer_of(".claude/worktrees/billing/src/a.cpp") == "worker:billing");
+    CHECK_FALSE(rig.ownership.last_write(rig.dir.path() / "src/main.cpp"));
     CHECK(rig.ownership.roster("main") == "none"); // every claim released
 }
 
@@ -641,7 +643,8 @@ TEST_CASE("hive: a change in another agent's claim is theirs only when their edi
         },
         2);
     INFO(out);
-    CHECK(rig.ownership.last_writer(rig.dir.path() / "lib/a.cpp") == "worker:lib");
+    CHECK(lol::test::must(rig.ownership.last_write(rig.dir.path() / "lib/a.cpp")).agent ==
+          "worker:lib");
     // Its command did lib/b.cpp: reported as its own, and said whose set it is in.
     CHECK(out.contains("files changed outside worker:src's set while it ran, not by another "
                        "agent's edit: lib/b.cpp (in worker:lib's set), lib/c.cpp (in worker:lib's "

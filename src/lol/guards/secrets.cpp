@@ -361,10 +361,6 @@ std::string secrets_pushed(const std::vector<SecretHit>& hits, std::string_view 
         "refused: this push would publish secrets:\n{}fix: {}{}", listed(hits), way_back, kMoveOut);
 }
 
-Verdict check_commit_diff(std::string_view unified_diff) {
-    return secrets_verdict(scan_diff(unified_diff));
-}
-
 namespace {
 
 // `/home/<name>` with nothing under it: a home of this machine's, or a web route (a feed or a

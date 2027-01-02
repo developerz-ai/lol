@@ -64,15 +64,24 @@ TEST_CASE("autocompact: bad arguments are rejected", "[agent][compact]") {
     CHECK(CompactPolicy::parse("auto")->str() == "auto");
 }
 
-TEST_CASE("threshold: over 500k at 70 %, up to 500k only when full, override, off",
-          "[agent][compact]") {
+TEST_CASE("threshold: 200k, or when a smaller window is full, override, off", "[agent][compact]") {
+    // Failure first: a window of 1M compacted at 700k, and every step until then read all of it.
     CompactPolicy automatic;
-    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 700'000);
-    CHECK(compact_threshold(automatic, 200'000, 32'000) == 200'000 - 32'000 - 10'000);
-    CHECK(compact_threshold(automatic, 800'000, 32'000) == 560'000);
-    // The boundary: 500k is still "when full", one token more is a big window.
-    CHECK(compact_threshold(automatic, kBigWindow, 32'000) == 500'000 - 32'000 - 25'000);
-    CHECK(compact_threshold(automatic, kBigWindow + 1, 32'000) == 350'000);
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 200'000);
+    CHECK(compact_threshold(automatic, 500'000, 32'000) == 200'000);
+    CHECK(compact_threshold(automatic, 400'000, 32'000) == 200'000);
+    // A smaller one only when full, less the next reply and a 5 % margin: a summary at 90k costs
+    // more than it saves.
+    CHECK(compact_threshold(automatic, 200'000, 32'000) == 158'000);
+    CHECK(compact_threshold(automatic, 128'000, 32'000) == 89'600);
+    // No window compacts earlier than a smaller one.
+    std::int64_t before = 0;
+    for (std::int64_t window = 100'000; window <= 1'000'000; window += 1'000) {
+        const auto at = compact_threshold(automatic, window, 32'000).value_or(0);
+        CAPTURE(window);
+        CHECK(at >= before);
+        before = at;
+    }
     auto half = *CompactPolicy::parse("50%");
     CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
     CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
@@ -84,9 +93,10 @@ TEST_CASE("threshold: over 500k at 70 %, up to 500k only when full, override, of
     CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 200'000, 32'000));
 
     // A prompt whose whole price jumps from 100k tokens on (Claude Haiku 5.5: five times) is
-    // compacted just before that, never at 70 % of its million; the user's own word stands.
+    // compacted just before that, not at 200k; the user's own word stands.
     CHECK(compact_threshold(automatic, 1'000'000, 32'000, 100'000) == 97'000);
-    CHECK(compact_threshold(automatic, 200'000, 32'000, 272'000) == 200'000 - 32'000 - 10'000);
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000, 272'000) == 200'000);
+    CHECK(compact_threshold(automatic, 200'000, 32'000, 272'000) == 158'000);
     CHECK(compact_threshold(half, 1'000'000, 32'000, 100'000) == 500'000);
     CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 1'000'000, 32'000, 100'000));
 }

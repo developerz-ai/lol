@@ -123,7 +123,7 @@ interface Kept {
  */
 export class RedJobs {
   /** Of the rules that read a log and of the file's shape: a change to them reads the logs again. */
-  private static readonly VERSION = 4;
+  private static readonly VERSION = 5;
   private readonly kept: Kept;
   private readonly asked = new Map<string, Promise<readonly RedJob[]>>();
   private readonly lists = new Map<string, Promise<readonly JobInfo[]>>();

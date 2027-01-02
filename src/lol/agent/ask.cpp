@@ -232,7 +232,7 @@ LocalTool Asking::tool() {
         "only before your first change (the first options are taken after 60 s), and only what you "
         "cannot do without them (a key, an account, where to deploy), cannot undo (money, data) or "
         "cannot recommend (pure taste); never scope, design or approval. With nobody there (-p) "
-        "the run stops for the answers.";
+        "later too: the run stops for the answers.";
     tool.def.schema = ask_schema();
     tool.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return answer(call);

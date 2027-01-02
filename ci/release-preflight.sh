@@ -4,7 +4,7 @@
 # The tag is a version lol releases, annotated, on main, with what it changes for a user in
 # docs/changelog/ (the release notes; a break opens them), its commit green in ci.yml there, a run of
 # every job (the nightly's: the long tests, macOS's end-to-end ones, GCC's newest) green on the same
-# files, its release build on main not red and not still running (the tag's build takes that one's
+# files, with what it left to a pull request's run green in that one, its release build on main not red and not still running (the tag's build takes that one's
 # objects: 2 minutes, not 8), not published yet (a published version is never tagged again), and above
 # every published one: `lol update --pre` takes the highest there is, in the `verify` job as at home,
 # so a lower one would be out before `verify` turned red.
@@ -44,6 +44,7 @@ ci=$(gh run list -R "$repo" --workflow ci.yml --branch main --commit "$sha" --li
 # What only the nightly and a run by hand do. Files count, not the commit: one on the PR's branch, on top
 # of main, has graded the merge too. The newest that ended decides; one that failed for the runner's
 # sake passes by `gh run rerun <id> --failed`.
+again="gh workflow run ci.yml --ref main (a quarter of an hour), then this again"
 tree=$(git rev-parse "$sha^{tree}")
 whole=
 for event in workflow_dispatch schedule; do
@@ -60,9 +61,52 @@ case "$ended" in
 *)
     [ -z "$whole" ] ||
         fail "the run of every job goes on: gh run watch ${whole%% *} --exit-status, then this again"
-    fail "no run of every job on these files: gh workflow run ci.yml --ref main (40 minutes), then this again"
+    fail "no run of every job on these files: $again"
     ;;
 esac
+# A run by hand beside a pull request's leaves out what that one grades (scripts/ci-scope.ts), so every
+# machine's job of this commit's ci.yml has to be green in the one or, where the first has none, in the
+# other. Anything else is a no: no such job, one that was skipped or cancelled, a run that is red.
+jobs_of() { # "<conclusion> <name>" of each job in the run's last attempt
+    gh api "repos/$repo/actions/runs/$1/jobs?per_page=100" --jq '
+        .jobs[] | select(.conclusion != "skipped") | "\(.conclusion) \(.name)"' ||
+        fail "cannot list the jobs of $1: gh run view $1"
+}
+wanted=$(git show "$sha:.github/workflows/ci.yml" | sed -n \
+    -e 's/^ *- { name: \([^,]*\),.*/bin\/check (\1)/p' -e 's/^ *- { macos: \([^,]*\),.*/macos (\1)/p')
+[ -n "$wanted" ] || fail "$sha's .github/workflows/ci.yml names no leg"
+# The names in $1 that have no green job in the list $2.
+without() {
+    printf '%s\n' "$1" | while IFS= read -r job; do
+        printf '%s\n' "$2" | grep -qxF "success $job" || printf '%s\n' "$job"
+    done
+}
+graded=$(jobs_of "${ended%% *}")
+red=$(printf '%s\n' "$graded" | grep -v '^success ' || true)
+[ -z "$red" ] || fail "the run of every job, ${ended%% *}, is not all green: $red"
+missing=$(without "$wanted" "$graded")
+if [ -n "$missing" ]; then
+    left=$(printf '%s\n' "$missing" | paste -sd, - | sed 's/,/, /g')
+    half="the run of every job, ${ended%% *}, has no green $left"
+    pull=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?event=pull_request&per_page=100" --jq '
+        [.workflow_runs[] | select(.head_commit.tree_id == "'"$tree"'" and .status == "completed")][0] //
+        empty | "\(.id) \(.head_sha) \(.conclusion)"') ||
+        fail "cannot list ci.yml's runs: gh api 'repos/$repo/actions/workflows/ci.yml/runs?event=pull_request'"
+    [ -n "$pull" ] || fail "$half, and no pull request run ended on them: $again"
+    run=${pull%% *} head=${pull#* }
+    head=${head% *}
+    [ "${pull##* }" = success ] ||
+        fail "$half, and the pull request's run is '${pull##* }': gh run view $run, or $again"
+    # It graded the merge of its head: these files when that head had all of main.
+    base=$(git rev-parse "$sha^")
+    case $(gh api "repos/$repo/compare/$base...$head" --jq .status || true) in
+    ahead | identical) ;;
+    *) fail "$half, and the pull request's run $run graded a merge with other files: $again" ;;
+    esac
+    other=$(jobs_of "$run")
+    missing=$(without "$missing" "$other" | paste -sd, - | sed 's/,/, /g')
+    [ -z "$missing" ] || fail "neither ${ended%% *} nor the pull request's run $run has a green $missing: $again"
+fi
 # A commit that touched nothing in the binary has no release.yml run: main's last one serves.
 musl=$(gh run list -R "$repo" --workflow release.yml --branch main --commit "$sha" --limit 1 \
     --json databaseId,status,conclusion --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion)"')

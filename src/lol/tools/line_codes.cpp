@@ -78,10 +78,16 @@ bool hides_a_check(const Parsed& line, const std::function<bool(const Words&)>& 
            (told < 2 || !line.pipes(told - 2))) {
         --told;
     }
-    return std::ranges::any_of(line.commands | std::views::take(told), [&](Words words) {
+    const auto checks = [&is_check](Words words) {
         words.erase(words.begin(),
                     words.begin() + static_cast<std::ptrdiff_t>(guards::command_index(words)));
         return !words.empty() && is_check(words);
+    };
+    // `out="$(make test)"; echo "$out"`: an assignment ends as the check in it.
+    return std::ranges::any_of(std::views::iota(0UZ, told), [&](std::size_t i) {
+        return checks(line.commands[i]) ||
+               (guards::command_index(line.commands[i]) == line.commands[i].size() &&
+                std::ranges::any_of(guards::simple_commands(line.inside[i]), checks));
     });
 }
 

@@ -333,6 +333,48 @@ TEST_CASE("read: diff lists a range's files by churn, then pages one file's hunk
     CHECK(bad.is_error);
 }
 
+TEST_CASE("read: a small diff is shown at once, its hunks under the list", "[tools][read]") {
+    ToolHarness h;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("cd '{}' && git {} >/dev/null 2>&1", h.dir.path().string(), args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    const auto commit = [&] {
+        git("add -A");
+        git("-c user.email=t@t -c user.name=t commit -q -m change");
+    };
+    const auto diff = [&] {
+        auto r = h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}});
+        REQUIRE_FALSE(r.is_error);
+        return std::move(r.content);
+    };
+    git("init -q -b main");
+    git("-c user.email=t@t -c user.name=t commit -q --allow-empty -m base");
+    h.repo_root = h.dir.path();
+    put(h.dir, "a.txt", "one\ntwo\n");
+    put(h.dir, "b.txt", "three\n");
+    commit();
+    // Failure first: two files of three lines were a list, and each took a call more.
+    const auto small = diff();
+    CHECK(has(small, "1: +2 −0 a.txt\n2: +1 −0 b.txt"));
+    CHECK(has(small, "+two"));
+    CHECK(has(small, "+three"));
+    CHECK_FALSE(has(small, "a file's hunks"));
+    // Few lines, and each as long as a file: still a list.
+    put(h.dir, "min.js", std::string(40'000, 'x') + "\n");
+    commit();
+    const auto wide = diff();
+    CHECK(has(wide, R"([a file's hunks: read {diff: "HEAD~1..HEAD", path: "min.js"}])"));
+    CHECK_FALSE(has(wide, "xxx"));
+    // Of a page of the list nobody asked for hunks.
+    put(h.dir, "c.txt", "four\n");
+    commit();
+    const auto paged =
+        h.call(lol::tools::read_tool(), {{"diff", "HEAD~1..HEAD"}, {"offset", 1}, {"limit", 1}});
+    CHECK_FALSE(has(paged.content, "+four"));
+}
+
 TEST_CASE("read: directory listing is capped", "[tools][read]") {
     ToolHarness h;
     for (int i = 0; i < 205; ++i) {

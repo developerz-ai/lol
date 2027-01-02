@@ -91,7 +91,8 @@ TEST_CASE("hand-over: when the plan's PR merges, once", "[app][plan]") {
     CHECK(brief.contains("default branch"));
     CHECK(brief.contains("LIVE-WORK"));
     CHECK_FALSE(r.due());
-    CHECK(r.facts.landed_plan() == "docs/plans/2026/12/16/101-x"); // read, not used up
+    CHECK(r.facts.plan().landed); // read, not used up
+    CHECK(r.facts.plan().dir == "docs/plans/2026/12/16/101-x");
 }
 
 TEST_CASE("hand-over: without a PR, when git has the plan; asked only after a command",
@@ -152,7 +153,7 @@ TEST_CASE("hand-over: a subagent writes the plan in a worktree; other docs and s
     r.who = "main"; // only merges
     CHECK(r.facts.plan().dir == "docs/plans/2026/101-x");
     r.pr(12, false);
-    CHECK_FALSE(r.facts.landed_plan());
+    CHECK_FALSE(r.facts.plan().landed);
     r.pr(12, true);
     CHECK(r.due().has_value());
     CHECK_FALSE(r.due());

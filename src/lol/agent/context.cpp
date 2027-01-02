@@ -8,6 +8,8 @@
 
 #include <sys/utsname.h>
 
+#include <boost/asio/experimental/awaitable_operators.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -581,41 +583,38 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
     env.date = local_date();
     env.model = std::move(model);
     env.staff = std::move(staff);
-    // One shell for the branch, the counts, the remotes and the tree: the first request waits. The
-    // paths are cut to three levels in the pipe, so a repo of 100k files sends little.
-    auto status = co_await shell.run(
-        std::format(
-            "git status --porcelain=v2 --branch && echo '{}' && git remote -v && echo '{}' "
-            "&& git ls-files --cached --others --exclude-standard | cut -d/ -f1-3 | sort -u",
-            kRemotesMarker,
-            kTreeMarker),
-        cwd);
-    if (!status) {
-        env.tree = list_tree(cwd);
-        env.git = std::format("unknown (git status: {})", status.error());
-        co_return env;
-    }
-    if (status->exit_code != 0) {
-        env.tree = list_tree(cwd);
-        env.git = why_no_git(status->output);
-        co_return env;
-    }
-    const std::string_view all{status->output};
-    const auto marker = all.find(std::format("\n{}\n", kTreeMarker));
+    // Git walks every file for the counts and once more for the tree, and the first request waits:
+    // side by side. The paths are cut to three levels in the pipe, so 100k files send little.
+    auto counted =
+        shell.run(std::format("git status --porcelain=v2 --branch && echo '{}' && git remote -v",
+                              kRemotesMarker),
+                  cwd);
+    auto listed = shell.run("git ls-files --cached --others --exclude-standard | cut -d/ -f1-3 | "
+                            "sort -u",
+                            cwd);
+    using namespace boost::asio::experimental::awaitable_operators;
+    auto looked = co_await (std::move(counted) && std::move(listed));
+    auto& [status, paths] = looked;
     // Paths of a cut output end mid-name: the filesystem's tree is better than a broken one.
-    env.tree = marker == std::string_view::npos || status->truncated
-                   ? list_tree(cwd)
-                   : tree_of_paths(all.substr(marker + kTreeMarker.size() + 2));
-    const auto counted = all.substr(0, marker);
-    const auto remotes = counted.find(std::format("\n{}", kRemotesMarker));
-    if (remotes != std::string_view::npos && marker != std::string_view::npos) {
-        env.remote = Remote::from(counted.substr(remotes + 1 + kRemotesMarker.size()));
+    const bool in_git = status && status->exit_code == 0;
+    env.tree = in_git && paths && paths->exit_code == 0 && !paths->truncated
+                   ? tree_of_paths(paths->output)
+                   : list_tree(cwd);
+    if (!in_git) {
+        env.git = status ? why_no_git(status->output)
+                         : std::format("unknown (git status: {})", status.error());
+        co_return env;
+    }
+    const std::string_view said{status->output};
+    const auto remotes = said.find(std::format("\n{}", kRemotesMarker));
+    if (remotes != std::string_view::npos) {
+        env.remote = Remote::from(said.substr(remotes + 1 + kRemotesMarker.size()));
     }
     constexpr std::string_view kHead = "# branch.head ";
     std::string_view branch = "HEAD";
     std::size_t modified = 0;
     std::size_t untracked = 0;
-    for (const auto part : std::views::split(counted.substr(0, remotes), '\n')) {
+    for (const auto part : std::views::split(said.substr(0, remotes), '\n')) {
         const std::string_view line{part};
         if (line.starts_with(kHead)) {
             const auto name = line.substr(kHead.size());

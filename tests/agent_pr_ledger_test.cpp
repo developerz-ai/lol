@@ -58,6 +58,21 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
            std::chrono::steady_clock::time_point{}));
 }
 
+TEST_CASE("ledger: an open PR that waits for a person's review says so", "[agent][ledger]") {
+    PrLedger ledger;
+    ledger.upsert({.number = 7, .state = "open"});
+    ledger.note_review(7, true);
+    ledger.note_review(8, true); // not in here, and not taken in
+    CHECK(ledger.lines() == std::vector<std::string>{"#7 waits for review"});
+    ledger.upsert({.number = 7, .head_sha = "abc1234def", .state = "open"}); // a look at it
+    CHECK(ledger_line(ledger.entries()[0]) == "#7 waits for review head=abc1234def");
+    ledger.note_review(7, false);
+    CHECK(state_shown(ledger.entries()[0]) == "open");
+    ledger.note_review(7, true);
+    ledger.upsert({.number = 7, .state = "merged"});
+    CHECK(state_shown(ledger.entries()[0]) == "merged");
+}
+
 TEST_CASE("ledger: it survives run_json, and what does not parse is left out", "[agent][ledger]") {
     PrEntry e{.number = 5,
               .base = "feat/a",

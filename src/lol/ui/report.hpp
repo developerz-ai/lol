@@ -18,7 +18,7 @@ namespace lol::ui {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PrOutcome {
     int number = 0;
-    std::string state{}; // open · asked to merge · merged · closed
+    std::string state{}; // open · waits for review · asked to merge · merged · closed
     std::string repo{};  // `owner/name` when it is not this one
     std::string url{};   // where it is, when known
     std::string title{}; // when lol opened it

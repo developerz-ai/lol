@@ -1,5 +1,6 @@
 #include "lol/app/secret_env.hpp"
 #include "lol/app/shell.hpp"
+#include "lol/app/tree_change.hpp"
 #include "lol/config/scrub.hpp"
 
 #include "support/fake_key.hpp"
@@ -25,7 +26,9 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace asio = boost::asio;
@@ -198,18 +201,18 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     lol::app::ProcessShell shell{blocking.get_executor()};
     auto result = asio::co_spawn(
         io,
-        [](lol::app::ProcessShell* s, std::filesystem::path d)
-            -> asio::awaitable<std::expected<lol::app::ProcessShell::Scan, std::string>> {
-            co_return co_await s->loosened("HEAD", d);
+        [](lol::app::ProcessShell* s,
+           std::filesystem::path d) -> asio::awaitable<std::optional<lol::app::TreeChange>> {
+            co_return co_await lol::app::tree_change(*s, d, "HEAD");
         }(&shell, dir),
         asio::use_future);
     io.run();
     blocking.join();
     const auto found = result.get();
     REQUIRE(found);
-    REQUIRE(found->rows.size() == 1);
-    CHECK(found->rows.front().file == "a.js");
-    CHECK(found->rows.front().line == 2);
+    REQUIRE(found->loosened.size() == 1);
+    CHECK(found->loosened.front().file == "a.js");
+    CHECK(found->loosened.front().line == 2);
 }
 
 TEST_CASE(
@@ -234,7 +237,8 @@ TEST_CASE(
     CHECK(run("0").output == std::format("{}\n", lol::test::kWideKey));
 }
 
-TEST_CASE("diff scan: why git failed is told without a key", "[app]") {
+TEST_CASE("shell: why a git whose output is read as it comes failed is told without a key",
+          "[app]") {
     const lol::test::TempDir dir;
     std::filesystem::create_directories(dir / "bin");
     std::ofstream(dir / "bin/git")
@@ -247,9 +251,10 @@ TEST_CASE("diff scan: why git failed is told without a key", "[app]") {
     lol::app::ProcessShell shell{blocking.get_executor(),
                                  lol::app::kCommandTimeout,
                                  {.scrubber = [] { return lol::test::fake_keys(); }}};
-    auto scan = asio::co_spawn(io, shell.loosened("HEAD", dir.path()), asio::use_future);
+    auto diff = asio::co_spawn(
+        io, shell.stream({"git", "diff"}, dir.path(), [](std::string_view) {}), asio::use_future);
     io.run();
-    const auto failed = scan.get();
+    const auto failed = diff.get();
     REQUIRE_FALSE(failed);
     CHECK(failed.error().ends_with(std::format("{}\nno luck\n", lol::config::kRedacted)));
 }
@@ -274,11 +279,12 @@ TEST_CASE("diff scan: the user's index is not written", "[app]") {
     asio::io_context io;
     asio::thread_pool blocking{1};
     lol::app::ProcessShell shell{blocking.get_executor()};
-    auto scan = asio::co_spawn(io, shell.loosened("HEAD", dir.path()), asio::use_future);
+    auto scan =
+        asio::co_spawn(io, lol::app::tree_change(shell, dir.path(), "HEAD"), asio::use_future);
     io.run();
     const auto found = scan.get();
     REQUIRE(found);
-    CHECK(found->rows.empty());
+    CHECK(found->loosened.empty());
     CHECK(index() == before);
 }
 
@@ -309,7 +315,8 @@ TEST_CASE("diff scan: a program the repository has git run sees no provider key"
     asio::thread_pool blocking{1};
     lol::app::ProcessShell shell{
         blocking.get_executor(), lol::app::kCommandTimeout, {.secrets = &secrets}};
-    auto scan = asio::co_spawn(io, shell.loosened("HEAD~1", dir.path()), asio::use_future);
+    auto scan =
+        asio::co_spawn(io, lol::app::tree_change(shell, dir.path(), "HEAD~1"), asio::use_future);
     auto to_head =
         asio::co_spawn(io, shell.run("git diff HEAD~1 --stat -p", dir.path()), asio::use_future);
     io.run();

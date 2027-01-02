@@ -3,6 +3,7 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
+#include "lol/store/places.hpp"
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 #include "lol/store/session_lock.hpp"
@@ -261,6 +262,13 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
         const auto slot = ticket.try_take(clock.at()).value();
         REQUIRE(heavy::holders(db));
     }
+    REQUIRE(typed::of_session(db, old, 1024));
+    REQUIRE(places::move_session(db, id, "/gone", "/gone", "/gone"));
+    REQUIRE(places::note(db, id, paths.home.string()));
+    CHECK(places::adopt(db, paths.home.string(), paths.locks()).value() ==
+          std::vector<std::string>{"/gone"});
+    REQUIRE(places::sessions_of_gone(db, paths.home.string(), 5));
+    REQUIRE(places::move_session(db, id, "/r1", "/r1", "/r1"));
     write_file(paths.cache / "old.log", "x"); // the open sessions' messages are asked for it
     for (const auto& job : Maintenance(db, paths, clock.now()).run({})) {
         INFO(job.job);

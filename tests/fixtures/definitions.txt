@@ -1,0 +1,429 @@
+=== src/shapes/shape.hpp
+#pragma once
+#define SHAPE_MAX 64
+#define SHAPE_AREA(w, h) ((w) * (h))
+namespace geo::shapes {
+class Shape;
+struct Point {
+    int x = 0;
+    int y = 0;
+};
+class Shape {
+public:
+    virtual ~Shape() = default;
+    [[nodiscard]] virtual double area() const = 0;
+    bool empty() const { return area() == 0; }
+};
+enum class Corner { round, sharp };
+using Points = std::vector<Point>;
+typedef unsigned int shape_id;
+template <class T> concept Drawable = requires(T t) { t.draw(); };
+union Bits { int i; float f; };
+} // namespace geo::shapes
+=== src/shapes/shape.cpp
+#include "shape.hpp"
+namespace geo::shapes {
+namespace {
+constexpr int kSides = 4;
+int helper(int w) {
+    return helper_of(w);
+}
+}
+double Circle::area() const {
+    return 3.14 * radius_ * radius_;
+}
+Circle::~Circle() {
+}
+static inline int clamp_to(int v, int most) {
+    if (v > most) {
+        return most;
+    }
+    return v;
+}
+double area(const Point& a, const Point& b) {
+    return SHAPE_AREA(b.x - a.x, b.y - a.y);
+}
+std::vector<std::string> names_of(const Points& points,
+                                  int most)
+{
+    auto out = collect(points);
+    return out;
+}
+} // namespace geo::shapes
+=== include/legacy.h
+/* mutex_lock() takes the lock */
+struct mutex {
+	int owner;
+};
+#  define mutex_init(m) do { } while (0)
+extern void mutex_lock(struct mutex *lock);
+static void __mutex_lock_slow(struct mutex *lock)
+{
+}
+void mutex_lock(struct mutex *lock)
+{
+	__mutex_lock_slow(lock);
+}
+int mutex_trylock(struct mutex *lock) {
+	return 1;
+}
+enum mutex_state {
+	LOCKED,
+};
+=== src/windows.c
+#define CRLF_MAX 3
+int crlf_open(const char *name) {
+	return 0;
+}
+=== app/models/store.py
+MAX_ROWS = 100
+DEFAULT: int = 3
+lower = 1
+
+
+class Store(Base):
+    LIMIT = 4
+
+    def __init__(self, path):
+        self.path = path
+
+    async def get(self, key):
+        return await self._read(key)
+
+    def _read(self, key):
+        return None
+
+
+def open_store(path):
+    def inner():
+        pass
+    return Store(path)
+=== app/models/cache.py
+class Cache:
+    def get(self, key):
+        return self.rows.get(key)
+
+    def area(self):
+        return 0
+=== web/src/api.ts
+export interface Options {
+  timeout: number;
+}
+export type Handler = (r: Request) => Response;
+export enum Mode { fast, slow }
+declare namespace Wire {}
+export class ApiClient {
+  private base: string;
+  constructor(base: string) {
+    this.base = base;
+  }
+  async get(path: string): Promise<Response> {
+    return fetch(this.base + path);
+  }
+  static create(base: string) {
+    return new ApiClient(base);
+  }
+}
+export async function loadAll(client: ApiClient) {
+  const rows = await client.get('/rows');
+  return rows;
+}
+export const toRow = (x: unknown) => String(x);
+const local = async (a) => {
+  return a;
+};
+export const VERSION = '1.0';
+export default function main() {}
+=== web/src/store.js
+function $emit(name) {
+  return name;
+}
+const _cache = new Map();
+let pick$ = (x) => x;
+function* walkAll(tree) {
+  yield tree;
+}
+class Table extends Base {
+  #rows = [];
+  get size() {
+    return this.#rows.length;
+  }
+  render(props) {
+    if (props) {
+    }
+  }
+}
+=== web/app.min.js
+function bundled(){}
+=== web/types.d.ts
+export function declared(): void;
+=== cmd/server/main.go
+package main
+
+type Server struct {
+	addr string
+}
+
+type Handler interface {
+	Serve()
+}
+
+var ErrClosed = errors.New("closed")
+const defaultPort = 80
+
+func (s *Server) Serve(l net.Listener) error {
+	return nil
+}
+
+func main() {
+	run()
+}
+
+func run() {}
+=== crates/core/src/lib.rs
+pub mod parser;
+pub struct Parser<'a> {
+    text: &'a str,
+}
+pub(crate) enum Token { Word, End }
+trait Visit {
+    fn visit(&self);
+}
+impl<'a> Parser<'a> {
+    pub const fn new(text: &'a str) -> Self {
+        Self { text }
+    }
+    pub async fn next_token(&mut self) -> Token {
+        Token::End
+    }
+}
+macro_rules! token_of {
+    () => {};
+}
+pub const MAX_DEPTH: usize = 9;
+static mut COUNTER: u32 = 0;
+pub type Result<T> = std::result::Result<T, Error>;
+pub unsafe extern "C" fn c_entry() {}
+=== java/src/Main.java
+public final class Main {
+    private static int add(int a, int b) {
+        return a + b;
+    }
+    public <T> List<T> listOf(T one) {
+        return List.of(one);
+    }
+    @Override
+    public String toString() {
+        return "";
+    }
+}
+interface Greeter {
+}
+record Pair(int a, int b) {
+}
+=== kotlin/App.kt
+data class User(val name: String)
+object Registry
+fun greet(name: String) {
+}
+suspend fun String.shout(): String = uppercase()
+=== lib/billing.rb
+module Billing
+  class Invoice < Base
+    def initialize(rows)
+    end
+
+    def self.charge!(user)
+    end
+
+    def paid?
+      true
+    end
+
+    def total=(value)
+    end
+  end
+
+  class Billing::Error < StandardError
+  end
+end
+=== php/Mailer.php
+<?php
+abstract class Mailer {
+    public static function deliver($to) {
+    }
+    private function &rows() {
+    }
+}
+trait Sends {
+}
+function send_all() {
+}
+=== bin/build.sh
+#!/bin/sh
+build_all() {
+    echo hi
+}
+function clean {
+    rm -rf out
+}
+run-tests () {
+    true
+}
+=== lua/util.lua
+local function trim(s)
+  return s
+end
+function M.split(s, by)
+end
+function Account:deposit(v)
+end
+=== ex/worker.ex
+defmodule App.Worker do
+  def start_link(opts) do
+  end
+  defp loop(state) do
+  end
+  def valid?(x), do: true
+  defmacro expect(x) do
+  end
+end
+=== notes.md
+def not_code():
+=== index
+Shape	src/shapes/shape.hpp:10 Shape
+Point	src/shapes/shape.hpp:6 Point
+SHAPE_MAX	src/shapes/shape.hpp:2 SHAPE_MAX
+SHAPE_AREA	src/shapes/shape.hpp:3 SHAPE_AREA
+Corner	src/shapes/shape.hpp:16 Corner
+Points	src/shapes/shape.hpp:17 Points
+shape_id	src/shapes/shape.hpp:18 shape_id
+Drawable	src/shapes/shape.hpp:19 Drawable
+Bits	src/shapes/shape.hpp:20 Bits
+area	app/models/cache.py:5 area	src/shapes/shape.cpp:9 Circle::area	src/shapes/shape.cpp:20 area
+empty	src/shapes/shape.hpp:14 empty
+draw
+shapes	src/shapes/shape.cpp:2 geo::shapes	src/shapes/shape.hpp:4 geo::shapes
+geo::shapes	src/shapes/shape.cpp:2 geo::shapes	src/shapes/shape.hpp:4 geo::shapes
+shapes::Shape	src/shapes/shape.hpp:10 Shape
+Circle
+~Circle	src/shapes/shape.cpp:12 Circle::~Circle
+Circle::area	src/shapes/shape.cpp:9 Circle::area
+Circle::~Circle	src/shapes/shape.cpp:12 Circle::~Circle
+Shape::area	app/models/cache.py:5 area	src/shapes/shape.cpp:20 area
+Shape::empty	src/shapes/shape.hpp:14 empty
+kSides
+helper	src/shapes/shape.cpp:5 helper
+helper_of
+clamp_to	src/shapes/shape.cpp:14 clamp_to
+names_of	src/shapes/shape.cpp:23 names_of
+collect
+most
+mutex	include/legacy.h:2 mutex
+mutex_init	include/legacy.h:5 mutex_init
+mutex_lock	include/legacy.h:10 mutex_lock
+__mutex_lock_slow	include/legacy.h:7 __mutex_lock_slow
+mutex_trylock	include/legacy.h:14 mutex_trylock
+mutex_state	include/legacy.h:17 mutex_state
+LOCKED
+lock
+CRLF_MAX	src/windows.c:1 CRLF_MAX
+crlf_open	src/windows.c:2 crlf_open
+MAX_ROWS	app/models/store.py:1 MAX_ROWS
+DEFAULT	app/models/store.py:2 DEFAULT
+lower
+Store	app/models/store.py:6 Store
+LIMIT
+__init__	app/models/store.py:9 __init__
+get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+_read	app/models/store.py:15 _read
+open_store	app/models/store.py:19 open_store
+inner	app/models/store.py:20 inner
+Cache	app/models/cache.py:1 Cache
+Cache.get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Store.get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Cache::get	app/models/cache.py:2 get	app/models/store.py:12 get	web/src/api.ts:12 get
+Options	web/src/api.ts:1 Options
+Handler	cmd/server/main.go:7 Handler	web/src/api.ts:4 Handler
+Mode	web/src/api.ts:5 Mode
+Wire	web/src/api.ts:6 Wire
+ApiClient	web/src/api.ts:7 ApiClient
+constructor
+create	web/src/api.ts:15 create
+loadAll	web/src/api.ts:19 loadAll
+rows	php/Mailer.php:5 rows
+toRow	web/src/api.ts:23 toRow
+local	web/src/api.ts:24 local
+VERSION	web/src/api.ts:27 VERSION
+main	cmd/server/main.go:18 main	web/src/api.ts:28 main
+$emit	web/src/store.js:1 $emit
+emit
+_cache
+pick$	web/src/store.js:5 pick$
+pick
+walkAll	web/src/store.js:6 walkAll
+Table	web/src/store.js:9 Table
+size	web/src/store.js:11 size
+render	web/src/store.js:14 render
+bundled
+declared
+Server	cmd/server/main.go:3 Server
+Serve	cmd/server/main.go:14 Serve
+ErrClosed	cmd/server/main.go:11 ErrClosed
+defaultPort	cmd/server/main.go:12 defaultPort
+run	cmd/server/main.go:22 run
+parser	crates/core/src/lib.rs:1 parser
+Parser	crates/core/src/lib.rs:2 Parser
+Token	crates/core/src/lib.rs:5 Token
+Visit	crates/core/src/lib.rs:6 Visit
+visit	crates/core/src/lib.rs:7 visit
+new
+next_token	crates/core/src/lib.rs:13 next_token
+token_of	crates/core/src/lib.rs:17 token_of
+MAX_DEPTH	crates/core/src/lib.rs:20 MAX_DEPTH
+COUNTER	crates/core/src/lib.rs:21 COUNTER
+Result	crates/core/src/lib.rs:22 Result
+c_entry	crates/core/src/lib.rs:23 c_entry
+Main	java/src/Main.java:1 Main
+add	java/src/Main.java:2 add
+listOf	java/src/Main.java:5 listOf
+toString	java/src/Main.java:9 toString
+Greeter	java/src/Main.java:13 Greeter
+Pair	java/src/Main.java:15 Pair
+User	kotlin/App.kt:1 User
+Registry	kotlin/App.kt:2 Registry
+greet	kotlin/App.kt:3 greet
+shout	kotlin/App.kt:5 shout
+Billing	lib/billing.rb:1 Billing
+Invoice	lib/billing.rb:2 Invoice
+initialize	lib/billing.rb:3 initialize
+charge!	lib/billing.rb:6 charge!
+charge
+paid?	lib/billing.rb:9 paid?
+paid
+total=	lib/billing.rb:13 total=
+total
+Error	lib/billing.rb:17 Billing::Error
+Billing::Error	lib/billing.rb:17 Billing::Error
+Mailer	php/Mailer.php:2 Mailer
+deliver	php/Mailer.php:3 deliver
+Sends	php/Mailer.php:8 Sends
+send_all	php/Mailer.php:10 send_all
+build_all	bin/build.sh:2 build_all
+clean	bin/build.sh:5 clean
+run-tests	bin/build.sh:8 run-tests
+tests
+trim	lua/util.lua:1 trim
+split	lua/util.lua:4 M.split
+M.split	lua/util.lua:4 M.split
+deposit	lua/util.lua:6 Account:deposit
+Account:deposit	lua/util.lua:6 Account:deposit
+App.Worker	ex/worker.ex:1 App.Worker
+Worker	ex/worker.ex:1 App.Worker
+start_link	ex/worker.ex:2 start_link
+loop	ex/worker.ex:4 loop
+valid?	ex/worker.ex:6 valid?
+expect	ex/worker.ex:7 expect
+not_code
+no_such_name
+Foo::

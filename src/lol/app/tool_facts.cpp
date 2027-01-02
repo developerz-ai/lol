@@ -4,6 +4,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/command_line.hpp"
 #include "lol/app/pr_acts.hpp"
+#include "lol/guards/shell.hpp"
 #include "lol/tools/heavy.hpp"
 
 #include <algorithm>
@@ -374,8 +375,65 @@ checks_in_script(const Command& command, std::string_view dir, const Scripts& sc
     return file == scripts.end() ? ScriptChecks{} : checks_in_script(file->second);
 }
 
+// `do make test` → `make test`: the check is the same one in a loop.
+std::string_view past_keywords(std::string_view command) {
+    static constexpr std::array<std::string_view, 9> kKeywords{
+        "do ", "then ", "else ", "if ", "elif ", "while ", "until ", "{ ", "! "};
+    for (;;) {
+        const auto* const found = std::ranges::find_if(
+            kKeywords, [command](std::string_view word) { return command.starts_with(word); });
+        if (found == kKeywords.end()) {
+            return command;
+        }
+        command.remove_prefix(found->size());
+        command.remove_prefix(std::min(command.find_first_not_of(' '), command.size()));
+    }
+}
+
+// A check that a `"$(…)"` of a command runs. commands_of() has that as a part of a word.
+struct Inside {
+    std::string name{};
+    std::string dir{}; // seen from the one the command runs in
+    std::optional<int> exit{};
+    bool suite = false;
+};
+
+// Those of `command`, which ended with `exit`.
+std::vector<Inside> checks_inside(std::string_view command, std::optional<int> exit) {
+    std::vector<Inside> out;
+    if (!command.contains('"') || (!command.contains("$(") && !command.contains('`'))) {
+        return out;
+    }
+    std::string line;
+    for (const auto& lines : guards::parse_commands(command).inside) {
+        line += lines;
+    }
+    // `out="$(make test)"` ends as the check does, `echo "$(make test)"` as the echo.
+    const auto all = words_of(command);
+    const bool told = exit && program_of(all).empty();
+    const auto commands = commands_of(line);
+    const LineExits exits(commands, exit.value_or(0), {});
+    const auto dirs = dirs_of(commands);
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto text = commands[i].text;
+        const auto end = told ? exits.of(i) : std::nullopt;
+        if (const auto weight = tools::weigh(text, {}); weight != tools::Weight::light) {
+            out.push_back({.name = without_redirects(past_keywords(one_line(text))),
+                           .dir = dirs[i],
+                           .exit = end,
+                           .suite = weight == tools::Weight::heavy});
+        }
+        for (auto& deeper : checks_inside(text, end)) {
+            deeper.dir = after_cd(dirs[i], deeper.dir);
+            out.push_back(std::move(deeper));
+        }
+    }
+    return out;
+}
+
 bool is_check(const Command& command, std::string_view dir, const Scripts& scripts) {
-    return tools::is_heavy(command.text, {}) || checks_in_script(command, dir, scripts).any;
+    return tools::is_heavy(command.text, {}) || checks_in_script(command, dir, scripts).any ||
+           !checks_inside(command.text, {}).empty();
 }
 
 } // namespace
@@ -498,29 +556,39 @@ bool on_a_page(std::string_view path) {
 
 namespace {
 
-// `cd app`, `rc=$?`, `echo "exit $rc"`: known not to, not guessed.
+// `cd app`, `rc=$?`, `git commit -m "$(date)"`, `ls 2>/dev/null`: known not to, not guessed.
 bool writes_nothing(std::string_view command) {
-    static constexpr std::array<std::string_view, 11> kSilent{
-        "cd", "set", "exit", "true", "echo", "printf", "cat", "head", "tail", "grep", "["};
-    const auto words = words_of(command);
-    const auto program = program_of(words);
-    return command.find_first_of(">(`") == command.npos &&
-           (program.empty() || std::ranges::contains(kSilent, program.front()));
+    const auto line = guards::parse_commands(command);
+    const auto keeps = [](const Words& words) { return tools::changes_no_file(program_of(words)); };
+    const auto writes = [](const guards::Redir& r) {
+        const bool descriptor = r.target == "-" || number(r.target);
+        return r.op.contains('>') && r.target != "/dev/null" && !(r.op == ">&" && descriptor);
+    };
+    return std::ranges::all_of(line.commands, keeps) &&
+           std::ranges::none_of(line.redirects | std::views::join, writes) &&
+           std::ranges::all_of(line.inside, [](const std::string& lines) {
+               return lines.empty() || writes_nothing(lines);
+           });
 }
 
-// `do make test` → `make test`: the check is the same one in a loop.
-std::string_view past_keywords(std::string_view command) {
-    static constexpr std::array<std::string_view, 9> kKeywords{
-        "do ", "then ", "else ", "if ", "elif ", "while ", "until ", "{ ", "! "};
-    for (;;) {
-        const auto* const found = std::ranges::find_if(
-            kKeywords, [command](std::string_view word) { return command.starts_with(word); });
-        if (found == kKeywords.end()) {
-            return command;
+// Whether what `printed` has says that the program a check runs is not installed. The shell says so
+// with a code of its own, 127, a launcher with any: `python3 -m pytest` with 1.
+bool not_installed(std::string_view command, std::string_view printed) {
+    static constexpr auto kSaid = std::to_array<std::string_view>(
+        {"No module named ", "Command not found: ", "Failed to spawn: `", "no such command: `"});
+    const auto words = words_of(command);
+    const auto names = [&words](std::string_view rest) { // `pytest`, `'pytest'`, "`pytest`"
+        const auto row = rest.substr(0, rest.find_first_of("`\n\r"));
+        return std::ranges::contains(words, row);
+    };
+    return std::ranges::any_of(kSaid, [&](std::string_view said) {
+        for (auto at = printed.find(said); at != printed.npos; at = printed.find(said, at + 1)) {
+            if (names(printed.substr(at + said.size()))) {
+                return true;
+            }
         }
-        command.remove_prefix(found->size());
-        command.remove_prefix(std::min(command.find_first_not_of(' '), command.size()));
-    }
+        return false;
+    });
 }
 
 } // namespace
@@ -598,6 +666,9 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
                                  ? with_what_hides(commands, at.front(), at.back())
                                  : part.in_script;
         }
+        fact.absent = end.value_or(0) != 0 && std::ranges::any_of(at, [&](std::size_t i) {
+                          return not_installed(commands[i].text, printed);
+                      });
         fact.first = alone(0, at.back());
         fact.last = alone(at.front(), commands.size());
         for (const auto i : at) {
@@ -625,6 +696,13 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             const auto text = one_line(commands[i].text);
             const auto& where = dirs[i];
             const bool in_pipe = i > first && commands[i - 1].then == Then::pipe;
+            if (!exits.left_out(i)) {
+                for (const auto& check : checks_inside(commands[i].text, exits.of(i))) {
+                    tell(in(after_cd(where, check.dir), check.name),
+                         check.exit,
+                         {.at = {i}, .suite = check.suite});
+                }
+            }
             const auto words = words_of(text);
             if (starts(program_of(words), {"cd"})) {
                 lost = lost || text.contains('>');

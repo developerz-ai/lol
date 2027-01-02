@@ -34,10 +34,10 @@ struct CompactPolicy {
     [[nodiscard]] std::string str() const;
 };
 
-// A window past this compacts at kBigWindowRatio of it: long contexts get slow and blurry before
-// they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
-inline constexpr std::int64_t kBigWindow = 500'000;
-inline constexpr double kBigWindowRatio = 0.70;
+// By itself it compacts at so many tokens, or when a smaller window is full: every step reads the
+// whole context again, and a summary costs about what 13 steps save. Not lower without an eval:
+// what a summary leaves out is read again, or missed.
+inline constexpr std::int64_t kAutoCompactTokens = 200'000;
 // Where a longer prompt costs more, all of it (ModelLimits::dear_from), it compacts this much (in
 // %) before that: room for the summary's own request, and little to lose if the run ends here.
 inline constexpr std::int64_t kBeforeDearPercent = 3;

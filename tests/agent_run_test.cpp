@@ -122,8 +122,16 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.strongest = r.strongest;
             judging.running = r.running;
             judging.user_waits = r.user_waits;
-            judging.loosened = r.loosened;
-            judging.hosts = r.hosts;
+            judging.change = [&r]() -> asio::awaitable<lol::agent::JudgedChange> {
+                lol::agent::JudgedChange told;
+                if (r.loosened) {
+                    told.loosened = co_await r.loosened();
+                }
+                if (r.hosts) {
+                    told.hosts = co_await r.hosts();
+                }
+                co_return told;
+            };
             judging.data = r.data;
             judging.checks = [&r] { return known(r.checks); };
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);

@@ -339,7 +339,8 @@ void not_a_stream(std::string_view head,
 } // namespace
 
 std::string quirks_cache_key(std::string_view host, std::string_view model) {
-    return std::format("quirks:v3:{}:{}", host, model);
+    // v4: in v3 a model that always thinks, once told to stop, was never told a level again.
+    return std::format("quirks:v4:{}:{}", host, model);
 }
 
 namespace {
@@ -421,8 +422,7 @@ bool Provider::says_over_high(std::string_view model, std::string_view stands_fo
     const auto quirks = quirks_for(model, stands_for);
     return quirks.over_high &&
            (dialect_ == Dialect::anthropic ||
-            (quirks.efforts != Efforts::none && quirks.thinking != ThinkingFormat::none &&
-             quirks.thinking != ThinkingFormat::qwen));
+            (quirks.efforts != Efforts::none && quirks.thinking != ThinkingFormat::none));
 }
 
 void Provider::note_served(const Request& request, std::span<const net::Header> headers) {
@@ -489,6 +489,73 @@ bool Provider::learn(std::string_view body,
     return true;
 }
 
+std::size_t Provider::too_large(const Request& request) const {
+    const bool pictures = std::ranges::any_of(request.messages, [](const auto& m) {
+        return std::ranges::any_of(
+            m.parts, [](const auto& part) { return std::holds_alternative<Image>(part); });
+    });
+    const std::scoped_lock lock(mutex_);
+    return pictures ? too_large_ : 0; // words cannot be left out, so their host is asked each time
+}
+
+void Provider::note_size(Error& error, std::size_t bytes) {
+    if (!over_size(error)) {
+        return;
+    }
+    error.request_bytes = bytes;
+    const std::scoped_lock lock(mutex_);
+    too_large_ = too_large_ > 0 ? std::min(too_large_, bytes) : bytes;
+}
+
+bool Provider::keeps_warm(const Request& request) {
+    const auto endpoint = endpoint_for(request.model, request.stands_for);
+    // With a thinking budget it is a 400 (platform.claude.com, as Quirks::keep_warm).
+    return dialect_ == Dialect::anthropic && endpoint.quirks.keep_warm &&
+           (request.reasoning == Reasoning::off ||
+            thinking_form(endpoint, request) == ThinkingForm::adaptive);
+}
+
+boost::asio::awaitable<std::expected<Message, Error>> Provider::keep_warm(const Request& request) {
+    const auto endpoint = endpoint_for(request.model, request.stands_for);
+    Error base{.provider = name_, .model = request.model};
+    if (auto safe = check_request(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
+    auto response = co_await deps_.transport.request(encode(endpoint, request));
+    if (!response) {
+        auto lost = from_net(response.error(), name_);
+        base.kind = lost.kind;
+        base.message = std::move(lost.message);
+        const auto code = response.error().code;
+        if (response.error().sent && (code == net::Code::cancelled || code == net::Code::timeout)) {
+            const auto counted = estimate_usage(request, 0, {}); // billed, whoever still listens
+            base.likely = counted.likely;
+            base.at_most = counted.most;
+        }
+        co_return std::unexpected(std::move(base));
+    }
+    const auto usage = is_2xx(response->status) ? usage_of_warming(response->body) : std::nullopt;
+    if (!usage) {
+        base.kind = is_2xx(response->status) ? ErrorKind::broken : ErrorKind::http;
+        base.status = static_cast<int>(response->status);
+        base.body = redact(std::move(response->body), endpoint);
+        // `max_tokens: 0` is what the request before it did not have. Any other 400 (no credit, a
+        // spend cap) is no refusal of this, and ends with its cause, not in a week.
+        if (base.status == 400 && base.body.contains("max_tokens")) {
+            const std::scoped_lock lock(mutex_);
+            auto& learned = learned_for(request.model, request.stands_for);
+            learned.quirks.keep_warm = false;
+            remember(request.model, learned);
+        }
+        co_return std::unexpected(std::move(base));
+    }
+    co_return Message{.role = Role::assistant,
+                      .model = request.model,
+                      .provider = name_,
+                      .usage = *usage,
+                      .stop = StopReason::max_tokens};
+}
+
 boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Request& request,
                                                                        EventSink& sink) {
     // Learning is the only re-send: a 400 that names a parameter flips its flag, or (in the
@@ -501,6 +568,16 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         Error base{.provider = name_, .model = request.model};
         if (auto safe = check_request(endpoint); !safe) {
             co_return std::unexpected(std::move(safe.error()));
+        }
+
+        auto wire = encode(endpoint, request);
+        const auto bytes_sent = wire.body.size();
+        if (const auto limit = too_large(request); limit > 0 && bytes_sent >= limit) {
+            base.kind = ErrorKind::http;
+            base.status = 413;
+            base.message = "as large as a request that its host did not take";
+            base.request_bytes = bytes_sent;
+            co_return std::unexpected(std::move(base));
         }
 
         std::pmr::monotonic_buffer_resource arena(kTurnArenaBytes);
@@ -540,8 +617,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
         };
 
-        auto response = co_await deps_.transport.stream(
-            encode(endpoint, request), [&](std::span<const char> chunk) {
+        auto response =
+            co_await deps_.transport.stream(std::move(wire), [&](std::span<const char> chunk) {
                 const std::string_view bytes{chunk.data(), chunk.size()};
                 if (!any_event && head.size() < kHeadBytes) {
                     head.append(bytes.substr(0, kHeadBytes - head.size()));
@@ -651,6 +728,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
             base.body = redact(std::move(response->body), endpoint);
             base.headers = decision_headers(std::move(response->headers), endpoint);
+            note_size(base, bytes_sent);
             co_return std::unexpected(std::move(base));
         }
         if (turn.over_budget()) {
@@ -690,6 +768,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.status = e->first;
             base.message = e->first == 0 ? "malformed stream event" : "error event in stream";
             base.body = e->second; // redacted when the event arrived
+            note_size(base, bytes_sent);
             if (e->first == 0 && began) {
                 // Something on the way broke an event of a good reply: lost like one that was cut
                 // off, and asked for again like one. A server that has sent nothing else gets no

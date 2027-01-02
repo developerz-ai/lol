@@ -330,94 +330,40 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
     co_return std::shared_ptr<const search::Tracked>(answer, &answer->tracked);
 }
 
-std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {
-    // "<mode> <oid> <stage>\t<path>"; gitlinks (160000) are left out: no blob to read. A path in
-    // conflict (stages 1-3, any of which may be missing) is listed once without an oid: what it
-    // holds is in the working tree, read from disk (both deleted: nothing there, nothing read).
-    std::vector<IndexedFile> out;
-    fields(ls_files_s_z, [&](std::string_view rec) {
-        const auto tab = rec.find('\t');
-        if (tab == std::string_view::npos || rec.starts_with("160000")) {
-            return;
-        }
-        const auto meta = rec.substr(0, tab);
-        const auto s1 = meta.find(' ');
-        const auto s2 = meta.rfind(' ');
-        if (s1 == std::string_view::npos || s2 <= s1) {
-            return;
-        }
-        const auto stage = meta.substr(s2 + 1);
-        const auto path = rec.substr(tab + 1);
-        if (stage == "0") {
-            out.push_back(IndexedFile{.oid = std::string(meta.substr(s1 + 1, s2 - s1 - 1)),
-                                      .path = std::string(path)});
-        } else if (out.empty() || out.back().path != path) { // a conflict's stages are adjacent
-            out.push_back(IndexedFile{.oid = {}, .path = std::string(path)});
+asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+tracked_ignored(std::filesystem::path root, const Ctx& ctx) {
+    std::vector<std::string> out;
+    if (search::enclosing_repo(root).empty()) {
+        co_return out;
+    }
+    std::vector<std::string> args{"ls-files", "-z", "--cached", "--ignored", "--exclude-standard"};
+    auto listed = co_await git(std::move(args), root, ctx);
+    if (!listed) {
+        co_return std::unexpected(std::move(listed.error()));
+    }
+    fields(listed->value_or(std::string()), [&](std::string_view path) {
+        std::error_code ec;
+        if (std::filesystem::exists(root / path, ec) && !search::in_lol_state(root / path)) {
+            out.emplace_back(path);
         }
     });
-    return out;
+    sort_unique(out); // a path in conflict is listed once a side
+    co_return out;
 }
 
-WorkingChanges parse_status(std::string_view porcelain_z) {
-    WorkingChanges out;
-    bool skip_next = false; // a rename's or copy's second field: the old path
-    fields(porcelain_z, [&](std::string_view rec) {
-        if (skip_next) {
-            skip_next = false;
-            return;
-        }
-        if (rec.size() < 4 || rec[2] != ' ') {
-            return;
-        }
-        const char x = rec[0];
-        const char y = rec[1];
-        std::string path(rec.substr(3));
-        skip_next = x == 'R' || x == 'C';
-        // Unmerged (DD AU UD UA DU AA UU): whatever side survived is in the working tree.
-        const bool unmerged =
-            x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
-        if (x == '?' && y == '?') {
-            out.untracked.push_back(std::move(path));
-        } else if (!unmerged && (y == 'D' || (x == 'D' && y == ' '))) {
-            out.deleted.push_back(std::move(path));
-        } else if (unmerged || y != ' ') {
-            out.modified.push_back(std::move(path)); // the working tree differs from the index
-        }
-    });
-    sort_unique(out.modified);
-    sort_unique(out.deleted);
-    sort_unique(out.untracked);
-    return out;
-}
-
-asio::awaitable<std::expected<std::optional<RepoFiles>, std::string>>
-repo_files(std::filesystem::path repo_root, const Ctx& ctx) {
-    // status before ls-files: an edit staged between the two then shows in status as a working
-    // tree that differs from the index it saw (read from disk), or not at all when ls-files
-    // already lists its new blob. The other order would pair the new bytes with the old blob id,
-    // and a cached old blob would place definitions in a file that no longer holds them.
-    // Argument lists built apart: GCC mishandles a braced list inside a co_await expression.
-    std::vector<std::string> status_args{
-        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"};
-    auto status = co_await git(std::move(status_args), repo_root, ctx);
-    if (!status) {
-        co_return std::unexpected(std::move(status.error()));
+asio::awaitable<std::expected<std::optional<std::string>, std::string>>
+working_files(std::filesystem::path root, std::string below, std::string skip, const Ctx& ctx) {
+    std::vector<std::string> args{"ls-files",
+                                  "-z",
+                                  "--cached",
+                                  "--others",
+                                  "--exclude-standard",
+                                  "--",
+                                  ":(top,literal)" + below};
+    if (!skip.empty()) {
+        args.push_back(":(top,literal,exclude)" + skip);
     }
-    const std::optional<std::string> changes = std::move(*status);
-    if (!changes) {
-        co_return std::nullopt;
-    }
-    std::vector<std::string> ls_files{"ls-files", "-s", "-z"};
-    auto staged = co_await git(std::move(ls_files), repo_root, ctx);
-    if (!staged) {
-        co_return std::unexpected(std::move(staged.error()));
-    }
-    const std::optional<std::string> indexed = std::move(*staged);
-    if (!indexed) {
-        co_return std::nullopt;
-    }
-    co_return std::optional<RepoFiles>(
-        RepoFiles{.indexed = parse_ls_files_stage(*indexed), .changes = parse_status(*changes)});
+    co_return co_await git(std::move(args), root, ctx);
 }
 
 asio::awaitable<std::expected<std::optional<std::filesystem::path>, std::string>>

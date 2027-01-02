@@ -2,15 +2,15 @@
 // Both engines yield GrepFindings and share one renderer, so the model sees one format. rg's output
 // is streamed and rg is killed once it is far past max; the fallback reads its files side by side
 // and stops at max. `def` and `refs` go through the code graph where there is one
-// (tools/grep_graph.hpp), else through lol's own symbol index (tools/index.hpp).
+// (tools/grep_graph.hpp), else through lol's own table of definitions (tools/definitions.hpp).
 
 #include "lol/config/scrub.hpp"
 #include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/code_index.hpp"
+#include "lol/tools/definitions.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/grep_graph.hpp"
-#include "lol/tools/index.hpp"
 #include "lol/tools/index_git.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/process.hpp"
@@ -381,24 +381,33 @@ GlobFilter::GlobFilter(std::string_view glob) {
         glob.remove_prefix(1);
     }
     // An over-budget glob is refused before a filter is built (grep_fallback, run_grep).
-    for (auto& g : expand_braces(glob).value_or(std::vector<std::string>{})) {
+    for (auto& g : expand_glob(glob).value_or(std::vector<std::string>{})) {
         (negate ? negatives_ : positives_).push_back(std::move(g));
     }
 }
 
 bool GlobFilter::keep(std::string_view rel) const {
-    const auto slash = rel.rfind('/');
-    const auto base = slash == std::string_view::npos ? rel : rel.substr(slash + 1);
-    auto hit = [&](const std::string& g) {
+    const auto hit = [](std::string_view g, std::string_view path) {
         if (g.starts_with('/')) {
-            return wildmatch(std::string_view(g).substr(1), rel); // anchored at the root
+            return wildmatch(g.substr(1), path); // anchored at the root
         }
-        return wildmatch(g, g.find('/') == std::string::npos ? base : rel);
+        return wildmatch(g, g.contains('/') ? path : path.substr(path.rfind('/') + 1));
     };
-    if (std::ranges::any_of(negatives_, hit)) {
-        return false;
-    }
-    return positives_.empty() || std::ranges::any_of(positives_, hit);
+    // What excludes a directory excludes all that is below it, and `!out/` nothing but directories.
+    const auto excluded = [&](std::string_view g) {
+        const bool dirs_only = g.ends_with('/');
+        g.remove_suffix(dirs_only ? 1 : 0);
+        for (auto slash = rel.find('/'); slash != std::string_view::npos;
+             slash = rel.find('/', slash + 1)) {
+            if (hit(g, rel.substr(0, slash))) {
+                return true;
+            }
+        }
+        return !dirs_only && hit(g, rel);
+    };
+    return std::ranges::none_of(negatives_, excluded) &&
+           (positives_.empty() ||
+            std::ranges::any_of(positives_, [&](const auto& g) { return hit(g, rel); }));
 }
 
 GlobFilter::Narrowing GlobFilter::narrowing() const {
@@ -648,15 +657,16 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
     }
     Matcher out;
     out.known = q.known;
+    const auto pattern = with_quotes_as_text(q.pattern);
     const auto flags = static_cast<boost::regex::flag_type>(
         boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0));
     try {
-        out.re.assign(q.pattern, flags);
-        out.alphabet = Alphabet::of(q.pattern, q.case_insensitive);
+        out.re.assign(pattern, flags);
+        out.alphabet = Alphabet::of(pattern, q.case_insensitive);
         if (out.alphabet) {
             out.narrow_re.assign(out.alphabet->pattern(), flags);
         }
-        if (out.alphabet && !is_ascii(q.pattern)) {
+        if (out.alphabet && !is_ascii(pattern)) {
             out.re = out.narrow_re; // `é?` finds a line of ASCII too: a character, not a byte
         }
     } catch (const boost::regex_error& err) {
@@ -665,10 +675,10 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
         return std::unexpected(bad_regex(q.pattern, reason));
     }
     if (!q.case_insensitive) {
-        out.only_literal = !q.pattern.empty() && is_literal(q.pattern);
-        out.literal = out.only_literal ? q.pattern : required_literal(q.pattern);
+        out.only_literal = !pattern.empty() && is_literal(pattern);
+        out.literal = out.only_literal ? pattern : required_literal(pattern);
     }
-    if (!out.alphabet && (q.case_insensitive || !exact_in_bytes(q.pattern))) {
+    if (!out.alphabet && (q.case_insensitive || !exact_in_bytes(pattern))) {
         return std::unexpected(bad_regex(q.pattern, kTooManyOwn));
     }
     return out;
@@ -677,7 +687,7 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
 } // namespace
 
 std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
-    if (auto globs = expand_braces(q.glob); !globs) {
+    if (auto globs = expand_glob(q.glob); !globs) {
         return std::unexpected(globs.error());
     }
     const auto matcher = matcher_of(q); // once per call, before any file is read
@@ -919,6 +929,7 @@ struct LeftOut {
     search::FirstFew pruned;
     search::FirstFew big;
     bool rg_differs = false; // rg takes a line of an ignore file otherwise than git
+    bool nested = false;     // WalkStats::nested
 };
 
 LeftOut left_out_by_rg(const search::GrepQuery& q,
@@ -945,6 +956,7 @@ LeftOut left_out_by_rg(const search::GrepQuery& q,
     });
     out.pruned = std::move(stats.pruned);
     out.rg_differs = stats.rg_differs;
+    out.nested = stats.nested;
     return out;
 }
 
@@ -1082,7 +1094,6 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
                                   "--json",
                                   "--no-config",
                                   "--hidden",
-                                  "--no-require-git",
                                   "--no-ignore-global", // of this machine alone: 15 § 3
                                   "--crlf",
                                   "--max-filesize",
@@ -1106,11 +1117,15 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         argv.emplace_back("--glob");
         argv.emplace_back("!*.min.js");
     }
+    const auto top = search::enclosing_repo(q.root);
+    // Told so, rg knows no repository at all: the rules around a nested one reach into it.
+    const bool no_repo = q.rules == search::Rules::own || top.empty();
     if (q.rules == search::Rules::none) {
         argv.emplace_back("--no-ignore");
-    } else if (q.rules == search::Rules::own || search::enclosing_repo(q.root).empty()) {
+    } else if (no_repo) {
         // Outside a repository rg goes by every .gitignore up to `/`; the walk by those from the
         // cwd on. The cwd's own is named: the paths rg is given may lie below it (a glob's too).
+        argv.emplace_back("--no-require-git");
         argv.emplace_back("--no-ignore-parent");
         std::error_code ec;
         if (q.rules == search::Rules::all && search::within(q.root, q.cwd) &&
@@ -1157,8 +1172,12 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     // rg matches a glob with a `/` from the cwd, lol from the search root.
     if (!q.glob.empty() && !positive_glob &&
         (q.root == q.cwd || q.glob.find('/') == std::string::npos)) {
-        argv.emplace_back("--glob");
-        argv.push_back(q.glob);
+        // One each: rg refuses a group in a group.
+        for (const auto& g : search::expand_glob(std::string_view(q.glob).substr(1))
+                                 .value_or(std::vector<std::string>{})) {
+            argv.emplace_back("--glob");
+            argv.push_back("!" + g);
+        }
     }
     std::vector<std::filesystem::path> roots{q.root};
     if (positive_glob && !one_file) {
@@ -1211,7 +1230,6 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     if (roots.empty()) {
         co_return search::GrepFindings{}; // no prefix exists: nothing to search (rg would read .)
     }
-    const auto top = search::enclosing_repo(q.root);
     if (!one_file && q.rules == search::Rules::all &&
         std::ranges::any_of(roots,
                             [&](const auto& root) { return rg_differs_above(root, q.cwd, top); })) {
@@ -1271,7 +1289,7 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     auto awaited =
         co_await (rg_findings(argv, q, q.max + kSpare, keep, ctx, cut) && std::move(walk));
     auto& [findings, left] = awaited;
-    if (left.rg_differs) {
+    if (left.rg_differs || (left.nested && no_repo)) {
         co_return co_await by_walk(q, ctx); // git's way
     }
     if (findings && findings->more) {
@@ -1310,6 +1328,39 @@ run_search(const search::GrepQuery& q, const Ctx& ctx) {
     co_return co_await by_walk(q, ctx);
 }
 
+// The files with a match among those gitq::tracked_ignored: no search looks into them.
+asio::awaitable<std::expected<search::FirstFew, std::string>>
+hidden_matches(const search::GrepQuery& q, const Ctx& ctx) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(q.root, ec) || q.rules == search::Rules::none) {
+        co_return search::FirstFew();
+    }
+    auto hidden = co_await gitq::tracked_ignored(q.root, ctx);
+    if (!hidden) {
+        co_return std::unexpected(std::move(hidden.error()));
+    }
+    std::erase_if(*hidden, [filter = search::GlobFilter(q.glob)](const std::string& rel) {
+        return !filter.keep(rel) || search::named_binary(rel);
+    });
+    co_return co_await offload(ctx.services.blocking, [&](const std::stop_token& stop) {
+        search::FirstFew out;
+        auto one = q;
+        one.max = 1;
+        one.stop = stop;
+        for (const auto& rel : *hidden) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            one.root = q.root / rel;
+            const auto found = search::grep_fallback(one);
+            if (!found || !found->files.empty()) { // a pattern that only rg takes: it may have one
+                out.add(search::quoted_name(search::display_path(one.root, q.cwd)));
+            }
+        }
+        return out;
+    });
+}
+
 // The repository the search root is in (a worktree worker's own checkout, not the main one);
 // nullopt outside one.
 asio::awaitable<std::expected<std::optional<std::filesystem::path>, std::string>>
@@ -1320,69 +1371,14 @@ repository_of(const search::GrepQuery& q, const Ctx& ctx) {
     co_return co_await gitq::toplevel(std::move(dir), ctx);
 }
 
-// The symbol index of the tree the search runs in, brought up to date: in a repo, tracked files by
-// blob id and changed or untracked ones by their bytes; outside one, every source file under the
-// search root by its bytes. Each tree has its own index and cache file. Returns the index and the
-// directory its paths are relative to.
-struct Indexed {
-    std::shared_ptr<symbols::Index> index;
-    std::filesystem::path base;
-};
-
-asio::awaitable<std::expected<Indexed, std::string>> symbol_index(
-    const search::GrepQuery& q, const std::optional<std::filesystem::path>& repo, const Ctx& ctx) {
-    std::error_code ec;
-    std::filesystem::path base =
-        repo.value_or(std::filesystem::is_directory(q.root, ec) ? q.root : q.root.parent_path());
-    std::optional<gitq::RepoFiles> files;
-    if (repo) {
-        auto listed = co_await gitq::repo_files(base, ctx);
-        if (!listed) {
-            co_return std::unexpected(std::move(listed.error()));
-        }
-        files = std::move(*listed);
-    }
-    std::vector<symbols::Source> sources;
-    if (files) {
-        auto skip = ctx.scratch_dir.lexically_relative(base).generic_string();
-        if (skip.starts_with("..") || skip == ".") {
-            skip.clear();
-        }
-        sources = symbols::sources_of(*files, skip);
-    }
-    auto index = symbols::index_for(
-        ctx.scratch_dir / "index" /
-        std::format("symbols-{:016x}.tsv", hash_bytes(base.lexically_normal().native())));
-    const auto& pool = ctx.services.blocking;
-    co_await offload(pool, [&](std::stop_token stop) {
-        if (!files) {
-            (void)search::walk(
-                search::WalkOptions{
-                    .root = base,
-                    .skip = {q.scratch},
-                    .rules = search::rules_for(base),
-                    .keep =
-                        [](std::string_view rel) { return symbols::language_of(rel).has_value(); },
-                    .pool = pool,
-                    .stop = stop},
-                [&](const search::WalkEntry& e) {
-                    sources.push_back(symbols::Source{.path = std::string(e.rel), .oid = {}});
-                    return true;
-                });
-        }
-        return index->refresh(base, sources, pool, stop);
-    });
-    co_return Indexed{.index = std::move(index), .base = std::move(base)};
-}
-
 struct Definitions {
     std::vector<search::Site> sites; // absolute, by path, line
     std::size_t namesakes = 0;       // left out: of the last name, and not known to be of `name`
 };
 
 // Where `name` is defined, inside the search root and the glob. `known`: by the graph, which tells
-// `A.close` from `B.close`; this index falls back to every `close`.
-Definitions definitions_of(const symbols::Index& index,
+// `A.close` from `B.close`; `hits` are of every `close` where none is spelled with its class.
+Definitions definitions_of(const std::vector<symbols::Hit>& hits,
                            const std::filesystem::path& base,
                            const search::GrepQuery& q,
                            std::string_view name,
@@ -1394,7 +1390,7 @@ Definitions definitions_of(const symbols::Index& index,
     }
     const bool told = !known.empty() && ulsp::last_name(name) != name;
     Definitions out{.sites = std::move(known)};
-    for (const auto& hit : index.find(name)) {
+    for (const auto& hit : hits) {
         search::Site site{.path = (base / hit.path).lexically_normal(), .line = hit.line};
         if (!scope.holds(site.path) || have.contains({site.path, site.line})) {
             continue;
@@ -1527,16 +1523,16 @@ asio::awaitable<ToolResult> symbol_lookup(
             known = co_await definitions_in_graph(q, name, top, ctx);
         }
     }
-    auto indexed = co_await symbol_index(q, *repo, ctx);
-    if (!indexed) {
-        co_return fail(indexed.error());
+    const auto sources = co_await symbols::sources_of(q, *repo, ctx);
+    if (!sources) {
+        co_return fail(sources.error());
     }
-    const auto& [index, base] = *indexed;
-    const auto [defs, namesakes] = definitions_of(*index, base, q, name, std::move(known));
+    const auto hits = co_await symbols::find_definitions(*sources, name, ctx);
+    const auto [defs, namesakes] = definitions_of(hits, sources->base, q, name, std::move(known));
     if (!refs) {
         if (defs.empty()) {
             std::string near;
-            for (const auto& n : index->near_names(name, 3)) {
+            for (const auto& n : co_await symbols::near_names(*sources, name, 3, ctx)) {
                 near += std::format("{}grep {{def: \"{}\"}}", near.empty() ? "" : ", ", n);
             }
             co_return ok(std::format(
@@ -1624,7 +1620,7 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
             std::clamp<std::int64_t>(args.at("context").as_int64(), 0, kMaxContext));
     }
     q.case_insensitive = args.contains("case_insensitive") && args.at("case_insensitive").as_bool();
-    if (auto globs = search::expand_braces(q.glob); !globs) {
+    if (auto globs = search::expand_glob(q.glob); !globs) {
         co_return fail(globs.error());
     }
     // Bounded whatever the call asks: every kept line is held until rendering (500 chars each).
@@ -1684,6 +1680,17 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
                     std::format("{} is not searched, .gitignore hides it: name it as the path",
                                 search::display_path(q.root / p, q.cwd)));
             }
+        }
+    }
+    if (found->files.empty()) {
+        const auto hidden = co_await hidden_matches(q, ctx);
+        if (!hidden) {
+            co_return fail(hidden.error());
+        }
+        if (hidden->count > 0) {
+            found->notes.push_back(std::format(
+                "not searched, .gitignore hides it though git tracks it: {}; name it as the path",
+                hidden->list()));
         }
     }
     co_return ok(search::render_grep(std::move(*found), q.max, next_call(args, "pattern", q.max)));

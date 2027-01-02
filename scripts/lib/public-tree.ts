@@ -63,7 +63,7 @@ const repoTailRe = new RegExp(`${orgsRe}/[a-z0-9_.-]+$`);
 // Nor is the n of an escaped line break: '\n@a.png'.
 const emailRe = /(?<!\\)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const emailOkRe =
-  /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$/;
+  /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com|^curve25519-sha256@libssh\.org)$/; // the last: a key exchange of SSH
 /**
  * Reserved names (RFC 2606, RFC 6761) that can never be anyone's: example, example.com/.org/.net,
  * *.example, test, invalid, localhost and their subdomains. Security tests need hostile-looking

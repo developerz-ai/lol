@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <ranges>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -126,6 +127,37 @@ std::size_t room_beside(std::string_view number, std::size_t width) noexcept {
     return width > 4 + number.size() ? width - 4 - number.size() : 1;
 }
 
+// The rows `query` finds, as Picker's constructor says.
+std::vector<std::size_t> filter_beyond(std::string_view query, std::span<const Beyond> rows) {
+    std::string small{query};
+    std::ranges::transform(small, small.begin(), lower);
+    const auto has_all = [&small](std::string_view text) {
+        return std::ranges::all_of(std::views::split(small, ' '), [text](auto&& word) {
+            return text.contains(std::string_view{word});
+        });
+    };
+    std::vector<std::tuple<int, int, std::size_t>> found; // how, -score, index
+    std::string whole;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        whole = rows[i].whole;
+        std::ranges::transform(whole, whole.begin(), lower);
+        const auto score = fuzzy_score(query, rows[i].whole);
+        if (has_all(whole)) {
+            found.emplace_back(0, -score.value_or(0), i);
+        } else if (has_all(rows[i].said)) {
+            found.emplace_back(1, 0, i);
+        } else if (score) {
+            found.emplace_back(2, -*score, i);
+        }
+    }
+    std::ranges::sort(found);
+    std::vector<std::size_t> out;
+    out.reserve(found.size());
+    std::ranges::transform(
+        found, std::back_inserter(out), [](const auto& row) { return std::get<2>(row); });
+    return out;
+}
+
 std::optional<std::size_t> digit(const Key& key) noexcept {
     if (key.kind == KeyKind::text && key.ch >= U'1' && key.ch <= U'9') {
         return static_cast<std::size_t>(key.ch - U'1');
@@ -173,8 +205,18 @@ fuzzy_filter(std::string_view query, std::span<const std::string> items, std::si
     return out;
 }
 
-Picker::Picker(std::string title, std::vector<std::string> items, bool numbered)
-    : title_(std::move(title)), items_(std::move(items)), numbered_(numbered) {
+Picker::Picker(std::string title,
+               std::vector<std::string> items,
+               bool numbered,
+               std::vector<Beyond> beyond)
+    : title_(std::move(title))
+    , items_(std::move(items))
+    , beyond_(std::move(beyond))
+    , numbered_(numbered) {
+    for (std::size_t i = 0; i < beyond_.size(); ++i) {
+        beyond_[i].whole = items_[i] + "  " + beyond_[i].whole;
+        std::ranges::transform(beyond_[i].said, beyond_[i].said.begin(), lower);
+    }
     refilter();
 }
 
@@ -185,7 +227,9 @@ Picker::Picker(std::string title, ModelList models)
 
 void Picker::refilter() {
     found_ = models_ ? models_->find(query_)
-                     : ModelList::Found{.rows = fuzzy_filter(query_, items_, items_.size())};
+             : beyond_.empty()
+                 ? ModelList::Found{.rows = fuzzy_filter(query_, items_, items_.size())}
+                 : ModelList::Found{.rows = filter_beyond(query_, beyond_)};
 }
 
 std::size_t Picker::most_rows(std::size_t screen_rows) const noexcept {
@@ -291,6 +335,10 @@ std::string spent(const SessionSummary& s) {
     return out;
 }
 
+std::string plan_of(const SessionSummary& s) {
+    return s.plan.empty() ? std::string{} : " · " + show::one_line(s.plan);
+}
+
 } // namespace
 
 std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions, std::size_t width) {
@@ -303,22 +351,26 @@ std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions, s
     const auto less = [](std::size_t from, std::size_t by) { return from > by ? from - by : 0; };
 
     std::size_t widest = 0;
+    std::size_t with_plan = 0;
+    std::size_t longest = 0;
     for (const auto& s : sessions) {
-        widest = std::max(widest, text::width(standing(s, kStanding) + spent(s)));
+        const auto facts = text::width(standing(s, kStanding) + spent(s));
+        widest = std::max(widest, facts);
+        with_plan = std::max(with_plan, facts + text::width(plan_of(s)));
+        longest = std::max(longest, text::width(show::one_line(s.title)));
     }
     // One width for the titles of all rows, or nothing stands under anything.
     const auto row = room_beside(number_of(sessions.size()), width);
     const auto room = less(row, kAge + kGap);
-    const auto title =
-        std::clamp(less(room, widest + kGap), std::min(kTitleStart, room / 2), kTitle);
+    // Past their first columns only what nothing else in a row wants.
+    const auto spare = std::min(less(room, with_plan + kGap), longest);
+    const auto title = std::max(
+        std::clamp(less(room, widest + kGap), std::min(kTitleStart, room / 2), kTitle), spare);
     const auto facts = less(room, title + kGap);
 
     std::vector<std::string> out;
     for (const auto& s : sessions) {
-        auto told = standing(s, facts) + spent(s);
-        if (!s.plan.empty()) {
-            told += " · " + show::one_line(s.plan);
-        }
+        const auto told = standing(s, facts) + spent(s) + plan_of(s);
         const auto whole = text::fit(show::ago(s.age), kAge) + "  " +
                            text::fit(show::one_line(s.title), title) + "  " +
                            show::whole_facts(told, facts);

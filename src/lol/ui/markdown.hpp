@@ -71,9 +71,6 @@ private:
     bool between_items_ = false;
 };
 
-// Bytes at the front of `markdown` that form complete blocks (see BlockScanner).
-[[nodiscard]] std::size_t complete_prefix(std::string_view markdown) noexcept;
-
 // Where a text stopped in the middle of a list.
 struct ListEnd {
     unsigned number = 1; // of the next item

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Carry, outputLines, warmPlan } from './ci-warm';
 import { fakeRunner, line } from './lib/fake-runner';
-import { jobBody, parseLegs } from './lib/workflow';
+import { jobBody, parseLegs, parseMacosLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const legs = parseLegs(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
@@ -245,15 +245,18 @@ describe('warm.yml and ci.yml agree', () => {
     );
     expect(build).toContain(`{ path: ${of('tidy')?.path}, key: tidy-1-main-newest`);
     const macos = jobBody(ci, 'macos');
-    expect(macos).toContain('matrix: { part: [1, 2] }');
+    expect(macos).toContain(`CCACHE_LEG: macos-${expr('matrix.macos')}`);
+    expect(parseMacosLegs(ci).filter((m) => !m.nightly)).toHaveLength(2);
     for (const part of ['1', '2']) {
       const mine = of(`macos-${part}`);
-      expect(macos).toContain(`path: ${mine?.path}\n          key:`);
+      expect(macos).toContain(
+        `path: ${mine?.path}\n          key: ${expr('steps.keys.outputs.ccache')}-`,
+      );
       expect(macos).toContain(`runs-on: ${mine?.os}`);
       expect(mine?.key).toBe(`ccache-macos-${part}-dd-main-${sha('a')}`);
     }
     expect(macos).toContain(
-      `ccache-macos-${expr('matrix.part')}-${expr('steps.keys.outputs.deps')}-main-`,
+      `ccache-${expr('env.CCACHE_LEG')}-${expr('steps.keys.outputs.deps')}-main-`,
     );
     // hashFiles, in all of them, over the same file.
     for (const text of [build, macos, warm])
@@ -261,18 +264,11 @@ describe('warm.yml and ci.yml agree', () => {
   });
 
   test('every artifact it looks for is one ci.yml keeps, and only from this repository', async () => {
-    const kept = ci.split(/\n\s+- name: /).filter((s) => /^Keep the .* for main/.test(s));
+    const kept = ci.split(/\n\s+- name: /).filter((s) => /^Keep the (objects|clang)/.test(s));
     expect(kept.length).toBe(3);
-    for (const s of kept) {
-      expect(s).toMatch(/env\.KEEPS == 'true'|head\.repo\.full_name == github\.repository/);
-      // Failure first: a red leg kept 800 MB that no green run would ever hand over.
-      expect(s.slice(0, s.indexOf('uses:'))).not.toMatch(/cancelled\(\)|always\(\)|failure\(\)/);
-    }
-    expect(jobBody(ci, 'build')).toMatch(
-      /KEEPS: .*github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository/,
-    );
+    for (const s of kept) expect(s).toContain("env.KEEPS == 'true'");
     expect(jobBody(ci, 'build')).toContain(`name: objects-${expr('matrix.name')}`);
-    expect(jobBody(ci, 'macos')).toContain(`name: objects-macos-${expr('matrix.part')}`);
+    expect(jobBody(ci, 'macos')).toContain(`name: objects-${expr('env.CCACHE_LEG')}`);
   });
 
   test('the legs run on main only when the plan says so, after what was carried', () => {

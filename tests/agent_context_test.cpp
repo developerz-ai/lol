@@ -160,7 +160,7 @@ TEST_CASE("environment: git summary from the shell, or why there is none", "[age
     CHECK(env.git == "branch feat/x, 3 changed, 2 untracked");
     CHECK(env.date.size() == 10);
     CHECK(env.render().find("- staff: m") != std::string::npos);
-    CHECK(git.commands().size() == 1); // the first request waits for each one
+    CHECK(git.commands().size() == 2); // the first request waits for them
 
     FakeShell detached;
     detached.on("git status", 0, "# branch.oid 1234\n# branch.head (detached)\n");
@@ -197,9 +197,8 @@ TEST_CASE("environment: the tree comes from git when the probe lists it", "[agen
     TempDir d;
     d.write("ignored-on-disk/x.txt", ""); // on disk, but git does not list it
     FakeShell git;
-    git.on("git status",
-           0,
-           std::format("# branch.head main\n? new.txt\n{}\nnew.txt\nsrc/a.cpp\n", kTreeMarker));
+    git.on("git status", 0, "# branch.head main\n? new.txt\n");
+    git.on("git ls-files --cached --others --exclude-standard", 0, "new.txt\nsrc/a.cpp\n");
     const auto env = run_co(
         [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
             co_return co_await probe_environment(shell, dir, "m", "m");
@@ -208,8 +207,43 @@ TEST_CASE("environment: the tree comes from git when the probe lists it", "[agen
         d.path());
     CHECK(env.tree == "  src/\n    a.cpp\n  new.txt\n");
     CHECK(env.git == "branch main, 0 changed, 1 untracked");
-    REQUIRE(git.commands().size() == 1);
-    CHECK(git.commands()[0].contains("--exclude-standard"));
+}
+
+TEST_CASE("environment: git counts and lists side by side", "[agent][context]") {
+    // Each walks every file: one after the other they were 1.6 s before the first request at 100k
+    // files. Here an answer comes only once both are asked.
+    class Both final : public Shell {
+    public:
+        asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
+                                                                     fs::path /*cwd*/) override {
+            ++asked_;
+            asio::steady_timer pause(co_await asio::this_coro::executor);
+            for (int i = 0; i < 400 && asked_ < 2; ++i) {
+                pause.expires_after(std::chrono::milliseconds(5));
+                co_await pause.async_wait(asio::use_awaitable);
+            }
+            if (asked_ < 2) {
+                co_return std::unexpected("asked alone");
+            }
+            co_return ShellResult{
+                .exit_code = 0,
+                .output = command.starts_with("git status") ? "# branch.head main\n" : "a.cpp\n"};
+        }
+
+    private:
+        int asked_ = 0;
+    };
+
+    Both git;
+    const TempDir d;
+    const auto env = run_co(
+        [](Shell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
+            co_return co_await probe_environment(shell, dir, "m", "m");
+        },
+        git,
+        d.path());
+    CHECK(env.git == "branch main, 0 changed, 0 untracked");
+    CHECK(env.tree == "  a.cpp\n");
 }
 
 namespace {
@@ -474,10 +508,8 @@ TEST_CASE("environment: the remote, and whether PRs work there", "[agent][contex
         FakeShell git;
         git.on("git status",
                0,
-               std::format("# branch.head main\n? new.txt\n{}\n{}{}\nnew.txt\n",
-                           kRemotesMarker,
-                           row.listing,
-                           kTreeMarker));
+               std::format("# branch.head main\n? new.txt\n{}\n{}", kRemotesMarker, row.listing));
+        git.on("git ls-files", 0, "new.txt\n");
         auto env = run_co(
             [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
                 co_return co_await probe_environment(shell, dir, "m", "m");

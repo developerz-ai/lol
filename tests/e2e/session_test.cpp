@@ -3,6 +3,7 @@
 #include "lol/app/session.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/services.hpp"
 
@@ -18,6 +19,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <SQLiteCpp/Column.h>
+#include <SQLiteCpp/Database.h>
+#include <SQLiteCpp/Statement.h>
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -33,6 +37,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -867,4 +872,67 @@ TEST_CASE("session: a stored message that cannot be read costs a resume that mes
     CHECK(last->body.contains("READ-ME"));
     CHECK(last->body.contains("FIRST-ANSWER"));
     CHECK(open_session(r.repo.root(), nullptr, again)->warnings().empty()); // mended for good
+}
+
+TEST_CASE("session: what was used while lol.db took nothing is in the bill once it does again",
+          "[app][e2e]") {
+    const ScriptedModel::Turn looks{Call{"a", "read", R"({"path":"calc.sh"})"}};
+    const Rig r({looks, {report("FIRST-END")}, looks, {report("SECOND-END")}});
+    auto session = open_session(r.repo.root());
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    for (const auto* on :
+         {"INSERT ON messages", "INSERT ON usage", "UPDATE OF title ON sessions"}) {
+        REQUIRE(db->exec(std::format("CREATE TRIGGER \"full {0}\" BEFORE {0} "
+                                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                                     on)));
+    }
+    REQUIRE(session->run_line("FIRST-LINE").exit == app::Exit::done);
+    const auto id = session->id();
+    const auto bill = [&] { return store::usage::since(*db, id, 0).value(); };
+    CHECK(bill().empty());
+    for (const auto* on :
+         {"INSERT ON messages", "INSERT ON usage", "UPDATE OF title ON sessions"}) {
+        REQUIRE(db->exec(std::format("DROP TRIGGER \"full {}\"", on)));
+    }
+    REQUIRE(session->run_line("SECOND-LINE").exit == app::Exit::done);
+    session.reset();
+    const auto stored = store::sessions::get(*db, id).value();
+    const auto asked = static_cast<std::int64_t>(r.requests_with("claude-e2e-1"));
+    CHECK(asked == 4);
+    REQUIRE(bill().size() == 1);
+    CHECK(bill().at(0).tokens.in == asked * 120); // each reply of the script is billed that
+    CHECK(stored.tokens.in == asked * 120);
+    CHECK(stored.title == "FIRST-LINE"); // not the second line, which came when it could be saved
+    SQLite::Statement at(db->raw(), "SELECT COUNT(DISTINCT at) FROM usage WHERE session_id = ?");
+    at.bind(1, id);
+    REQUIRE(at.executeStep());
+    CHECK(at.getColumn(0).getInt64() == asked); // each has its own time, not that of the save
+}
+
+TEST_CASE("session: a usage table that cannot be written costs no message and stores none twice",
+          "[app][e2e]") {
+    const ScriptedModel::Turn looks{Call{"a", "read", R"({"path":"calc.sh"})"}};
+    const Rig r({looks, {report("FIRST-END")}, looks, {report("SECOND-END")}});
+    auto session = open_session(r.repo.root());
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    // What a read error under it does: SQLite undoes the whole transaction the insert is in.
+    REQUIRE(db->exec("CREATE TRIGGER broken BEFORE INSERT ON usage "
+                     "BEGIN SELECT RAISE(ROLLBACK, 'disk I/O error'); END"));
+    REQUIRE(session->run_line("FIRST-LINE").exit == app::Exit::done);
+    REQUIRE(session->run_line("SECOND-LINE").exit == app::Exit::done);
+    const auto id = session->id();
+    session.reset();
+    std::string stored;
+    const auto messages = store::messages::list(*db, id).value();
+    for (const auto& message : messages) {
+        stored += message.content_json;
+    }
+    for (const std::string_view once : {"FIRST-LINE", "FIRST-END", "SECOND-LINE", "SECOND-END"}) {
+        INFO(once);
+        const auto at = stored.find(once);
+        REQUIRE(at != std::string::npos);
+        CHECK(stored.find(once, at + once.size()) == std::string::npos);
+    }
 }

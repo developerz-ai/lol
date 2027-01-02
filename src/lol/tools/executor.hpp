@@ -62,10 +62,13 @@ private:
     std::atomic<std::size_t> left_;
 };
 
-// Writes text to <dir>/<safe_stem(id)>.txt and returns the path (the "[left out: … saved to …]"
-// pointer).
+// What a call brought and the model is not shown whole, in a file of its own below the scratch dir
+// (create_private_unique): `out/main-call_7-1.txt`. Returns the path that the result then names.
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
-spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text);
+save_result(const Ctx& ctx,
+            const std::filesystem::path& rel_dir,
+            std::string_view content,
+            std::string_view extension = ".txt");
 
 // A result past `limit`: its first lines (up to kKeepHead) and last ones (up to kKeepTail), with
 // note(first left-out line, bytes left out) between them, the whole at most `limit` bytes and cut

@@ -162,6 +162,42 @@ TEST_CASE("ui picker: /resume rows", "[ui]") {
     test::check_golden("resume", shown);
 }
 
+TEST_CASE("ui picker: a wide terminal shows more of the titles, and no fact goes for it", "[ui]") {
+    auto sessions = four_sessions();
+    CHECK_FALSE(resume_rows(sessions, 80).at(3).contains("payment API"));
+    const auto wide = resume_rows(sessions, 160);
+    CHECK(wide.at(3).contains("/goal move the shop to the new payment API  stopped"));
+    CHECK(wide.at(3).contains("102-payments"));
+    CHECK(wide.at(0).contains("101-backups"));
+}
+
+TEST_CASE("ui picker: a search finds what a row has no room for, and what was typed there",
+          "[ui]") {
+    Picker picker{
+        "/resume",
+        {"now  /goal move the sh…  done", "1 h  why is it slow  done", "2 h  refinery fund"},
+        true,
+        {{.whole = "/goal move the shop to the new payment API", .said = "use Stripe"},
+         {.whole = "why is it slow", .said = "why is it slow\nlook at the REFUND job"},
+         {.whole = "refinery fund", .said = ""}}};
+    const auto finds = [&picker](std::string_view words) {
+        while (!picker.query().empty()) {
+            (void)picker.key(key(KeyKind::backspace));
+        }
+        for (const char c : words) {
+            (void)picker.key(text_key(static_cast<char32_t>(c)));
+        }
+        return std::vector<std::size_t>(picker.matches().begin(), picker.matches().end());
+    };
+    CHECK(finds("payment") == std::vector<std::size_t>{0});
+    CHECK(finds("stripe") == std::vector<std::size_t>{0});
+    // Word for word in what was typed, before letters that only follow each other in a title.
+    CHECK(finds("refund") == std::vector<std::size_t>{1, 2});
+    CHECK(finds("slow refund") == std::vector<std::size_t>{1});
+    CHECK(finds("srtipe").empty());
+    CHECK(finds("").size() == 3);
+}
+
 TEST_CASE("ui picker: a /resume row gives up the plan first, then the PRs, never its state",
           "[ui]") {
     const std::vector one{four_sessions().front()};

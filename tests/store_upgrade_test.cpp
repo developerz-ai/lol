@@ -6,6 +6,7 @@
 #include "lol/provider/message.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
+#include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
@@ -204,6 +205,36 @@ TEST_CASE("upgrade: lol.db of an earlier release opens, migrated, with nothing l
     REQUIRE(again.has_value());
     CHECK(again->user_version().value() == schema_version());
     CHECK(count(*again, "sessions") == 4);
+}
+
+TEST_CASE("upgrade: lol.db of an earlier release learns to shrink in steps, with nothing lost",
+          "[store][upgrade]") {
+    const auto release =
+        GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0", "v1.10.0");
+    INFO(release);
+    const TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto path = restore(dir, release);
+    auto db = Db::open(path).value();
+    const auto schema = schema_of(db);
+    const auto rows = [&db] {
+        std::vector<int> out;
+        for (const auto* table : {"sessions", "messages", "messages_archive", "usage", "kv"}) {
+            out.push_back(count(db, table));
+        }
+        return out;
+    };
+    const auto before = rows();
+    Maintenance any_size{db, paths, FakeClock{}.now(), 0};
+    for (const auto* did : {"checkpointed, vacuumed", "checkpointed, gave back 1 MB"}) {
+        REQUIRE(db.exec("CREATE TABLE junk (b BLOB); INSERT INTO junk VALUES (zeroblob(2000000));"
+                        "DROP TABLE junk"));
+        CHECK(any_size.database().value() == did);
+        CHECK(db.raw().execAndGet("PRAGMA auto_vacuum").getInt() == 2);
+        CHECK(db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+        CHECK(schema_of(db) == schema);
+        CHECK(rows() == before);
+    }
 }
 
 TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",

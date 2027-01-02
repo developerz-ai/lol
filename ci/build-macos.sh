@@ -20,8 +20,10 @@ export VCPKG_ROOT="${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}"
 
 CC=$llvm/bin/clang CXX=$llvm/bin/clang++ cmake --preset dist-macos -DLOL_VERSION_STRING="$LOL_VERSION"
 ccache --zero-stats >/dev/null
+began=$(date +%s)
 cmake --build --preset dist-macos --target lol
 ccache --show-stats # few hits on a small change: the cache did not come back
+[ -z "${CI:-}" ] || ccache --evict-older-than "$(($(date +%s) - began))s" # as in build-musl.sh
 
 bin=build/dist-macos/lol
 # The symbols, kept beside (release.yml keeps them as a workflow artifact): the UUID in both ties a

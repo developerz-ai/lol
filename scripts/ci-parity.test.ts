@@ -11,13 +11,14 @@ import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
 import { PINNED_TOOLS } from './lib/pinned-tools';
 import { parseWebPart } from './lib/web';
 import { WEB_DOCUMENT } from './lib/web-stage';
-import { jobBody, jobIds, jobRuns, parseLegs, parseWebLegs } from './lib/workflow';
+import { jobBody, jobIds, jobRuns, parseLegs, parseMacosLegs, parseWebLegs } from './lib/workflow';
 import { CI_GCC, ciClang } from './syntax';
 
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
 const legs = parseLegs(workflow);
 const webLegs = parseWebLegs(workflow);
+const macosLegs = parseMacosLegs(workflow);
 /** The jobs whose matrix is the legs. */
 const LEG_JOBS = ['build', 'web'];
 
@@ -134,6 +135,7 @@ describe('the legs', () => {
     expect(legs.filter((l) => l.nightly).map((l) => `${l.cxx} ${l.args.join(' ')}`)).toEqual([
       'g++-14 --only e2e',
       'g++-16 --only asan',
+      'g++-16 --only asan',
     ]);
     // k/n on every tidy leg, n = the number of tidy legs, each k once: no TU is left unlinted.
     const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
@@ -183,10 +185,15 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
     for (const bad of ['3/2', '0/2', 'x', '1/2/3']) expect(part(bad)).toBeUndefined();
   });
 
+  test('the unit tests alone, and the end-to-end suite alone', () => {
+    expect(part('unit')).toEqual({ files: files.sort(), e2e: false });
+    expect(part('e2e')).toEqual({ files: ['process_setup_test.cpp'], e2e: true });
+  });
+
   test("the legs' parts: each file in one, the setup in all, the end-to-end suite's in the last", () => {
     const split = legs.filter((l) => l.part !== '1/1');
     const compilers = [...new Set(split.map((l) => l.cxx))].sort();
-    expect(compilers).toEqual(['clang++-19', 'g++-14']);
+    expect(compilers).toEqual(['clang++-19', 'g++-14', 'g++-16']);
     // Every compiler's machines take the same parts: k/n for each k, held above.
     const parts = split.filter((l) => l.cxx === compilers[0]).map((l) => part(l.part));
     expect(split).toHaveLength(compilers.length * parts.length);
@@ -194,14 +201,31 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
     const cases = parts.flatMap((p) => p?.files.filter((f) => f !== setup) ?? []);
     expect(cases.sort()).toEqual(files.filter((f) => f !== setup));
     // macOS's two machines take the same halves.
-    expect(jobBody(workflow, 'macos')).toContain(
-      `matrix: { part: [${parts.map((_, i) => i + 1).join(', ')}] }`,
-    );
-    expect(jobBody(workflow, 'macos')).toContain(
-      ['LOL_TEST_PART: ${{ ', 'matrix.part }}/${{ ', 'strategy.job-total }}'].join(''),
+    expect(macosLegs.filter((m) => !m.nightly)).toEqual(
+      parts.map((_, i) => ({
+        name: String(i + 1),
+        part: `${i + 1}/${parts.length}`,
+        args: '',
+        nightly: false,
+      })),
     );
     for (const p of parts) expect(p?.files).toContain(setup);
     expect(parts.map((p) => p?.e2e)).toEqual(parts.map((_, i) => i === parts.length - 1));
+  });
+
+  // Failure first: one machine had the slow cases of its half and the whole end-to-end suite on top of
+  // its fast tests, and ended nine whole runs of twelve (744 s, median).
+  test('macOS at night: every test the fast ones leave out, each on one of two more machines', () => {
+    const night = macosLegs.filter((m) => m.nightly);
+    expect(night).toEqual([
+      { name: 'slow', part: 'unit', args: "-L 'slow|e2e|fuzz'", nightly: true },
+      { name: 'e2e', part: 'e2e', args: '-R ^e2e/', nightly: true },
+    ]);
+    const job = jobBody(workflow, 'macos');
+    const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
+    expect(job).toContain(`include: ${expr('fromJSON(needs.changes.outputs.macos)')}`);
+    expect(job).toContain(`name: macos (${expr('matrix.macos')})`);
+    expect(job).toContain(`LOL_TEST_PART: ${expr('matrix.part')}`);
   });
 
   // Failure first: TSan's leg compiled all 251 files and ran cases of 61.

@@ -59,6 +59,47 @@ struct Fixture {
     }
 };
 
+// 2 MB of pages that nothing uses any more.
+void fill_and_free(Db& db) {
+    REQUIRE(db.exec("CREATE TABLE junk (b BLOB)"));
+    REQUIRE(db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
+                    " INSERT INTO junk SELECT randomblob(4096) FROM n"));
+    REQUIRE(db.exec("DROP TABLE junk"));
+}
+
+// As a lol before v1.21 made its lol.db: nothing of it goes back to the disk without a VACUUM.
+void as_an_older_lol_made_it(Db& db) {
+    REQUIRE(db.exec("PRAGMA auto_vacuum = NONE"));
+    REQUIRE(db.exec("VACUUM"));
+    REQUIRE(db.raw().execAndGet("PRAGMA auto_vacuum").getInt() == 0);
+}
+
+// Another lol that has a session open.
+class OpenWindow {
+public:
+    OpenWindow(const Paths& paths, std::int64_t id) {
+        REQUIRE(::pipe(ready_.data()) == 0);
+        window_.emplace([&, id] {
+            auto lock = SessionLock::acquire(paths.locks(), id);
+            const char byte = lock ? 'y' : 'n';
+            [[maybe_unused]] const auto sent = ::write(ready_[1], &byte, 1);
+            for (;;) {
+                ::pause();
+            }
+            return 0;
+        });
+        char byte = 0;
+        REQUIRE(::read(ready_[0], &byte, 1) == 1);
+        ::close(ready_[0]);
+        ::close(ready_[1]);
+        REQUIRE(byte == 'y');
+    }
+
+private:
+    std::array<int, 2> ready_{};
+    std::optional<lol::store::test::Child> window_;
+};
+
 } // namespace
 
 TEST_CASE("maintenance: every job is safe on an empty DB and a home with nothing in it",
@@ -144,7 +185,7 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     }
     f.session_in(gone);
     fs::remove_all(gone);
-    f.clock.advance(std::chrono::days(8)); // gone for good only after a week unused
+    f.clock.advance(std::chrono::days(31)); // gone for good only after 30 days unused
 
     auto done = f.maintenance.sessions();
     REQUIRE(done);
@@ -159,7 +200,7 @@ TEST_CASE("maintenance: a window still open in a deleted dir keeps its session",
     fs::create_directories(gone);
     const auto id = f.session_in(gone);
     fs::remove_all(gone);
-    f.clock.advance(std::chrono::days(8)); // gone for good only after a week unused
+    f.clock.advance(std::chrono::days(31)); // gone for good only after 30 days unused
     {
         const auto window = SessionLock::acquire(f.paths.locks(), id).value();
         REQUIRE(f.maintenance.sessions());
@@ -462,16 +503,46 @@ TEST_CASE("maintenance: heavy frees rows of dead pids, keeps live ones", "[store
     CHECK(f.db.raw().execAndGet("SELECT COUNT(*) FROM heavy_queue").getInt() == 1);
 }
 
-TEST_CASE("maintenance: database checkpoints and vacuums a mostly empty file", "[store]") {
+TEST_CASE("maintenance: an older lol's mostly empty file is rewritten once, then shrinks in steps",
+          "[store]") {
     Fixture f;
+    as_an_older_lol_made_it(f.db);
     Maintenance small{f.db, f.paths, f.clock.now(), 0}; // any size: the file here is 2 MiB
-    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
-    REQUIRE(
-        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
-                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
-    REQUIRE(f.db.exec("DROP TABLE junk"));
+    fill_and_free(f.db);
     CHECK(small.database().value() == "checkpointed, vacuumed");
     CHECK(small.database().value() == "checkpointed");
+    fill_and_free(f.db);
+    CHECK(small.database().value() == "checkpointed, gave back 2 MB");
+}
+
+TEST_CASE("maintenance: a stop between two steps keeps what went back, and the rest for later",
+          "[store]") {
+    Fixture f;
+    fill_and_free(f.db);
+    std::stop_source stop;
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_PROFILE, // as a statement ends
+        [](unsigned, void* context, void* statement, void*) -> int {
+            const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql != nullptr && std::string_view{sql}.starts_with("PRAGMA incremental_vacuum")) {
+                static_cast<std::stop_source*>(context)->request_stop();
+            }
+            return 0;
+        },
+        &stop);
+    Maintenance small{f.db, f.paths, f.clock.now(), 0};
+    const auto report = small.run(stop.get_token());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    REQUIRE_FALSE(report.empty());
+    CHECK(report.back().job == "database");
+    CHECK(report.back().error.transform([](const Error& e) { return e.code; }) ==
+          std::optional{Code::interrupted});
+    const auto left = f.db.raw().execAndGet("PRAGMA freelist_count").getInt64();
+    CHECK(left > 100);
+    CHECK(left < 400); // one step went back
+    CHECK(small.run().back().summary.starts_with("checkpointed, gave back"));
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() == 0);
 }
 
 TEST_CASE("maintenance: an unreadable repo is not a deleted one", "[store]") {
@@ -679,11 +750,8 @@ TEST_CASE("maintenance: a checkout whose path has a space keeps its named spills
 
 TEST_CASE("maintenance: a stop as the VACUUM starts keeps it from running", "[store]") {
     Fixture f;
-    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
-    REQUIRE(
-        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
-                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
-    REQUIRE(f.db.exec("DROP TABLE junk"));
+    as_an_older_lol_made_it(f.db);
+    fill_and_free(f.db);
     std::stop_source stop;
     sqlite3_trace_v2(
         f.db.raw().getHandle(),
@@ -762,6 +830,7 @@ TEST_CASE("maintenance: a stop interrupts a running VACUUM at once, and lol.db i
     // and lol.db is what it was. Placed by a step of the VACUUM, not by a clock, so the file can be
     // small.
     Fixture f;
+    as_an_older_lol_made_it(f.db);
     REQUIRE(f.db.exec("CREATE TABLE kept (b BLOB); CREATE TABLE junk (b BLOB)"));
     for (const auto* table : {"kept", "junk"}) {
         REQUIRE(f.db.exec(std::format(
@@ -815,32 +884,13 @@ TEST_CASE("maintenance: a stop interrupts a running VACUUM at once, and lol.db i
 TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live session",
           "[store][concurrency]") {
     Fixture f;
+    as_an_older_lol_made_it(f.db);
     // More than a quarter free, but small: rewriting it would buy nothing worth a write lock.
-    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
-    REQUIRE(
-        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
-                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
-    REQUIRE(f.db.exec("DROP TABLE junk"));
+    fill_and_free(f.db);
     CHECK(f.maintenance.database().value() == "checkpointed");
 
     // Any size, but a session is live in another lol: its saves would wait out the VACUUM.
-    const auto id = f.session_in(f.dir.path());
-    std::array<int, 2> ready{};
-    REQUIRE(::pipe(ready.data()) == 0);
-    const lol::store::test::Child window([&] {
-        auto lock = SessionLock::acquire(f.paths.locks(), id);
-        const char byte = lock ? 'y' : 'n';
-        [[maybe_unused]] const auto sent = ::write(ready[1], &byte, 1);
-        for (;;) {
-            ::pause();
-        }
-        return 0;
-    });
-    char byte = 0;
-    REQUIRE(::read(ready[0], &byte, 1) == 1);
-    ::close(ready[0]);
-    ::close(ready[1]);
-    REQUIRE(byte == 'y');
+    const OpenWindow window{f.paths, f.session_in(f.dir.path())};
     Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
     CHECK(any_size.database().value() == "checkpointed (no VACUUM: another lol is live)");
     // This lol's own session does not count.
@@ -850,13 +900,10 @@ TEST_CASE("maintenance: VACUUM waits for a lol.db over 64 MiB and no other live 
 
 TEST_CASE("maintenance: the WAL is capped, VACUUM's temp goes to a file", "[store]") {
     Fixture f;
+    as_an_older_lol_made_it(f.db);
     CHECK(f.db.raw().execAndGet("PRAGMA journal_size_limit").getInt64() == 64LL << 20U);
     Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
-    REQUIRE(f.db.exec("CREATE TABLE junk (b BLOB)"));
-    REQUIRE(
-        f.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)"
-                  " INSERT INTO junk SELECT randomblob(4096) FROM n"));
-    REQUIRE(f.db.exec("DROP TABLE junk"));
+    fill_and_free(f.db);
     CHECK(any_size.database().value() == "checkpointed, vacuumed");
     // Checkpointed after the VACUUM: the WAL it wrote is gone, and temp_store is back to RAM.
     std::error_code ec;
@@ -894,7 +941,7 @@ TEST_CASE("maintenance: a stamp from a clock that was once ahead does not stop i
     CHECK_FALSE(f.maintenance.claim().value()); // and then once a day again
 }
 
-TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 7 days, while its parent "
+TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 30 days, while its parent "
           "is there",
           "[store]") {
     Fixture f;
@@ -906,10 +953,10 @@ TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 7 days, w
     // Day 1: maybe moved, maybe a disk not mounted yet: kept.
     REQUIRE(f.maintenance.sessions());
     CHECK(sessions::get(f.db, id));
-    f.clock.advance(std::chrono::days(6));
+    f.clock.advance(std::chrono::days(29));
     REQUIRE(f.maintenance.sessions());
     CHECK(sessions::get(f.db, id));
-    // Day 8, its parent still there: it is gone for good.
+    // Day 31, its parent still there: it is gone for good.
     f.clock.advance(std::chrono::days(2));
     REQUIRE(f.maintenance.sessions());
     CHECK(sessions::get(f.db, id).error().code == Code::not_found);
@@ -1035,4 +1082,52 @@ TEST_CASE("maintenance: runs cut short by quick lol -p exits still get through e
     Maintenance tomorrow{f.db, f.paths, f.clock.now()};
     REQUIRE(tomorrow.claim().value());
     CHECK(jobs_of(tomorrow.run()).size() == 5);
+}
+
+TEST_CASE("maintenance: free pages go back to the disk while another lol is open",
+          "[store][concurrency]") {
+    Fixture f;
+    fill_and_free(f.db);
+    REQUIRE(f.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
+    const auto before = fs::file_size(f.paths.db());
+    REQUIRE(before > 2'000'000);
+    const auto id = f.session_in(f.dir.path());
+    const OpenWindow window{f.paths, id};
+    Maintenance any_size{f.db, f.paths, f.clock.now(), 0};
+    CHECK(any_size.database().value() == "checkpointed, gave back 2 MB");
+    CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() == 0);
+    CHECK(fs::file_size(f.paths.db()) < before / 4);
+    CHECK(f.db.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+    CHECK(sessions::get(f.db, id));
+}
+
+TEST_CASE("maintenance: copies of lists in a format no lol here reads any more go", "[store]") {
+    Fixture f;
+    const std::vector<std::string> go{"catalog:v5:work:https://a.example:openai-chat",
+                                      "enriched:catalog:v5:work:https://a.example:openai-chat",
+                                      "models.dev:v4",
+                                      "models.dev:v4:fetched",
+                                      "probe:v2:work:https://a.example"};
+    const std::vector<std::string> stay{"catalog:v10:work:https://a.example:openai-chat",
+                                        "enriched:catalog:v6:work:https://a.example:openai-chat",
+                                        "models.dev:v5",
+                                        "models.dev:v5:fetched",
+                                        "probe:v3:work:https://a.example",
+                                        "epoch.eci:v1", // the only one there is
+                                        "forge:/work/catalog:v1",
+                                        "default_model"};
+    for (const auto& keys : {go, stay}) {
+        for (const auto& key : keys) {
+            REQUIRE(kv::set(f.db, key, "x"));
+        }
+    }
+    REQUIRE(f.maintenance.database());
+    for (const auto& key : go) {
+        INFO(key);
+        CHECK(kv::get(f.db, key).value() == std::nullopt);
+    }
+    for (const auto& key : stay) {
+        INFO(key);
+        CHECK(kv::get(f.db, key).value() == "x");
+    }
 }

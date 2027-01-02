@@ -97,6 +97,31 @@ TEST_CASE("near: a glob is taken as the search under its root means it", "[tools
     CHECK(meant("src/*.ts") == "src/*.ts");
 }
 
+TEST_CASE("near: what is there as a glob spells it is a name", "[tools][near]") {
+    const TempDir t;
+    (void)put(t, "app/[slug]/page.tsx", "x");
+    (void)put(t, "app/{id}/[...rest]/page.tsx", "x");
+    const auto meant = [&](std::string_view glob) { return meant_glob(glob, t.path(), t.path()); };
+    CHECK(meant("app/[slug]/page.tsx") == R"(app/\[slug\]/page.tsx)");
+    CHECK(meant("app/[slug]/*.tsx") == R"(app/\[slug\]/*.tsx)");
+    CHECK(meant("app/[slug]") == R"(app/\[slug\]/**)");
+    CHECK(meant("app/{id}/[...rest]/") == R"(app/\{id\}/\[...rest\]/**)");
+    CHECK(meant("{app/[slug],lib}/*.tsx") == R"({app/\[slug\]/*.tsx,lib/*.tsx})");
+    CHECK(meant((t / "app/[slug]/*.ts").string()) == (t / R"(app/\[slug\]/*.ts)").string());
+    for (const std::string_view same :
+         {"app/[sl]/*.tsx", R"(app/\[slug\]/*.tsx)", "app/[slug]*/x", "**/[a-z]*.tsx"}) {
+        CHECK(meant(same) == same); // a class, or written as a name already
+    }
+    // Behind a wildcard it cannot be looked up: the name and the class.
+    CHECK(meant("**/[slug]/*.tsx") == R"({**/[slug]/*.tsx,**/\[slug\]/*.tsx})");
+    CHECK(meant("!*/[slug]") == R"(!{*/[slug],*/\[slug\]})");
+    const auto in_grep = [&](std::string_view glob) {
+        return meant_glob(glob, t.path(), t.path(), LeadingSlash::search_root);
+    };
+    CHECK(in_grep("app/[slug]/*.tsx") == R"(app/\[slug\]/*.tsx)");
+    CHECK(in_grep("[id].tsx") == R"({[id].tsx,\[id\].tsx})"); // at any depth
+}
+
 TEST_CASE("near: `..` in a glob for grep is what the file system has there", "[tools][near]") {
     // By its letters `link/..` was the root, and what stood behind it lost the root's `/`.
     const TempDir t;

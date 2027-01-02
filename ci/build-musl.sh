@@ -64,8 +64,12 @@ fi
 cmake --preset dist-linux -DLOL_VERSION_STRING="$LOL_VERSION"
 # lol only: the kernel bench in this preset is graded elsewhere (bench/run.sh, CI's kernel bench).
 ccache --zero-stats >/dev/null
+began=$(date +%s)
 cmake --build --preset dist-linux --target lol
 ccache --show-stats # few hits on a small change: the cache did not come back
+# CI saves what this build used and nothing older: with two generations at its limit ccache drops
+# objects the running build is about to ask for. By hand the cache may be every other build's too.
+[ -z "${CI:-}" ] || ccache --evict-older-than "$(($(date +%s) - began))s"
 
 bin=build/dist-linux/lol
 file "$bin" | grep -Eq 'statically linked|static-pie linked' || {

@@ -107,6 +107,46 @@ bool drop_images(provider::Messages& messages, std::string_view note) {
     return dropped;
 }
 
+std::size_t
+drop_oldest_images(provider::Messages& messages, std::size_t bytes, std::string_view note) {
+    struct Held {
+        std::size_t at = 0; // the message
+        std::size_t pictures = 0;
+        std::size_t bytes = 0;
+    };
+
+    std::vector<Held> held;
+    std::size_t all = 0;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        Held here{.at = i};
+        for (const auto& part : messages[i].parts) {
+            if (const auto* image = std::get_if<provider::Image>(&part)) {
+                ++here.pictures;
+                here.bytes += image->base64.size();
+            }
+        }
+        if (here.pictures > 0) {
+            all += here.bytes;
+            held.push_back(here);
+        }
+    }
+    const auto enough = bytes > 0 ? bytes : all / 2;
+    std::size_t gone = 0;
+    std::size_t dropped = 0;
+    for (const auto& here : held) {
+        if (dropped > 0 && gone >= enough) {
+            break;
+        }
+        (void)drop_images(messages, here.at, note);
+        gone += here.bytes;
+        dropped += here.pictures;
+    }
+    if (dropped > 0) {
+        (void)strip_thinking_from(messages, held.front().at);
+    }
+    return dropped;
+}
+
 std::string_view first_line(std::string_view text, std::size_t max) {
     return utf8_prefix(text.substr(0, text.find('\n')), max);
 }

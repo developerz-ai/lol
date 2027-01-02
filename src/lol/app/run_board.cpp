@@ -592,7 +592,7 @@ std::vector<ui::PrOutcome> RunBoard::pull_requests_locked() const {
         if (!pr.state.empty()) { // one that was only reviewed is not the run's
             const auto title = run_.pr_titles.find(pr.number);
             out.push_back({.number = pr.number,
-                           .state = pr.state,
+                           .state = std::string(agent::state_shown(pr)),
                            .repo = {},
                            .url = pr.url,
                            .title = title == run_.pr_titles.end() ? std::string{} : title->second});
@@ -680,7 +680,7 @@ std::vector<ui::PrState> RunBoard::prs() const {
     std::vector<ui::PrState> out;
     for (const auto& pr : facts_->ledger().entries()) {
         if (!pr.state.empty()) {
-            out.push_back({.number = pr.number, .state = pr.state});
+            out.push_back({.number = pr.number, .state = std::string(agent::state_shown(pr))});
         }
     }
     return out;

@@ -50,4 +50,21 @@ lines(Db& db, std::string_view repo, std::span<const std::int64_t> except) {
     });
 }
 
+Result<std::vector<std::string>> of_session(Db& db, std::int64_t session_id, std::size_t bytes) {
+    return guard([&] {
+        auto q = db.stmt("SELECT line_json FROM typed WHERE session_id = ? ORDER BY id");
+        q->bind(1, session_id);
+        std::vector<std::string> out;
+        for (std::size_t read = 0; q->executeStep();) {
+            auto line = q->getColumn(0).getString();
+            read += line.size();
+            if (read > bytes) {
+                break;
+            }
+            out.push_back(std::move(line));
+        }
+        return out;
+    });
+}
+
 } // namespace lol::store::typed

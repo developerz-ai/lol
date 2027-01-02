@@ -78,6 +78,9 @@ struct AgentSpec {
     // The end of a run waits this long for what its merge started before the user hears of it: most
     // merges start nothing, and the next look says so.
     std::chrono::milliseconds quiet_wait{std::chrono::seconds{5}};
+    // While its own work is waited for, what its last request cached is read again this often
+    // (keep_warm()): Anthropic keeps it for five minutes from the start of a request.
+    std::chrono::milliseconds warm_every{std::chrono::minutes{4}};
     // Every reply is cut off, however short and whichever model: asked again after each of these,
     // then the run ends. Each round costs a few cut replies, so there are few, far apart.
     std::array<std::chrono::milliseconds, 3> cut_waits{
@@ -167,6 +170,14 @@ inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut
 // A reply that was cut off after this many tokens may have been too long for the connection, and
 // half of that is asked for. One cut earlier is no matter of its length.
 inline constexpr std::int64_t kLongReply = 4096;
+
+// A wait keeps the cache warm for an hour at most, and an agent does it so often in all: by then it
+// has cost about what marks that last an hour do (writing it all once at twice the input price,
+// against a twentieth or a tenth for each reading), and the router goes over to those.
+inline constexpr int kWarmPerWait = 14;
+inline constexpr int kWarmInAll = 30;
+// Writing a smaller context anew costs a few cents at most.
+inline constexpr std::int64_t kWarmFrom = 20'000;
 
 struct TurnEnd {
     // asked: a tool asked the user with nobody at the keyboard (CallOutcome::ends_run).
@@ -342,6 +353,11 @@ private:
     // Nothing cached would survive anyway: no request yet, a gap past cache_life(), another model
     // or another prefix.
     [[nodiscard]] bool cache_cold() const;
+    // Runs beside a wait for the run's own work, never for the user, and is never done by itself:
+    // the wait's end, by an Esc too, ends it at once.
+    boost::asio::awaitable<void> keep_warm();
+    // False: nothing was read, so nothing will be.
+    [[nodiscard]] boost::asio::awaitable<bool> warm_once();
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
     boost::asio::awaitable<void> hand_over();
@@ -507,7 +523,9 @@ private:
     int dead_steps_ = 0;       // steps in a row in which no call ran
     int overflows_ = 0;        // compactions in a row for a request that was refused as it was
     int looks_ = 0;            // steps that only asked git how the tree stands, since any news
-    bool started_ = false;     // run() was called: restore() is refused from here on
+    int warmed_ = 0;           // warm_once() since the last request
+    int warmed_in_all_ = 0;
+    bool started_ = false; // run() was called: restore() is refused from here on
     bool heard_ = false;
     bool switch_model_ = false;     // the streak crossed kMalformedSwitch in this reply
     bool opens_batches_ = false;    // the batch tool is among tools_

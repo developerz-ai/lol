@@ -180,7 +180,7 @@ constexpr std::size_t kOverMemory = lol::tools::kInMemoryEditBytes + 1;
 } // namespace
 
 TEST_CASE("edit: an old with a mark of the scrubber says so and shows no line of the key",
-          "[tools][edit]") {
+          "[tools][edit][slow]") {
     // Failure first: of marked lines alone it said to read the file again, which shows the mark
     // again; with others beside them it printed the lines of the key.
     const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
@@ -223,7 +223,7 @@ TEST_CASE("edit: an old with a mark of the scrubber says so and shows no line of
               .starts_with(std::format("port = 1\ntoken = \"{}\"\nhost = 3\n", kKeyLines)));
 }
 
-TEST_CASE("edit: a mark of the scrubber never takes the place of a key", "[tools][edit]") {
+TEST_CASE("edit: a mark of the scrubber never takes the place of a key", "[tools][edit][slow]") {
     // Failure first: `KEY=.*` to the mark, over a glob, and every key in it was gone.
     const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
     const auto padding = GENERATE(0UZ, kOverMemory);
@@ -278,7 +278,7 @@ TEST_CASE("edit: a mark of the scrubber never takes the place of a key", "[tools
         h.call(lol::tools::edit_tool(), one_edit(h.dir / "about.env", "what", mark)).is_error);
 }
 
-TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tools][edit]") {
+TEST_CASE("edit: the marks of the scrubber go into a file without a key", "[tools][edit][slow]") {
     // Failure first: the first `«redacted»` of a page about it was refused, whatever the tool.
     const std::string mark(GENERATE(lol::config::kRedacted, lol::config::kHeaderNamed));
     const auto padding = GENERATE(0UZ, kOverMemory);
@@ -354,7 +354,7 @@ TEST_CASE("edit: a mark goes over no key that old takes in, whatever else old ha
     refused(far, {one("END", mark), one("the-users-own", mark)});
 }
 
-TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][edit]") {
+TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][edit][slow]") {
     // Failure first: a key anywhere in the file kept the mark out of all of it, so no test about
     // the marks could be added to a file with a made-up key.
     constexpr std::size_t kMiB = 1024UZ * 1024;
@@ -399,7 +399,8 @@ TEST_CASE("edit: a mark goes beside a key, and over no part of one", "[tools][ed
     }
 }
 
-TEST_CASE("edit: a mark goes over no key, whatever line ends it or the file has", "[tools][edit]") {
+TEST_CASE("edit: a mark goes over no key, whatever line ends it or the file has",
+          "[tools][edit][slow]") {
     // Failure first: a key of `\n` was none in a file of `\r\n`, nor the other way round, so the
     // mark took its place.
     const std::string mark(lol::config::kRedacted);
@@ -1448,6 +1449,96 @@ TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical"
     CHECK_FALSE(r.is_error);
     CHECK(slurp(h.dir, "w.txt") == "\xEF\xBB\xBF"
                                    "one\r\n2\r\n3\r\n");
+}
+
+TEST_CASE("edit: a regex finds the lines of a CRLF file as it finds an LF file's",
+          "[tools][edit]") {
+    // `\nusing B;` left the CR before it and wrote `\r\r\n`, with "ok"; `using B;\n` found
+    // nothing.
+    struct Row {
+        const char* old;
+        const char* with;
+    };
+
+    for (const auto& row : {Row{R"(\nusing B;)", "\nusing Z;"},
+                            Row{R"(using B;\n)", ""},
+                            Row{R"(\n{3,})", "\n\n"},
+                            Row{R"((int x;)\n)", "$1\n  int w;\n"},
+                            Row{R"(\s*\n\})", "\n\n}"},
+                            Row{R"(;\s*$)", ";"},
+                            Row{R"(\s+$)", ""},
+                            Row{R"([^;]+;\n)", ""},
+                            Row{R"(é;\n(\w))", "è;\n\n$1"},
+                            Row{R"(;\r?\n)", ".\n"}}) {
+        CAPTURE(row.old);
+        const std::string lf = "using A;\nusing B;\n\n\nclass C {\n  int x;\n  é;\nint y;\n}\n";
+        std::string crlf;
+        for (const char c : lf) {
+            crlf += c == '\n' ? "\r\n" : std::string(1, c);
+        }
+        ToolHarness h;
+        (void)put(h.dir, "lf.cs", lf);
+        (void)put(h.dir, "crlf.cs", crlf);
+        const auto r = h.call(
+            lol::tools::edit_tool(),
+            json::object{
+                {"paths", "*.cs"},
+                {"edits",
+                 json::array{json::object{{"old", row.old}, {"new", row.with}, {"regex", true}}}}});
+        INFO(r.content);
+        REQUIRE_FALSE(r.is_error);
+        CHECK(has(r.content, " in 2 files"));
+        std::string want;
+        for (const char c : slurp(h.dir, "lf.cs")) {
+            want += c == '\n' ? "\r\n" : std::string(1, c);
+        }
+        CHECK(slurp(h.dir, "crlf.cs") == want);
+    }
+}
+
+TEST_CASE("edit: an escaped quote in a regex is the quote", "[tools][edit]") {
+    // Boost has the end of the text for \' and its start for \`: nothing matched.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.js", "import x from 'lodash';\nconst y = `z`;\n");
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"path", p.string()},
+            {"edits",
+             json::array{json::object{{"old", R"(\'lodash\')"}, {"new", "\"l\""}, {"regex", true}},
+                         json::object{{"old", R"(\`z\`)"}, {"new", "0"}, {"regex", true}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.js") == "import x from \"l\";\nconst y = 0;\n");
+}
+
+TEST_CASE("edit: paths takes a directory in brackets by its name", "[tools][edit]") {
+    ToolHarness h;
+    (void)put(h.dir, "app/[slug]/page.tsx", "old\n");
+    (void)put(h.dir, "app/s/page.tsx", "old\n");
+    const auto r =
+        h.call(lol::tools::edit_tool(),
+               json::object{{"paths", "app/[slug]/*.tsx"},
+                            {"edits", json::array{json::object{{"old", "old"}, {"new", "new"}}}}});
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "app/[slug]/page.tsx") == "new\n");
+    CHECK(slurp(h.dir, "app/s/page.tsx") == "old\n");
+}
+
+TEST_CASE("edit: paths that match only what an ignore rule hides say so", "[tools][edit]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "conf/\n");
+    (void)put(h.dir, "conf/app.yml", "old\n");
+    REQUIRE_FALSE(
+        h.call(lol::tools::bash_tool(), {{"command", "git init -q && git add -f conf/app.yml"}})
+            .is_error);
+    const auto r =
+        h.call(lol::tools::edit_tool(),
+               json::object{{"paths", "**/*.yml"},
+                            {"edits", json::array{json::object{{"old", "old"}, {"new", "new"}}}}});
+    CHECK(r.is_error);
+    CHECK(r.content == "no files match **/*.yml; .gitignore hides conf/app.yml: name it as path");
 }
 
 TEST_CASE("edit: a regex capture's CR and new's line break make one CRLF", "[tools][edit]") {

@@ -7,6 +7,7 @@
 #include <expected>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::config {
@@ -14,6 +15,9 @@ class Scrubber;
 } // namespace lol::config
 
 namespace lol::tools::forge {
+
+// People of the repository, by GitHub's authorAssociation. Anybody else can write on a public one.
+[[nodiscard]] bool is_insider(std::string_view role);
 
 struct ThreadComment {
     std::string author;

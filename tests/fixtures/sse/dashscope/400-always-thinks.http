@@ -1,0 +1,4 @@
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+{"error":{"message":"The value of the enable_thinking parameter is restricted to True.","type":"invalid_request_error","param":null,"code":"invalid_parameter_error"}}

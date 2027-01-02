@@ -452,6 +452,45 @@ TEST_CASE("web look: several pages in one call, their pictures with them", "[too
     CHECK_FALSE(yes.content.contains("(phone)"));
 }
 
+TEST_CASE("web look: a second look under the same call id leaves the first one's picture alone",
+          "[tools][web][look]") {
+    // Some providers number the calls of each reply anew: the picture from before a change became
+    // the one from after it. Two agents that looked at one page at once shared a profile, too.
+    lol::test::TempDir bin;
+    FakeDevTools devtools;
+    (void)devtools.browser(bin.path(), "chromium");
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    h.agent.name = "main";
+
+    struct Seen {
+        std::filesystem::path picture;
+        std::string profile;
+    };
+
+    const auto look = [&] {
+        h.calls = 0;
+        const auto r =
+            h.call(tools::web_tool(),
+                   boost::json::parse(R"({"urls":["a.example"],"look":"desktop"})").as_object());
+        const auto line_after = [](const std::string& text, std::string_view word) {
+            const auto at = text.find(word);
+            REQUIRE(at != std::string::npos);
+            const auto from = at + word.size();
+            return text.substr(from, text.find('\n', from) - from);
+        };
+        return Seen{.picture = line_after(r.content, "\nscreenshot: "),
+                    .profile = line_after(slurp(bin.path() / "argv"), "--user-data-dir=")};
+    };
+    const auto before = look();
+    std::ofstream(before.picture) << "as the page was";
+    const auto after = look();
+    CHECK(slurp(before.picture) == "as the page was");
+    CHECK(slurp(after.picture).starts_with("\x89PNG"));
+    CHECK(after.picture == h.dir / "tmp/lol/web/main-call_1-2.png");
+    CHECK(before.profile != after.profile);
+}
+
 TEST_CASE("web look: through the tool, the text then the picture", "[tools][web][look]") {
     lol::test::TempDir bin;
     FakeDevTools devtools;

@@ -6,7 +6,8 @@ import {
   compiles,
   gateFiles,
   kindOf,
-  matrixJson,
+  legsJson,
+  matrices,
   TIDY_FILES_PER_LEG,
   tidyLegs,
 } from './ci-scope';
@@ -37,7 +38,7 @@ const running = (changed: readonly string[] | undefined, event?: string): string
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
 const every = ['gcc-14-1', 'gcc-14-2', 'clang-19-1', 'clang-19-2', 'clang-19-e2e', 'bench', 'tsan'];
-const nightly = [...every.slice(0, 2), 'gcc-14-e2e', 'gcc-16', ...every.slice(2)];
+const nightly = [...every.slice(0, 2), 'gcc-14-e2e', 'gcc-16-1', 'gcc-16-2', ...every.slice(2)];
 const withoutBench = every.filter((name) => name !== 'bench');
 const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
@@ -47,7 +48,11 @@ describe('path → legs', () => {
       ...nightly,
       ...everyTidy.map((l) => l.replace(/@.*/, '')),
     ]);
-    expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e', 'gcc-16']);
+    expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual([
+      'gcc-14-e2e',
+      'gcc-16-1',
+      'gcc-16-2',
+    ]);
   });
 
   test('a Markdown-only change runs no leg: the lint job grades it', () => {
@@ -325,7 +330,9 @@ test('tidy legs grow with the files to lint: 0, 5, 200', () => {
 });
 
 test("the matrix JSON is CI's include list: args one string, shard and part always set", () => {
-  const json = JSON.parse(matrixJson(scope(['tests/net_test.cpp']))) as Record<string, string>[];
+  const shown = (changed: readonly string[]): string =>
+    legsJson(matrices(scope(changed), { web: [], macos: [] }).legs);
+  const json = JSON.parse(shown(['tests/net_test.cpp'])) as Record<string, string>[];
   expect(json.map((l) => l['name'])).toEqual([...withoutBench, 'tidy-1']);
   expect(json[0]).toEqual({
     name: 'gcc-14-1',
@@ -336,7 +343,7 @@ test("the matrix JSON is CI's include list: args one string, shard and part alwa
     part: '1/2',
   });
   expect(json.at(-1)).toMatchObject({ shard: '1/1', part: '1/1' });
-  expect(matrixJson(scope(['README.md']))).toBe('[]');
+  expect(shown(['README.md'])).toBe('[]');
 });
 
 test('what a compiler or clang-tidy reads has a cache to fill; numbers, prose and scripts have none', () => {

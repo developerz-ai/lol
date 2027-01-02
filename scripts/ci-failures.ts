@@ -8,19 +8,20 @@ import { join } from 'node:path';
 import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
 import { Causes, cleanLine, saysNothing } from './lib/ci-log';
+import { macosJob } from './lib/ci-scope';
 import { run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Gh, type JobInfo, needGh, type RunInfo } from './lib/gh';
 import { eachLine } from './lib/log';
 import { printable } from './lib/terminal';
-import { parseLegs, parseWebLegs } from './lib/workflow';
+import { type MacosLeg, parseLegs, parseMacosLegs, parseWebLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--json] [--save <dir>] [--repo <owner/name>]
 
 Every failed, cancelled or timed-out job of the newest run of each workflow on the PR's head (no
 argument: the checked-out branch's PR), or of one run; the jobs of the attempt it read, never a
 later one. Not the jobs that ci's \`stop\` cancelled because lint was red. For each:
-  <job> (<workflow>) · <conclusion> · repro: bin/ci <leg>
+  <job> (<workflow>) · <conclusion> · repro: bin/ci <leg>, or what replays a fuzz target's input
     step <name>: <conclusion>   each step that neither succeeded nor was skipped
     bin/check: <stage> is red after …
     the cause, deduped, at most 40 lines: compiler and clang-tidy errors (file:line: message),
@@ -61,7 +62,14 @@ export interface Failure {
 }
 
 /** The local command that runs what a CI job runs, from bin/ci's legs; '' when there is none. */
-export function reproFor(job: string, legs: readonly string[], pr: number | undefined): string {
+export function reproFor(
+  job: string,
+  legs: readonly string[],
+  pr: number | undefined,
+  macos: readonly MacosLeg[] = [],
+): string {
+  const machine = macos.find((m) => macosJob(m) === job);
+  if (machine !== undefined && machine.args !== '') return `bin/test ${machine.args}`;
   const leg = /^bin\/check \((.+)\)$/.exec(job)?.[1];
   if (leg !== undefined && legs.includes(leg)) return `bin/ci ${leg}`;
   const whole = job.replace(/ \(\d+\)$/, ''); // one of several machines, of fuzz and macos
@@ -69,9 +77,16 @@ export function reproFor(job: string, legs: readonly string[], pr: number | unde
   return job === 'revert-guard' && pr !== undefined ? `bin/ci ${job} ${pr}` : `bin/ci ${whole}`;
 }
 
+/** What a fuzz job crashed on is an artifact of its run, and ci/fuzz.sh fetches it. */
+const replayOf = (run: string, cause: readonly string[]): string | undefined =>
+  cause.some((l) => /^fuzz: \S+ crashed: build\//.test(l))
+    ? `ci/fuzz.sh --replay ${run}`
+    : undefined;
+
 export interface Deps {
   readonly gh: Gh;
   readonly legs: readonly string[];
+  readonly macos?: readonly MacosLeg[];
   /** The repo is another than lol (--repo): its jobs have no bin/ci leg. */
   readonly otherRepo?: boolean;
   /** --save: a directory this invocation created, the logs written there. */
@@ -122,7 +137,10 @@ async function readJob(deps: Deps, r: RunInfo, j: JobInfo, pr?: number): Promise
     stage: causes.stage,
     cause: unavailable === '' ? causes.lines() : [unavailable],
     tail: causes.tail(),
-    repro: deps.otherRepo === true ? '' : reproFor(j.name, deps.legs, pr),
+    repro:
+      deps.otherRepo === true
+        ? ''
+        : (replayOf(r.id, causes.lines()) ?? reproFor(j.name, deps.legs, pr, deps.macos)),
     log: unavailable === '' ? saved : '',
   };
 }
@@ -230,6 +248,7 @@ if (import.meta.main) {
       {
         gh: new Gh(run, root, undefined, repo),
         legs,
+        macos: parseMacosLegs(workflow),
         write: (t) => process.stdout.write(t),
         note: (t) => process.stderr.write(t),
         otherRepo: repo !== undefined,

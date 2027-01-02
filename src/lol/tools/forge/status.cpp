@@ -751,6 +751,7 @@ asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx) {
         co_return fail(s.error());
     }
     auto text = (co_await settle_status(*gh, *s, ctx.cwd)).text;
+    note_shown(gh->state(), *s);
     // A rule GitHub still holds on a green head: say now whether pr_write merge can pass it (the
     // role is read once per session).
     if (!s->decision.rule.empty()) {

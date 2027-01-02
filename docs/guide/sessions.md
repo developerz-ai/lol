@@ -17,7 +17,7 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 ```
 Behind the state: how far its todo list got, its tokens and, for an unfinished run, its pull requests (merged / all) and its plan.
 
-`/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
+Type to search the list: in the whole titles, also where the list shows only their start, and in all you typed in each session. `/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
 
 - A goal that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since. After a plain line, lol waits for your next one.
 - A run that you paused with Esc, that reached a limit you set or that stopped to ask you something waits for your next line.
@@ -25,6 +25,14 @@ Behind the state: how far its todo list got, its tokens and, for an unfinished r
 - The report at the end covers the whole run, however often it stopped: files, tokens, cost, checks and the time lol worked, without the hours in between. What nobody could keep stands under `unknown`, such as the last moments before a power cut.
 
 **lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
+
+**Rename or move the project, and its sessions come along.** The next `lol` in the new place says `… was …: its sessions are here now`. When lol is not sure of a session, it leaves it where it is: after a copy, a move to another disk, another name for a directory above the project, or when the session is from before v1.21 and you have not gone on with it since. Where it finds none to go on with, `lol -c` lists the last sessions of directories that are gone, each with the line that goes on with it here:
+```
+$ lol -c
+lol: no session to resume here. Was this directory renamed? These ran in one that is gone:
+  lol --resume=id:4  /home/me/shop  /goal add discount codes to the checkout
+```
+Sessions of a directory that is gone stay for 30 days.
 
 `lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
 
@@ -64,3 +72,14 @@ A block is read when it has no language, or `sh`, `bash`, `shell` or `zsh`; not 
 - `git worktree lock <worktree>` keeps one whole.
 
 One session can be open only once. A second lol on it stops with `lol: session 1 is live in pid 768`.
+
+## Back up and restore
+Everything is in `~/.lol/lol.db`: sessions, what you typed, usage. Close every lol first, as a copy made while one writes can be half old, half new. Then copy all the files that begin with `lol.db`:
+```bash
+mkdir ~/lol-backup && cp ~/.lol/lol.db* ~/lol-backup/
+```
+After a lol was killed or the power went, a `lol.db-wal` lies beside it, with the last things saved. **Delete it before you put a backup back**, or its newer pages are written into the older file, which damages it:
+```bash
+rm -f ~/.lol/lol.db-wal ~/.lol/lol.db-shm && cp ~/lol-backup/lol.db* ~/.lol/
+```
+With `sqlite3` installed you can copy while lol works: `sqlite3 ~/.lol/lol.db ".backup '$HOME/lol.db.copy'"`. That one is a single file, whole, and newer lols read it too.

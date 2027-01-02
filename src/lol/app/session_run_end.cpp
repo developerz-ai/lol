@@ -210,12 +210,11 @@ RunStart Session::run_start(const Running& now) const {
     return start;
 }
 
-asio::awaitable<std::string> Session::loosened(const Running& now) {
-    return loosened_rows(*shell_, cwd_, run_start(now), now.before.loosened);
-}
-
-asio::awaitable<std::string> Session::hosts(const Running& now) {
-    return new_hosts(*shell_, cwd_, run_start(now), now.before.hosts);
+asio::awaitable<agent::JudgedChange> Session::judged_change(const Running& now) {
+    const auto change = co_await run_change(*shell_, cwd_, run_start(now));
+    auto hosts = co_await new_hosts(*shell_, cwd_, change, now.before.hosts);
+    co_return agent::JudgedChange{.loosened = loosened_rows(change, now.before.loosened),
+                                  .hosts = std::move(hosts)};
 }
 
 asio::awaitable<std::string> Session::unpushed(const Running& now) {
@@ -452,7 +451,8 @@ void Session::tell_left(const Running& now, Outcome& out) {
         data_left(changed_data) +
         copies_text(settle(
             data_copies_dir(paths_.lol_dir()), work.run.so_far.copies, changed_paths, over)));
-    lines.push_back(in_columns(block_on(hosts(now))));
+    const auto change = block_on(judged_change(now));
+    lines.push_back(in_columns(change.hosts));
     if (!work.plain && !cut_short && !needs_input) { // who types a plain line is there to look
         lines.push_back(pages_unseen(facts_->unseen_pages()));
     }
@@ -463,9 +463,9 @@ void Session::tell_left(const Running& now, Outcome& out) {
             below += (below.empty() ? "\n\n" : "\n") + line;
         }
     }
-    if (const auto rows = block_on(loosened(now)); !rows.empty()) {
+    if (!change.loosened.empty()) {
         below += "\n\nGate loosened by this run:\n" +
-                 by_file(rows, cut_short ? kLoosenedWhenCut : kLoosenedShown);
+                 by_file(change.loosened, cut_short ? kLoosenedWhenCut : kLoosenedShown);
     }
     if (!below.empty()) {
         out.below = below.substr(below.find_first_not_of('\n'));

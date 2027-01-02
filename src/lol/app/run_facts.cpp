@@ -463,11 +463,6 @@ PlanProgress RunFacts::plan() const {
     return plan_;
 }
 
-std::optional<fs::path> RunFacts::landed_plan() const {
-    const std::scoped_lock lock(mutex_);
-    return plan_.landed ? std::optional{fs::path{plan_.dir}} : std::nullopt;
-}
-
 std::vector<std::string> RunFacts::timings() const {
     const std::scoped_lock lock(mutex_);
     return stopwatch_.rows();

@@ -35,6 +35,13 @@ RunView sample_run() {
     return run;
 }
 
+// The row over the status line of a run with stages.
+std::string flight_map(const RunView& run, std::size_t width, const Style& style) {
+    const auto rows = run_rows(run, width, style);
+    REQUIRE(rows.size() == 2);
+    return rows.front();
+}
+
 std::string all_widths(const RunView& run, const Style& style) {
     std::string out;
     for (const std::size_t w : {200UZ, 100UZ, 60UZ, 30UZ}) {
@@ -120,8 +127,8 @@ TEST_CASE("ui status: nothing known yet shows ? and no money", "[ui]") {
     run.goal = "fix the flaky test";
     const auto line = status_line(run, 100, Style{});
     CHECK(line == " fix the flaky test · 0s · ETA ? · 0 tok");
-    CHECK(line.find('$') == std::string::npos);   // unpriced: blank, never $0
-    CHECK(flight_map(run, 100, Style{}).empty()); // no stages, no flight map
+    CHECK(line.find('$') == std::string::npos);     // unpriced: blank, never $0
+    CHECK(run_rows(run, 100, Style{}).size() == 1); // no stages, no flight map
 }
 
 TEST_CASE("ui status: a plain line has no ETA, not even an unknown one", "[ui]") {
@@ -165,10 +172,8 @@ TEST_CASE("ui status: what waits is bold on every row that says it", "[ui]") {
 TEST_CASE("ui status: under the flight map the status line repeats nothing", "[ui]") {
     using V = std::vector<std::string>;
     auto run = sample_run();
-    const auto rows = run_rows(run, 100, Style{});
-    CHECK(rows ==
-          V{flight_map(run, 100, Style{}),
-            " /goal MCP + web search · opus + glm · 28m · 6/9 done · subs 860k tok · $3.10"});
+    CHECK(run_rows(run, 100, Style{}).at(1) ==
+          " /goal MCP + web search · opus + glm · 28m · 6/9 done · subs 860k tok · $3.10");
     // What a narrow map has no room for is on the status line.
     CHECK(run_rows(run, 60, Style{}).at(1) ==
           " 28m · ETA ~40m · PRs 1/4 · 6/9 done · subs 860k tok · $3.10");

@@ -2504,11 +2504,11 @@ TEST_CASE("loop: usage names the ref that was asked for, not the provider's own 
 
 TEST_CASE("loop: on a big window the 75 % note comes before the compaction, not after it",
           "[agent][loop]") {
-    // 1M window: compaction at 700k, so the note is due from 525k, long before 75 % of 1M.
+    // 1M window: compaction at 200k, so the note is due from 150k, long before 75 % of 1M.
     Rig rig;
     rig.provider.push(say("ok"));
     auto earlier = say("earlier");
-    earlier.usage = {530'000, 10, 0, 0};
+    earlier.usage = {155'000, 10, 0, 0};
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r, Message seen) -> asio::awaitable<TurnEnd> {
             auto spec = r.spec();
@@ -2521,8 +2521,8 @@ TEST_CASE("loop: on a big window the 75 % note comes before the compaction, not 
     });
     const auto reqs = rig.provider.requests();
     REQUIRE(reqs.size() == 1);
-    CHECK(last_text(reqs[0]).contains("of where it compacts (530"));
-    CHECK(last_text(reqs[0]).contains("of 700000 tokens"));
+    CHECK(last_text(reqs[0]).contains("of where it compacts (155"));
+    CHECK(last_text(reqs[0]).contains("of 200000 tokens"));
 }
 
 TEST_CASE("loop: the step's budget is shared fairly: small results whole, the big one saved",
@@ -3752,6 +3752,281 @@ TEST_CASE("loop: a 400 naming an older picture by its place drops that one, neve
     CHECK(images(reqs[1].messages[2]) == 0);
     CHECK(images(reqs[1].messages[6]) == 1); // the newer, valid picture stays
     CHECK(all_text({reqs[1].messages[2]}).contains("5 MB"));
+}
+
+namespace {
+
+// An agent on Claude whose context of `tokens` is cached, and what it asked while `tool` ran for
+// `takes`.
+std::vector<Recorded> asked_while(Rig& rig,
+                                  std::string tool,
+                                  std::chrono::milliseconds takes,
+                                  std::int64_t tokens = 50'000,
+                                  std::function<void(Agent&)> meanwhile = {}) {
+    rig.tools.add(
+        tool, [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); }, false, takes);
+    auto asks = calls({call("c1", std::move(tool), {{"command", "make"}})});
+    asks.model = "claude-opus-5-6";
+    asks.usage.cache_write = tokens;
+    rig.provider.push(std::move(asks));
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::function<void(Agent&)> act) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.warm_every = std::chrono::milliseconds{1};
+            Agent agent(ex2, std::move(spec), r.services());
+            if (act) {
+                act(agent);
+            }
+            co_return co_await agent.run("build it");
+        }(ex, rig, std::move(meanwhile));
+    });
+    return rig.provider.requests();
+}
+
+std::ptrdiff_t warmings(const std::vector<Recorded>& requests) {
+    return std::ranges::count_if(requests, &Recorded::keep_warm);
+}
+
+asio::awaitable<void> until_warmed(Rig& rig, std::ptrdiff_t times) {
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    while (warmings(rig.provider.requests()) < times) {
+        timer.expires_after(std::chrono::milliseconds{1});
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+}
+
+} // namespace
+
+TEST_CASE("loop: while its own work runs, what the vendor has cached is read again, and no more",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.warm_reads = 50'000;
+    const auto asked = asked_while(rig, "bash", std::chrono::milliseconds{600});
+    // An hour of it at most: then the cache may go.
+    CHECK(warmings(asked) == kWarmPerWait);
+    REQUIRE(asked.size() == 2 + static_cast<std::size_t>(kWarmPerWait));
+    // The request that wrote the cache, to the letter: without the reply it got.
+    for (std::size_t i = 1; i <= static_cast<std::size_t>(kWarmPerWait); ++i) {
+        CHECK(asked[i].messages == asked[0].messages);
+        CHECK(asked[i].system == asked[0].system);
+        CHECK(asked[i].tools == asked[0].tools);
+        CHECK(asked[i].model == asked[0].model);
+        CHECK_FALSE(asked[i].wait_out_outages); // a provider that is down is not waited for
+    }
+    CHECK(asked.back().messages.size() == 3);
+    // Neither a step nor a line on the screen.
+    const auto events = rig.observer.events();
+    CHECK(std::ranges::count_if(events, [](const auto& e) { return e.starts_with("ask "); }) == 2);
+}
+
+TEST_CASE("loop: a cache is kept warm only where that pays, and never for the user",
+          "[agent][loop]") {
+    Rig rig;
+    constexpr std::chrono::milliseconds kTakes{100};
+    SECTION("the user is asked, who may be away for hours") {
+        rig.provider.warm_reads = 50'000;
+        CHECK(warmings(asked_while(rig, "ask", kTakes)) == 0);
+    }
+    SECTION("a small context is written anew for cents") {
+        rig.provider.warm_reads = 5'000;
+        CHECK(warmings(asked_while(rig, "bash", kTakes, 5'000)) == 0);
+    }
+    SECTION("a host that has no such request, or refused it, is not asked again in this wait") {
+        CHECK(warmings(asked_while(rig, "bash", kTakes)) == 1);
+    }
+}
+
+TEST_CASE("loop: a cache is kept warm while agents in the background work", "[agent][loop]") {
+    Rig rig;
+    rig.provider.warm_reads = 50'000;
+    auto first = say("An agent is at it.");
+    first.model = "claude-opus-5-6";
+    first.usage.cache_write = 50'000;
+    rig.provider.push(std::move(first));
+    rig.provider.push(say("done"));
+    const auto inbox = std::make_shared<Mailbox>();
+    auto worker = Mailbox::expect(inbox);
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  std::shared_ptr<void>& w) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.warm_every = std::chrono::milliseconds{1};
+            Agent agent(ex2, std::move(spec), r.services(box));
+            asio::co_spawn(
+                ex2,
+                [](Rig& r2,
+                   std::shared_ptr<Mailbox> box2,
+                   std::shared_ptr<void>& w2) -> asio::awaitable<void> {
+                    co_await until_warmed(r2, 3);
+                    box2->post(Mail{.from = "impl:a", .text = "done: a.cpp"});
+                    w2.reset();
+                }(r, box, w),
+                asio::detached);
+            co_return co_await agent.run("split it");
+        }(ex, rig, inbox, worker);
+    });
+    CHECK(end.text == "done");
+    const auto asked = rig.provider.requests();
+    CHECK(warmings(asked) >= 3);
+    CHECK(all_text(asked.back().messages).contains("done: a.cpp")); // the mail woke it at once
+}
+
+TEST_CASE("loop: an Esc ends the keeping of a cache with the wait it is for", "[agent][loop]") {
+    Rig rig;
+    rig.provider.warm_reads = 50'000;
+    const auto began = std::chrono::steady_clock::now();
+    const auto asked =
+        asked_while(rig, "bash", std::chrono::hours{1}, 50'000, [&rig](Agent& agent) {
+            asio::co_spawn(
+                agent.strand(),
+                [](Rig& r, Agent& running) -> asio::awaitable<void> {
+                    co_await until_warmed(r, 1);
+                    running.cancel();
+                }(rig, agent),
+                asio::detached);
+        });
+    CHECK(warmings(asked) >= 1);
+    CHECK(asked.back().keep_warm); // nothing after it
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds{30});
+}
+
+namespace {
+
+// A provider that takes requests of so many picture bytes, as Anthropic's API takes 32 MB, and the
+// model behind it: it looks at `shots` pictures, one a step.
+struct SizeCap {
+    std::size_t most = 0;
+    int shots = 0;
+    std::vector<std::size_t> refused{}; // the bytes of each request it did not take
+    std::vector<std::size_t> taken{};   // the pictures of each one it did
+    std::vector<int> thoughts{};        // and how many of its signed thoughts came back with it
+
+    FakeProvider::Reply operator()(const lol::provider::Request& req) {
+        std::size_t bytes = 0;
+        std::size_t pictures = 0;
+        int calls_made = 0;
+        int thought = 0;
+        for (const auto& m : req.messages) {
+            for (const auto& p : m.parts) {
+                if (const auto* img = std::get_if<lol::provider::Image>(&p)) {
+                    bytes += img->base64.size();
+                    ++pictures;
+                }
+                calls_made += std::holds_alternative<lol::provider::ToolCall>(p) ? 1 : 0;
+                thought += std::holds_alternative<lol::provider::Thinking>(p) ? 1 : 0;
+            }
+        }
+        if (bytes > most) {
+            refused.push_back(bytes);
+            auto error = fake_error(
+                413,
+                R"({"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes"}})");
+            return std::unexpected(std::move(error));
+        }
+        taken.push_back(pictures);
+        thoughts.push_back(thought);
+        if (calls_made >= shots) {
+            return say("looked at them all");
+        }
+        auto next = calls({call(std::format("r{}", calls_made),
+                                "read",
+                                {{"path", std::format("shot{}.png", calls_made)}})});
+        next.model = "claude-opus-5-6";
+        next.parts.insert(next.parts.begin(),
+                          lol::provider::Thinking{.text = "the next", .signature = "c2ln"});
+        return next;
+    }
+};
+
+// `read` of a picture of `bytes`.
+class Camera final : public Toolbox {
+public:
+    explicit Camera(std::size_t bytes) : bytes_(bytes) {}
+
+    [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+        return {{.name = "read", .description = "Read", .schema = {{"type", "object"}}}};
+    }
+
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& /*call*/) const override {
+        return true;
+    }
+
+    asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                      const CallContext& /*ctx*/) override {
+        co_return CallOutcome{.result = {c.id, "a picture"},
+                              .image = lol::provider::Image{.media_type = "image/png",
+                                                            .base64 = std::string(bytes_, 'A')}};
+    }
+
+private:
+    std::size_t bytes_;
+};
+
+} // namespace
+
+TEST_CASE("loop: a request with more bytes than its host takes goes on without its oldest pictures",
+          "[agent][loop]") {
+    // Failure first: the ninth picture of 4 MB met Anthropic's limit of 32 MB, and the run ended.
+    Rig rig;
+    rig.provider.known = {.window = 1'000'000, .max_output = 32'000, .images = true};
+    SizeCap host{.most = 32'000, .shots = 12};
+    rig.provider.respond([&host](const auto& req) { return host(req); });
+    Camera camera(4000);
+    Messages history;
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Camera& tools, Messages& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{.model = r.provider,
+                                 .tools = tools,
+                                 .observer = r.observer,
+                                 .cwd = r.dir.path(),
+                                 .scratch_dir = r.dir.path() / "tmp/lol",
+                                 .inbox = {}});
+            auto e = co_await agent.run("look at the shots");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, camera, history);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(end.text == "looked at them all");
+    // Half of them at once, so that what the vendor has cached breaks once, not at every picture.
+    CHECK(host.refused.size() == 1);
+    CHECK(host.taken == std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 4, 5, 6, 7});
+    // Claude's thinking holds only behind what it was made behind: what followed the first picture
+    // that went is left out, and that before it stays.
+    CHECK(host.thoughts == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4});
+    const auto said = all_text({history[2]});
+    CHECK(said.contains("image left out"));
+    CHECK(said.contains("look at it again"));
+    CHECK_FALSE(all_text({history[history.size() - 2]}).contains("image left out"));
+}
+
+TEST_CASE("loop: a request that is too large without a picture is compacted", "[agent][loop]") {
+    // A proxy's own limit (nginx: 1 MB unless told): what is long there is text.
+    Rig rig;
+    FakeProvider compact;
+    compact.push(say("## Goal\nfix it"));
+    Compactor compactor(compact, "cheap", "SUMMARISE");
+    rig.tools.add("read",
+                  [](const auto& c, const auto&) { return ok(c, std::string(40'000, 'x')); });
+    rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
+    rig.provider.push(FakeProvider::Reply(std::unexpected(
+        fake_error(413, "<html><head><title>413 Request Entity Too Large</title></head></html>"))));
+    rig.provider.push(say("done"));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c) -> asio::awaitable<TurnEnd> {
+            auto services = r.services();
+            services.compactor = &c;
+            Agent agent(ex2, r.spec(), services);
+            co_return co_await agent.run("fix it");
+        }(ex, rig, compactor);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    CHECK(compact.requests().size() == 1);
 }
 
 namespace {

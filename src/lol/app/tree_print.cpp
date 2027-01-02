@@ -21,6 +21,12 @@ namespace {
 // kept, so that nobody's disk fills up. What Git LFS copies goes with the look. The agent's notes
 // in tmp/ are no part of either. They are named by a pattern: `git add` fails on the very name of
 // what git ignores, also of what it is told to leave out (seen with 2.43).
+// The three walks over the files go side by side, and what differs is added by name: a look at
+// 100,000 files takes half as long as where `git add -A` walks them once more. `update-index` has a
+// word for each name it passes over (a repository inside this one, a file behind a link), and then
+// `git add -A` does it all, on a copy that nothing was added to yet. Nobody else reads the copies,
+// so they go without the checksum of their own (index.skipHash). Sizes come from `ls`, whose
+// columns are POSIX: `stat` takes other flags on a Mac.
 constexpr std::string_view kRead = R"sh(
 export GIT_OPTIONAL_LOCKS=0 # a submodule's index is not refreshed
 top=$(git rev-parse --show-toplevel) && cd "$top" || exit
@@ -29,25 +35,36 @@ marks='^([a-zS] |. 160000 )' sparse=
     marks='^([a-z] |[^S] 160000 )' sparse=--sparse
 mine="$0/index.$$"
 set -- -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.splitIndex=false \
-    -c core.compression=0 -c core.safecrlf=false -c lfs.storage="$mine.lfs"
-marks=$(git "$@" ls-files -s -v | grep -E "$marks" | cut -c 1-8 | sort -u)
+    -c index.skipHash=true -c core.compression=0 -c core.safecrlf=false -c lfs.storage="$mine.lfs"
 umask 077; mkdir -p "$0/objects" || exit
 find "$0" '(' -name 'tmp_*' -o -name 'index.*' ')' -cmin +1 -exec rm -rf {} + # of a look cut short
 [ "$(du -sk "$0" | cut -f 1)" -lt 524288 ] || exit 90
 ulimit -f 204800; trap '' XFSZ # else the limit kills git, and that dumps a core
 real=$(git rev-parse --git-path index)
-trap 'rm -rf "$mine" "$mine.lock" "$mine.lfs"' EXIT
-[ ! -e "$real" ] || cp -p "$real" "$mine" || exit
+trap 'rm -rf "$mine" "$mine".*' EXIT
+copy() { rm -f "$mine" && { [ ! -e "$real" ] || cp -p "$real" "$mine"; }; }
+copy || exit
 GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git rev-parse --git-path objects)
 export GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY="$0/objects" GIT_INDEX_FILE="$mine"
 files() { git "$@" -- . ':(exclude,glob)tm[p]' ':(exclude,glob)tm[p]/**'; }
-sum=$(files "$@" ls-files -z -m -o --exclude-standard |
-    xargs -0 stat -c %s -- 2>/dev/null | # none of those that are gone
-    awk '{ sum += $1 } END { printf "%.0f", sum }')
-[ "${sum:-0}" -lt 536870912 ] || exit 90
-files "$@" add -A $sparse || exit
+git "$@" ls-files -s -v | grep -E "$marks" | cut -c 1-8 | sort -u > "$mine.marks" & listed=$!
+files "$@" ls-files -z -o --exclude-standard > "$mine.new" & new=$!
+files "$@" diff-files -z --name-only --ignore-submodules=dirty > "$mine.names" || exit
+wait $new && wait $listed || exit
+cat "$mine.new" >> "$mine.names"
+marks=$(cat "$mine.marks")
+if [ -s "$mine.names" ]; then
+    sum=$(xargs -0 ls -dlnq -- < "$mine.names" 2>/dev/null | # none of those that are gone
+        awk '{ sum += $5 } END { printf "%.0f", sum }')
+    [ "${sum:-0}" -lt 536870912 ] || exit 90
+    { git "$@" update-index -z --add --remove --stdin < "$mine.names" 2> "$mine.said" &&
+        [ ! -s "$mine.said" ]; } || { copy && files "$@" add -A $sparse; } || exit
+fi
 case $marks in
-*160000*) git "$@" diff-files --quiet --ignore-submodules=untracked || exit 91 ;;
+*160000*)
+    git "$@" diff-files --ignore-submodules=untracked > "$mine.left" || exit
+    ! grep -q '^:160000' "$mine.left" || exit 91
+    ;;
 esac
 case $marks in
 *[a-zS]*) exit 92 ;;

@@ -67,6 +67,13 @@ struct Tree {
     }
 };
 
+// What a request in these words leaves of the protection.
+UserWork asked_of(std::string_view words) {
+    RemovalAsked asked;
+    asked.begin(words, 0);
+    return *asked.applied_to(std::make_shared<const UserWork>());
+}
+
 } // namespace
 
 TEST_CASE("guards: a command that would lose the user's uncommitted work is refused", "[guards]") {
@@ -927,7 +934,7 @@ TEST_CASE("user work: a removal asked for in passing waives no bulk loss", "[gua
         t.work = *work;
         CHECK(t.refusal("git checkout -- . && git clean -fd").starts_with("refused: "));
         CHECK(t.refusal("rm calc.py").starts_with("refused: "));
-        CHECK_FALSE(asks_to_remove_all(goal));
+        CHECK_FALSE(asked_of(goal).asked_all);
     }
 }
 
@@ -935,9 +942,9 @@ TEST_CASE("user work: the changes as a whole are named in German as it is writte
     for (const auto* goal :
          {"Verwirf meine Änderungen", "verwirf alle Änderungen", "LÖSCHE ALLES"}) {
         CAPTURE(goal);
-        CHECK(asks_to_remove_all(goal));
+        CHECK(asked_of(goal).asked_all);
     }
-    CHECK_FALSE(asks_to_remove_all("Erkläre die Änderungen"));
+    CHECK_FALSE(asked_of("Erkläre die Änderungen").asked_all);
 }
 
 TEST_CASE("user work: what the words name goes, a copy kept first", "[guards]") {
@@ -946,9 +953,9 @@ TEST_CASE("user work: what the words name goes, a copy kept first", "[guards]") 
                             "reset everything to main",
                             "Clean up this repo"}) {
         CAPTURE(all);
-        CHECK(asks_to_remove_all(all));
+        CHECK(asked_of(all).asked_all);
     }
-    CHECK_FALSE(asks_to_remove_all("throw away my changes to calc.py"));
+    CHECK_FALSE(asked_of("throw away my changes to calc.py").asked_all);
     CHECK(names("delete calc.py please", "calc.py"));
     CHECK(names("remove the data dir", "data/"));
     CHECK_FALSE(names("delete a file", "a/b.txt"));
@@ -1007,10 +1014,10 @@ TEST_CASE("user work: without a list, even all of it asked for is refused, since
 
 TEST_CASE("user work: untracked files asked for are no leave to discard tracked edits",
           "[guards]") {
-    CHECK(asks_to_remove_untracked("Remove untracked files"));
-    CHECK_FALSE(asks_to_remove_all("Remove untracked files"));
-    CHECK(asks_to_remove_untracked("Remove untracked files in this repo"));
-    CHECK_FALSE(asks_to_remove_all("Remove untracked files in this repo"));
+    CHECK(asked_of("Remove untracked files").asked_untracked);
+    CHECK_FALSE(asked_of("Remove untracked files").asked_all);
+    CHECK(asked_of("Remove untracked files in this repo").asked_untracked);
+    CHECK_FALSE(asked_of("Remove untracked files in this repo").asked_all);
     Tree t;
     lol::guards::RemovalAsked asked;
     asked.begin("Remove untracked files", 0);

@@ -24,7 +24,7 @@ namespace lol::ui {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PrState {
     int number = 0;
-    std::string state{}; // open · asked to merge · merged · closed
+    std::string state{}; // open · waits for review · asked to merge · merged · closed
 };
 
 // NOLINTEND(readability-redundant-member-init)

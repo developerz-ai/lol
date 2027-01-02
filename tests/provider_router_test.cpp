@@ -1242,6 +1242,47 @@ TEST_CASE("router: a level a target does not take becomes the highest it does",
     CHECK(sent(R::low, {R::high}) == "low"); // up to high the quirks know the words
 }
 
+TEST_CASE(
+    "router: a level the model list names goes out as asked, whatever its vendor's others take",
+    "[provider][router][reasoning]") {
+    using R = Reasoning;
+    FakeTransport transport;
+    FakeClock clock;
+    FuelGauge gauge;
+    const auto sent = [&](std::string base, std::string model, R wanted, std::vector<R> takes) {
+        const auto before = transport.requests.size();
+        transport.push_fixture("openrouter/text.sse");
+        const auto quirks = quirks_for_host(host_of(base));
+        Provider provider({.name = "p", .base_url = std::move(base), .key = "k", .quirks = quirks},
+                          {.transport = transport});
+        auto router = Router::create(
+            {{.provider = &provider, .model = std::move(model), .efforts = std::move(takes)}},
+            {.clock = clock, .gauge = gauge});
+        REQUIRE(router.has_value());
+        auto request = hello();
+        request.reasoning = wanted;
+        RecordingSink sink;
+        REQUIRE(run(router->stream(request, sink)).has_value());
+        const auto body = boost::json::parse(transport.requests.at(before).body).as_object();
+        const auto* level = body.if_contains("reasoning_effort");
+        return level != nullptr ? std::string{level->as_string()} : std::string{"unsaid"};
+    };
+    // Failure first: Kimi's flash model has a medium, its larger ones have none, and all of them
+    // were told `high` for it.
+    const std::string kimi = "https://api.moonshot.ai/v1";
+    CHECK(sent(kimi, "kimi-k3.2-flash", R::medium, {R::low, R::medium, R::high, R::max}) ==
+          "medium");
+    CHECK(sent(kimi, "kimi-k3.1-pro", R::medium, {R::low, R::high, R::max}) == "high");
+    CHECK(sent(kimi, "kimi-k3.1-pro", R::medium, {}) == "high");
+    // Failure first: Alibaba's host was told to think and never how much, so a Qwen thought at its
+    // own level, xhigh, whatever the user had set.
+    const std::string alibaba = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+    CHECK(sent(alibaba, "qwen3.8-max", R::low, {R::low, R::medium, R::xhigh}) == "low");
+    CHECK(sent(alibaba, "qwen3.8-max", R::medium, {R::low, R::medium, R::xhigh}) == "medium");
+    CHECK(sent(alibaba, "qwen3.8-max", R::xhigh, {R::low, R::medium, R::xhigh}) == "xhigh");
+    CHECK(sent(alibaba, "qwen3.5-plus", R::low, {}) == "unsaid"); // it may not know the word
+}
+
 TEST_CASE("router: a gateway's refusal no wait cures ends the call at once with its sentence",
           "[provider][router]") {
     for (const auto* fixture :
@@ -1432,6 +1473,188 @@ TEST_CASE("router: an agent that waited past five minutes gets hour-long cache m
     CHECK_FALSE(has_ttl(1));
     CHECK(has_ttl(2));
     CHECK(has_ttl(3));
+}
+
+namespace {
+
+// Main on Claude at `base`, its first request answered and cached.
+struct WarmWorld : World {
+    MemoryKv kv;
+    Provider claude;
+    Router asks;
+    Request request = hello();
+
+    static constexpr std::string_view kRead =
+        R"({"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":"max_tokens",)"
+        R"("usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":150000,)"
+        R"("cache_creation_input_tokens":0}})";
+
+    explicit WarmWorld(std::string base = "https://api.anthropic.com")
+        : claude{Endpoint{.name = "anthropic",
+                          .base_url = base,
+                          .key = "k",
+                          .dialect = Dialect::anthropic,
+                          .quirks = quirks_for_host(host_of(base))},
+                 {.transport = transport, .cache = &kv}}
+        , asks(router({{.provider = &claude, .model = "claude-opus-5-5"}})) {
+        request.system = "You are lol.";
+        request.tools.push_back(ToolDef{.name = "read", .schema = {{"type", "object"}}});
+        request.max_tokens = 32000;
+        request.reasoning = Reasoning::low;
+        request.session_secret = "s";
+        request.agent = "main";
+        ask();
+    }
+
+    void ask() {
+        transport.push_fixture("anthropic/text.sse");
+        NullSink sink;
+        REQUIRE(run(asks.stream(request, sink)).has_value());
+    }
+
+    void reads() { transport.push(response(200, std::string{kRead})); }
+
+    Usage keep() {
+        auto again = request;
+        again.keep_warm = true;
+        NullSink sink;
+        const auto r = run(asks.stream(again, sink));
+        REQUIRE(r.has_value()); // whatever comes of it: nobody has to hear of it
+        CHECK(r->parts.empty());
+        return r->usage;
+    }
+
+    [[nodiscard]] bool hour(std::size_t i) const {
+        return transport.requests.at(i).body.contains(R"("ttl":"1h")");
+    }
+};
+
+} // namespace
+
+TEST_CASE("router: a cache that is kept warm over a wait is neither written anew nor for an hour",
+          "[provider][router][cache]") {
+    // Failure first: after ten minutes of a test suite the whole context was written again, at
+    // twice the input price, and all that came after it at that price too.
+    WarmWorld w;
+    for (int i = 0; i < 3; ++i) {
+        w.clock.advance(std::chrono::minutes{4});
+        w.reads();
+        CHECK(w.keep().cache_read == 150'000);
+    }
+    w.clock.advance(std::chrono::minutes{4});
+    w.ask();
+    REQUIRE(w.transport.requests.size() == 5);
+    CHECK_FALSE(w.hour(4));
+    // The same prompt under the same marks, and no reply asked for, as the vendor documents it.
+    auto first = boost::json::parse(w.transport.requests[0].body).as_object();
+    auto kept = boost::json::parse(w.transport.requests[1].body).as_object();
+    CHECK(kept.at("max_tokens") == 0);
+    CHECK_FALSE(kept.contains("stream")); // with it: a 400
+    for (const auto* of_the_reply : {"max_tokens", "stream"}) {
+        first.erase(of_the_reply);
+        kept.erase(of_the_reply);
+    }
+    CHECK(boost::json::value(first) == boost::json::value(kept));
+    // Counted like any other, for /usage and --max-cost.
+    REQUIRE(w.listener.usage.size() == 5);
+    CHECK(w.listener.usage[1].agent == "main");
+    CHECK(w.listener.usage[1].usage == Usage{.cache_read = 150'000});
+    CHECK(w.listener.answers.size() == 2); // and no answer of the model's
+}
+
+TEST_CASE("router: a host without that request gets none, and one that refuses it no second one",
+          "[provider][router][cache]") {
+    SECTION("a gateway: nobody says what it makes of it, or bills for it") {
+        WarmWorld w{"https://router.example.com"};
+        w.clock.advance(std::chrono::minutes{4});
+        CHECK(w.keep() == Usage{});
+        CHECK(w.transport.requests.size() == 1);
+    }
+    SECTION("refused: hour marks from the next long wait on, as before") {
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{4});
+        w.transport.push(response(400,
+                                  R"({"type":"error","error":{"type":"invalid_request_error",)"
+                                  R"("message":"max_tokens: must be greater than 0"}})"));
+        CHECK(w.keep() == Usage{});
+        CHECK(w.keep() == Usage{});
+        CHECK(w.transport.requests.size() == 2);
+        CHECK_FALSE(w.claude.quirks_for("claude-opus-5-5").keep_warm);
+        CHECK(w.kv.values.size() == 1); // for a week
+        w.clock.advance(std::chrono::minutes{2});
+        w.ask();
+        CHECK(w.hour(2));
+    }
+    SECTION("no credit, a spend cap, or a 400 of another matter: nothing learnt, nobody told") {
+        // Failure first: after a top-up every long wait wrote the context anew, for a week.
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{4});
+        const auto refusal = GENERATE(as<std::string>{},
+                                      fixture("anthropic/400-credit.http").body,
+                                      R"({"type":"error","error":{"type":"invalid_request_error",)"
+                                      R"("message":"You have reached your specified API usage )"
+                                      R"(limits. You will regain access on 2027-02-01."}})",
+                                      fixture("anthropic/400-content.http").body);
+        CAPTURE(refusal);
+        w.transport.push(response(400, refusal));
+        CHECK(w.keep() == Usage{});
+        CHECK(w.claude.quirks_for("claude-opus-5-5").keep_warm);
+        CHECK(w.kv.values.empty());
+        // The next request of the agent's meets it, and that one is told.
+        CHECK(w.listener.usage.size() == 1);
+        CHECK(w.listener.answers.size() == 1);
+        CHECK(w.listener.failovers.empty());
+        CHECK(w.listener.parks.empty());
+        CHECK(w.listener.skips.empty());
+        CHECK(w.listener.again.empty());
+        w.ask();
+        w.clock.advance(std::chrono::minutes{4});
+        w.reads();
+        CHECK(w.keep().cache_read == 150'000);
+    }
+    SECTION("down for now: no refusal, and not asked on") {
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{4});
+        w.transport.push(response(529, "overloaded"));
+        CHECK(w.keep() == Usage{});
+        CHECK(w.transport.requests.size() == 2);
+        CHECK(w.clock.sleeps.empty());
+        CHECK(w.claude.quirks_for("claude-opus-5-5").keep_warm);
+    }
+    SECTION("gone already: it would be written anew") {
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{5});
+        CHECK(w.keep() == Usage{});
+        CHECK(w.transport.requests.size() == 1);
+    }
+    SECTION("marked for an hour: that lasts without it") {
+        WarmWorld w;
+        w.clock.advance(std::chrono::minutes{6});
+        w.ask();
+        CHECK(w.hour(1));
+        w.clock.advance(std::chrono::minutes{4});
+        CHECK(w.keep() == Usage{});
+        CHECK(w.transport.requests.size() == 2);
+    }
+}
+
+TEST_CASE(
+    "router: stopped with an Esc, a request that keeps the cache counts as the reading it was",
+    "[provider][router][cache]") {
+    WarmWorld w;
+    w.clock.advance(std::chrono::minutes{4});
+    auto esc = net_error(lol::net::Code::cancelled, "cancelled");
+    esc.sent = true;
+    w.transport.push(std::move(esc));
+    auto again = w.request;
+    again.keep_warm = true;
+    NullSink sink;
+    const auto r = run(w.asks.stream(again, sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::cancelled);
+    REQUIRE(w.listener.usage.size() == 2);
+    CHECK(w.listener.usage[1].estimated);
+    CHECK(w.listener.usage[1].usage == Usage{.cache_read = 112});
 }
 
 TEST_CASE("router: an agent idle past its hour-long marks is forgotten", "[provider][router]") {

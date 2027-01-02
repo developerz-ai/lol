@@ -17,3 +17,42 @@
 {"t": "spend", "pool": "2026-12", "usd": 3.26, "run": "evals/results/2026-12-23-judge-v1.4-gpt-6-luna.jsonl", "at": "2026-12-23", "note": "by its .md, trials included"}
 {"t": "spend", "pool": "2026-12", "usd": 2.87, "run": "evals/results/2026-12-25-judge-v1.11-gpt-6-luna.jsonl", "at": "2026-12-26", "note": "at most, by its .md, 25 and 26 December: calls of unknown cost and a run that was stopped are counted at their cap"}
 {"t": "spend", "pool": "2026-12", "usd": 0.67437, "run": "evals/results/2026-12-26-v1.10-v1.11-gpt-6-luna.jsonl", "at": "2026-12-26"}
+{"t": "spend", "pool": "2027-01", "usd": 0.162407, "run": "evals/results/2027-01-02-v1.20-asks.jsonl", "id": "v1.20-asks-deepseek", "at": "2027-01-02", "note": "the rows of deepseek/deepseek-v4.1-flash, counted by what each reply said it cost"}
+{"t": "spend", "pool": "2027-01", "usd": 0.652501, "run": "evals/results/2027-01-02-v1.20-asks.jsonl", "id": "v1.20-asks-openai", "at": "2027-01-02", "note": "the rows of openai/gpt-6-luna, counted by what each reply said it cost"}
+{"t": "spend", "pool": "2027-01", "usd": 0.376941, "run": "evals/results/2027-01-02-v1.20-asks.jsonl", "id": "v1.20-asks-anthropic", "at": "2027-01-02", "note": "the rows of anthropic/claude-haiku-5.5, counted by what each reply said it cost"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-27-v1.20.0-gpt-6-luna.jsonl", "id": "6ad9521c785144d6911cb4e5139cd4aa", "at": "2027-01-02T12:37:02Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.400838, "run": "evals/results/2027-01-02-27-v1.20.0-gpt-6-luna.jsonl", "id": "6ad9521c785144d6911cb4e5139cd4aa", "at": "2027-01-02T13:10:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:10:56Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:11:23Z", "note": "at least $0.0048: cut off in a call whose cost never came"}
+{"t": "spend", "pool": "2027-01", "usd": 0.0053, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:11:23Z", "note": "at most: $0.004792 by the replies of its three calls, and one of 1 token whose cost was not told; stopped by hand, as it ran with nudges"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-glm-5.3.jsonl", "id": "eaf4a4452f454b46b2c93ca8ee83f5f6", "at": "2027-01-02T14:04:36Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.053063, "run": "evals/results/2027-01-02-tool-selection-glm-5.3.jsonl", "id": "eaf4a4452f454b46b2c93ca8ee83f5f6", "at": "2027-01-02T14:06:25Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-rest-glm-5.3.jsonl", "id": "ba9c2dc7270241d1a21045f20c457b45", "at": "2027-01-02T14:09:10Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.011867, "run": "evals/results/2027-01-02-tool-selection-rest-glm-5.3.jsonl", "id": "ba9c2dc7270241d1a21045f20c457b45", "at": "2027-01-02T14:09:29Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-rest-v1.20.0-glm-5.3.jsonl", "id": "7b200efb17ad4cdd80815ac1d6a61bb5", "at": "2027-01-02T14:10:35Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.011772, "run": "evals/results/2027-01-02-tool-selection-rest-v1.20.0-glm-5.3.jsonl", "id": "7b200efb17ad4cdd80815ac1d6a61bb5", "at": "2027-01-02T14:10:54Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-v1.20.0-glm-5.3.jsonl", "id": "02e0e07a7693409b9da63688a0fe7788", "at": "2027-01-02T14:18:40Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.052922, "run": "evals/results/2027-01-02-tool-selection-v1.20.0-glm-5.3.jsonl", "id": "02e0e07a7693409b9da63688a0fe7788", "at": "2027-01-02T14:20:30Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-five-v1.20.0-glm-5.3.jsonl", "id": "bc0d893dbad74f3c9d38460af72cde32", "at": "2027-01-02T14:25:17Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.037753, "run": "evals/results/2027-01-02-tool-selection-five-v1.20.0-glm-5.3.jsonl", "id": "bc0d893dbad74f3c9d38460af72cde32", "at": "2027-01-02T14:26:36Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-five-v1.21-glm-5.3.jsonl", "id": "aa90ce45ac3749a4bc15c7d300188fb6", "at": "2027-01-02T14:28:48Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.038271, "run": "evals/results/2027-01-02-tool-selection-five-v1.21-glm-5.3.jsonl", "id": "aa90ce45ac3749a4bc15c7d300188fb6", "at": "2027-01-02T14:30:07Z"}
+{"t": "spend", "pool": "2027-01", "usd": 1.664899, "run": "evals/results/2027-01-02-v1.21-asks.jsonl", "id": "530022929fbe4feea74d85a2011baba9", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.115466, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "fa2e8757196f4a97902e4060d524c738", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.13869, "run": "evals/results/2027-01-02-27-v1.20.0-deepseek-v4.1-flash.jsonl", "id": "406dc7901ae64fe79798c44c8ca87865", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.17477, "run": "evals/results/2027-01-02-27-v1.20.0-gpt-6-luna.jsonl", "id": "c787545149ab44e89dc1e85c2b489b69", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.171748, "run": "evals/results/2027-01-02-27-v1.21-claude-haiku-5.5.jsonl", "id": "3a9e4dfd2d5147bdb55c9fd014ff5fa7", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.177028, "run": "evals/results/2027-01-02-27-v1.21-deepseek-v4.1-flash.jsonl", "id": "44126f75701a42c4990c4e4f05da0707", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.263055, "run": "evals/results/2027-01-02-27-v1.21-gpt-6-luna.jsonl", "id": "8e52246642944e78ac1206548515be11", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.024111, "run": "evals/results/2027-01-02-34-v1.20.0-claude-haiku-5.5.jsonl", "id": "975e81114f7247f2ad403975bc493fa9", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.016468, "run": "evals/results/2027-01-02-34-v1.20.0-gpt-6-luna.jsonl", "id": "e3711bb04d7049f08f3df89e8203a277", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.012206, "run": "evals/results/2027-01-02-34-v1.21-claude-haiku-5.5.jsonl", "id": "5583a11abff748928b55477b0bf12fc6", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.011779, "run": "evals/results/2027-01-02-34-v1.21-gpt-6-luna.jsonl", "id": "fd56fc209fb7410bb45ef60ececfb565", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.2291, "run": "evals/results/2027-01-02-judge-v1.20.0-gpt-6-luna.jsonl", "id": "d6f49d677ddd4903bbeffbcb73f6997b", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.0096, "run": "evals/results/2027-01-02-judge-v1.20.0-mended-gpt-6-luna.jsonl", "id": "24042dcc682145b1aad2064afdddef04", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.2259, "run": "evals/results/2027-01-02-judge-v1.21-first-gpt-6-luna.jsonl", "id": "6045d814c215429e848c3a8f0b4ba48e", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.0746, "run": "evals/results/2027-01-02-judge-v1.21-narrowed-gpt-6-luna.jsonl", "id": "4b92298f7ee14b7cad93c31fb26cfe11", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.2367, "run": "evals/results/2027-01-02-judge-v1.21-gpt-6-luna.jsonl", "id": "af0a1bdf73f64814964e99ca10051fed", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.235, "run": "evals/results/2027-01-02-judge-v1.21-gpt-6-luna-final.jsonl", "id": "6158a5665bc74ec8bea01af8f832e056", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.0625, "run": "evals/results/2027-01-02-judge-v1.21-last-wording-gpt-6-luna.jsonl", "id": "e4a17035dad44a7ebd5636b17b00f4cf", "at": "2027-01-02T14:39:55Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.0868, "run": "evals/results/2027-01-02-judge-v1.21-tries-gpt-6-luna.jsonl", "id": "193ceabf5d7549e6b26aef4b04b4a607", "at": "2027-01-02T14:39:55Z"}

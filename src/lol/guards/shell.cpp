@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -19,6 +20,42 @@
 #include <vector>
 
 namespace lol::guards {
+
+namespace {
+
+// The character that the escape at text[i] of a `$'…'` stands for, `i` on its last one; nullopt: a
+// backslash that bash leaves as it is, or a character by its Unicode number.
+std::optional<char> escaped(std::string_view text, std::size_t& i) {
+    static constexpr std::string_view kLetters = "abeEfnrtv\\'\"?";
+    static constexpr std::string_view kMeant = "\a\b\x1b\x1b\f\n\r\t\v\\'\"?";
+    const auto rest = text.substr(i + 1);
+    if (const auto at = kLetters.find(rest.substr(0, 1)); !rest.empty() && at != rest.npos) {
+        ++i;
+        return kMeant[at];
+    }
+    const bool hex = rest.starts_with('x');
+    const auto digits = hex ? rest.substr(1, 2) : rest.substr(0, 3);
+    unsigned code = 0;
+    const auto* const end =
+        std::from_chars(digits.data(), digits.data() + digits.size(), code, hex ? 16 : 8).ptr;
+    if (end == digits.data()) {
+        return std::nullopt;
+    }
+    i += static_cast<std::size_t>(end - rest.data());
+    return static_cast<char>(code);
+}
+
+} // namespace
+
+std::size_t ansi_end(std::string_view text, std::size_t i, std::string* said) {
+    for (i += 2; i < text.size() && text[i] != '\''; ++i) {
+        const char c = text[i] == '\\' ? escaped(text, i).value_or('\\') : text[i];
+        if (said != nullptr) {
+            said->push_back(c);
+        }
+    }
+    return std::min(i, text.size());
+}
 
 namespace {
 
@@ -55,6 +92,8 @@ std::optional<Heredoc> heredoc_at(std::string_view text, std::size_t& i) {
         } else if (c == '\'' || c == '"') {
             quote = c;
             h.literal = true;
+        } else if (c == '$' && std::string_view("'\"").contains(text.substr(j + 1, 1))) {
+            continue; // `<<$'EOF'`
         } else if (c == '\\') {
             h.literal = true;
             continue;
@@ -111,11 +150,13 @@ bool expansion_at(std::string_view text, std::size_t i) {
            std::isalpha(static_cast<unsigned char>(next)) != 0;
 }
 
-// Where `$((1<<3))` at text[i] ends, on its last `)`; nullopt: it is none (`$((cd a; ls) | wc)`).
+// Where `$((1<<3))` or `((x<<=3))` at text[i] ends, on its last `)`; nullopt: it is none (`$((cd a;
+// ls) | wc)`).
 std::optional<std::size_t> arithmetic_end(std::string_view text, std::size_t i) {
-    constexpr std::string_view kOpen = "$((";
+    constexpr std::string_view kOpen = "((";
     constexpr std::size_t kLongest = 512;
     text = text.substr(0, i + kLongest);
+    i += text.substr(i).starts_with('$') ? 1U : 0U;
     if (!text.substr(i).starts_with(kOpen)) {
         return std::nullopt;
     }
@@ -189,6 +230,8 @@ std::optional<std::size_t> substitution_end(std::string_view text, std::size_t i
         const char c = text[i];
         if (c == '\\') {
             ++i;
+        } else if (text.substr(i).starts_with("$'")) {
+            i = ansi_end(text, i);
         } else if (c == '\'' || c == '"') {
             i = quote_end(text, i, depth);
         } else if (c == '#' && std::string_view(" \t\n;(").contains(text[i - 1])) {
@@ -373,6 +416,7 @@ Parsed parse_commands(std::string_view text) {
     Substitutions substitutions(text);
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
     std::size_t line_from = 0;    // the first command of this line
+    std::size_t sum = 0;          // where the last `((…))` ends: its `<<` opens no here-document
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (c == '#' && quote == 0 && !in_word) { // to the end of the line, or of its backticks
@@ -435,7 +479,13 @@ Parsed parse_commands(std::string_view text) {
             end_word();
             break;
         case '$':
-            if (const auto end = arithmetic_end(text, i)) {
+            if (at("$'")) {
+                i = ansi_end(text, i, &word);
+                in_word = true;
+                quoted = true;
+            } else if (at("$\"")) {
+                break; // a text to translate: as it is without the `$`
+            } else if (const auto end = arithmetic_end(text, i)) {
                 expanding = true;
                 word += text.substr(i, *end + 1 - i);
                 in_word = true;
@@ -455,7 +505,7 @@ Parsed parse_commands(std::string_view text) {
                 splice();
             } else if (at("<<<")) {
                 redirect("<<<", i); // a here-string: its word is data on this line
-            } else if (auto h = heredoc_at(text, i)) {
+            } else if (auto h = i < sum ? std::nullopt : heredoc_at(text, i)) {
                 const int fd = take_fd();
                 end_word();
                 redirs.push_back(Redir{.fd = fd,
@@ -544,6 +594,7 @@ Parsed parse_commands(std::string_view text) {
             break;
         case '(':
         case ')':
+            sum = std::max(sum, arithmetic_end(text, i).value_or(0));
             // `rm !(keep)`: with `extglob` the shell finds what that names.
             cut = cut || (c == '(' && !words.empty() && !word.empty() &&
                           std::string_view("!?*+@").contains(word.back()));
@@ -642,7 +693,9 @@ std::size_t command_index(const Words& w) {
     auto i = past_keywords(w, 0);
     while (i < w.size()) {
         const auto* const wrapper = std::ranges::find(kWrappers, basename(w[i]), &Wrapper::name);
-        if (wrapper == kWrappers.end()) {
+        if (wrapper == kWrappers.end() ||
+            (wrapper->name == "command" && i + 1 < w.size() &&
+             (w[i + 1] == "-v" || w[i + 1] == "-V"))) { // asks for a program and runs none
             break;
         }
         for (++i; i < w.size() && w[i].size() > 1 && w[i].starts_with('-');) {

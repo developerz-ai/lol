@@ -39,6 +39,8 @@ enum class LeadingSlash : std::uint8_t { file_system, search_root };
 // match nothing finds what was meant: `src/**/*.ts` from the cwd while the path already is src
 // (`**/*.ts`), a directory (`src/api` → `src/api/**`), a list (`*.ts,*.tsx` → `{*.ts,*.tsx}`),
 // segments no path has (`./src//*.ts` → `src/*.ts`), each also in an alternative of a brace group.
+// What exists under the name it is spelled with is that name (`app/[slug]/**` → `app/\[slug\]/**`);
+// behind a wildcard, where that cannot be looked up, a `[slug]` is both the name and the class.
 // A `..` is the file system's to resolve, as behind a link it is the parent of what that leads to:
 // done here for `search_root`, whose glob is matched against paths, and left to who opens the
 // directory else.
@@ -47,5 +49,7 @@ enum class LeadingSlash : std::uint8_t { file_system, search_root };
                                      const std::filesystem::path& root,
                                      const std::filesystem::path& cwd,
                                      LeadingSlash slash = LeadingSlash::file_system);
+// The glob for a message: `meant`, or as it was `sent` where a name of it is written with `\[`.
+[[nodiscard]] std::string shown_glob(std::string_view sent, std::string_view meant);
 
 } // namespace lol::tools

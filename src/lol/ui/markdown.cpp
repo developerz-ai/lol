@@ -1357,12 +1357,6 @@ void BlockScanner::drop(std::size_t n) noexcept {
     }
 }
 
-std::size_t complete_prefix(std::string_view markdown) noexcept {
-    BlockScanner scanner;
-    scanner.scan(markdown);
-    return scanner.done();
-}
-
 MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
     : width_(width), style_(style) {
 }

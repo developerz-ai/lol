@@ -242,8 +242,10 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     json::Writer body{body_bytes(request)};
     body.begin_object()
         .member("model", request.model)
-        .member("max_tokens", request.max_tokens)
-        .member("stream", true);
+        .member("max_tokens", request.keep_warm ? 0 : request.max_tokens);
+    if (!request.keep_warm) { // no stream without a reply: a 400
+        body.member("stream", true);
+    }
     if (!request.system.empty() || !request.system_tail.empty()) {
         body.key("system").begin_array();
         if (!request.system.empty()) {
@@ -336,6 +338,17 @@ Usage usage_of(const boost::json::object& u) {
                                          : 0,
                  .cost_usd = detail::billed_usd(u)};
 }
+
+} // namespace
+
+std::optional<Usage> usage_of_warming(std::string_view body) {
+    const detail::EventJson reply{body};
+    const auto* o = reply.object();
+    const auto* usage = o != nullptr ? json::object_at(*o, "usage") : nullptr;
+    return usage != nullptr ? std::optional{usage_of(*usage)} : std::nullopt;
+}
+
+namespace {
 
 class AnthropicDecoder final : public Decoder {
 public:

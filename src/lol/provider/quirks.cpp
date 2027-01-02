@@ -23,7 +23,7 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 19> kBoolFields{{
+constexpr std::array<BoolField, 22> kBoolFields{{
     {"effort_none", &Quirks::effort_none},
     {"over_high", &Quirks::over_high},
     {"developer_role", &Quirks::developer_role},
@@ -43,6 +43,9 @@ constexpr std::array<BoolField, 19> kBoolFields{{
     {"require_parameters", &Quirks::require_parameters},
     {"billed_cost", &Quirks::billed_cost},
     {"cache_ttl", &Quirks::cache_ttl},
+    {"listed_levels", &Quirks::listed_levels},
+    {"thinking_off", &Quirks::thinking_off},
+    {"keep_warm", &Quirks::keep_warm},
 }};
 
 constexpr std::array<std::string_view, 5> kThinking{
@@ -79,6 +82,11 @@ constexpr std::array<Vendor, 8> kVendors{{
     {.word = "mimo", .replay_reasoning = true},
     {.word = "qwen", .cache_marks = true},
 }};
+
+// "GLM-5.4, GLM-5.3 and GLM-5.3-Flash use forced thinking and cannot be disabled" (docs.z.ai,
+// thinking mode, 2027-01-02), and OpenRouter's list has them as `"mandatory": true`, whoever
+// serves them. A later one says so with a 400.
+constexpr std::array<std::string_view, 2> kAlwaysThink{"glm-5.3", "glm-5.4"};
 
 bool host_is(std::string_view host, std::string_view domain) {
     return host == domain || (host.size() > domain.size() && host.ends_with(domain) &&
@@ -166,6 +174,15 @@ std::string_view sent_effort(const boost::json::value& request) {
         }
     }
     return json::string_at(*o, "reasoning_effort");
+}
+
+// Thinking was switched off in the vendor's own way: z.ai's and DeepSeek's object, Alibaba's flag.
+bool says_off(const boost::json::value& request) {
+    const auto* o = request.if_object();
+    const auto* thinking = o != nullptr ? json::object_at(*o, "thinking") : nullptr;
+    const auto* flag = o != nullptr ? o->if_contains("enable_thinking") : nullptr;
+    return (thinking != nullptr && json::string_at(*thinking, "type") == "disabled") ||
+           (flag != nullptr && flag->is_bool() && !flag->get_bool());
 }
 
 // `word` in quotes: 'max', "max" (also as JSON has it), `max`. "Maximum context length" is not it.
@@ -347,6 +364,9 @@ Quirks quirks_for_host(std::string_view host) {
         q.developer_role = true;
         q.prompt_cache_key = true;
         q.cache_options = true;
+    } else if (host == "api.anthropic.com") {
+        q.cache_marks = true;
+        q.keep_warm = true;
     } else if (host_is(host, "openrouter.ai")) {
         q.cache_options = true;
         q.thinking = ThinkingFormat::openrouter;
@@ -385,6 +405,11 @@ Quirks quirks_for_host(std::string_view host) {
 }
 
 Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model) {
+    const auto name = lower(model);
+    if (std::ranges::any_of(kAlwaysThink, [&](auto word) { return name.contains(word); })) {
+        quirks.thinking_off = false;
+        quirks.effort_none = false;
+    }
     const bool gateway = quirks_for_host(host) == Quirks{};
     const auto* vendor = gateway ? vendor_of(model) : nullptr;
     if (vendor == nullptr) {
@@ -450,6 +475,13 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
         quirks.effort_none = false;
         return true;
     }
+    // The same of the vendor's own switch: "thinking.type only supports enabled" (z.ai), "The value
+    // of the enable_thinking parameter is restricted to True" (Alibaba).
+    if (quirks.thinking_off && !ec && says_off(request) && mentions(body, "thinking") &&
+        !refused("reasoning_content")) {
+        quirks.thinking_off = false;
+        return true;
+    }
     // "Unsupported value: 'xhigh' is not supported with …": who answers takes less than the list
     // says of the model.
     if (quirks.over_high && !ec && refused_level(body, request)) {
@@ -500,10 +532,13 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
         quirks.reasoning_on_every_turn = false;
     } else if (refused("clear_thinking")) {
         quirks.keep_thinking = false;
-    } else if (!ec && quirks.efforts == Efforts::low_medium_high && mentions(body, "medium") &&
+    } else if (!ec && quirks.listed_levels && mentions(body, "medium") &&
                mentions(body, "effort") && sent_effort(request) == "medium") {
         quirks.efforts = Efforts::low_high; // the level is refused, not the parameter
-    } else if (quirks.thinking == ThinkingFormat::thinking_object && refused("reasoning_effort")) {
+        quirks.listed_levels = false;
+    } else if ((quirks.thinking == ThinkingFormat::thinking_object ||
+                quirks.thinking == ThinkingFormat::qwen) &&
+               refused("reasoning_effort")) {
         quirks.efforts = Efforts::none;
     } else if (((quirks.thinking == ThinkingFormat::openai ||
                  quirks.thinking == ThinkingFormat::openrouter) &&

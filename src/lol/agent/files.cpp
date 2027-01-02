@@ -20,20 +20,6 @@ namespace lol::agent {
 
 namespace {
 
-bool write_all(int fd, std::string_view data) {
-    while (!data.empty()) {
-        auto n = ::write(fd, data.data(), data.size());
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        data.remove_prefix(static_cast<std::size_t>(n));
-    }
-    return true;
-}
-
 std::string os_error(std::string_view what, const std::filesystem::path& path) {
     return std::format("{} {}: {}",
                        what,
@@ -105,67 +91,6 @@ std::expected<FileHead, ContainedError> read_head_inside(const std::filesystem::
     }
     head.text.resize(got);
     return head;
-}
-
-std::expected<std::filesystem::path, std::string>
-create_private_unique(const std::filesystem::path& root,
-                      const std::filesystem::path& rel_dir,
-                      std::string_view stem,
-                      std::string_view text) {
-    std::error_code ec;
-    std::filesystem::create_directories(root, ec);
-    if (ec) {
-        return std::unexpected(std::format("cannot create {}: {}", root.string(), ec.message()));
-    }
-    tools::UniqueFd dir{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (!dir) {
-        return std::unexpected(os_error("cannot open", root));
-    }
-    auto at = root;
-    for (const auto& part : rel_dir) {
-        const auto name = part.string();
-        if (name.empty() || name == ".") {
-            continue;
-        }
-        at /= part;
-        if (name == "..") {
-            return std::unexpected(std::format("{}: `..` is not allowed", at.string()));
-        }
-        if (::mkdirat(dir.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
-            return std::unexpected(os_error("cannot create", at));
-        }
-        tools::UniqueFd next{
-            ::openat(dir.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
-        if (!next) {
-            if (errno == ELOOP || errno == ENOTDIR) {
-                return std::unexpected(
-                    std::format("{} is a symlink or not a directory; refusing to write through it",
-                                at.string()));
-            }
-            return std::unexpected(os_error("cannot open", at));
-        }
-        dir = std::move(next);
-    }
-    for (unsigned n = 1; n < 100000; ++n) {
-        const auto name = std::format("{}-{}.txt", stem, n);
-        tools::UniqueFd fd{::openat(
-            dir.get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
-        if (!fd) {
-            if (errno == EEXIST) {
-                continue;
-            }
-            return std::unexpected(os_error("cannot create", at / name));
-        }
-        // 0600 whatever the umask: a spill can hold output read from a private file.
-        if (::fchmod(fd.get(), 0600) != 0 || !write_all(fd.get(), text) ||
-            ::close(fd.release()) != 0) {
-            const auto err = os_error("cannot write", at / name);
-            static_cast<void>(::unlinkat(dir.get(), name.c_str(), 0)); // already failing
-            return std::unexpected(err);
-        }
-        return at / name;
-    }
-    return std::unexpected(std::format("no free name for {} in {}", stem, at.string()));
 }
 
 std::uint64_t fnv1a(std::string_view data, std::uint64_t seed) {

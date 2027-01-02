@@ -30,7 +30,6 @@ TEST_CASE("project: the root is the nearest dir with .git, dir or file", "[confi
     fs::create_directories(dir.path() / "repo" / "wt");
     std::ofstream{dir.path() / "repo" / "wt" / ".git"} << "gitdir: ../.git/worktrees/wt\n";
     CHECK(lol::config::repo_root(dir.path() / "repo" / "wt").value() == dir.path() / "repo" / "wt");
-    CHECK(lol::config::mcp_json(dir.path() / "repo") == dir.path() / "repo" / ".mcp.json");
 }
 
 TEST_CASE("project: scratch is tmp/lol when tmp/ exists, else the cache", "[config][project]") {

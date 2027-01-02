@@ -143,6 +143,26 @@ TEST_CASE("chat encoder: z.ai replays its own reasoning, drops others'", "[provi
     CHECK_FALSE(unthinking.contains("reasoning_effort"));
 }
 
+TEST_CASE("chat encoder: a GLM that always thinks is told the least, not to stop",
+          "[provider][chat]") {
+    // Failure first: z.ai documents that these "cannot be disabled", and a level left out is max.
+    for (const auto* model : {"glm-5.4", "glm-5.3", "glm-5.3-flash"}) {
+        CAPTURE(model);
+        const std::string base = "https://api.z.ai/api/paas/v4";
+        auto ep = endpoint_for("zai", base);
+        ep.quirks = quirks_for_model(ep.quirks, host_of(base), model);
+        auto off = conversation(model, "zai");
+        off.reasoning = Reasoning::off;
+        const auto body = body_of(encode_openai_chat(ep, off));
+        CHECK(body.at("thinking") ==
+              boost::json::parse(R"({"type":"enabled","clear_thinking":false})"));
+        REQUIRE(body.contains("reasoning_effort"));
+        CHECK(body.at("reasoning_effort") == "low");
+        // The reasoning of the turns before is part of what is cached.
+        CHECK(body.at("messages").as_array()[2].at("reasoning_content") == "look first");
+    }
+}
+
 TEST_CASE("chat encoder: a DeepSeek history has reasoning on every turn, whoever wrote it",
           "[provider][chat]") {
     // Failure first: after a switch from another model every request was a 400, "The

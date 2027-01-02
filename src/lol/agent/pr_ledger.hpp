@@ -47,12 +47,17 @@ struct PrEntry {
     std::vector<PrReview> reviews{};
     std::string url{}; // as gh or GitHub said it
     std::string by{};  // the agent that opened it; empty: nobody of this run, or not known
+    // An open one that lol watches for a person's review (15 § 3b). Not stored: the watch tells.
+    bool in_review = false;
     // When upsert() saw it turn `merged`, to hold against CommandRecord::at. Not stored: whatever a
     // later lol runs comes after it anyway.
     std::chrono::steady_clock::time_point merged_here{};
 
     bool operator==(const PrEntry&) const = default;
 };
+
+// Its state in words: `waits for review` for an open one that does.
+[[nodiscard]] std::string_view state_shown(const PrEntry& entry);
 
 // One line: `#12 merged base=main head=abc1234 gate="bin/check"→0 ci=green round=2 merged=…
 // deps=#13,#14 reviews=1 (…)`; a gate that ran on another head than the current one says
@@ -66,6 +71,8 @@ public:
     // string, gate_exit -1, review_round 0), dependents and reviews are unioned; `merged` is final.
     // A PR that turns `merged` calls the on_merged callback once, outside the lock.
     void upsert(const PrEntry& entry);
+    // Whether the PR waits for a person's review; nothing for one that is not in here.
+    void note_review(int number, bool waits);
     [[nodiscard]] std::vector<PrEntry> entries() const; // by number
     [[nodiscard]] std::optional<PrEntry> find(int number) const;
     [[nodiscard]] std::vector<std::string> lines() const; // ledger_line() of each

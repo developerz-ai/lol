@@ -84,7 +84,9 @@ struct CheckFact {
     std::optional<int> exit{}; // unset: the shell line hides it, or the script it runs does
     std::string hidden_by{};   // and how: `make test || true`
     bool suite = false;        // a gate, a build or a whole suite, not one test out of it
-    // Nothing else on the line ran before the last of its checks, or after the first of them.
+    bool absent = false;       // red because its runner is not installed: nothing was checked
+    // Nothing else on the line that may change a file ran before the last of its checks, or after
+    // the first of them.
     bool first = true;
     bool last = true;
     std::vector<std::string> dirs{}; // it ran in, as dirs_checked_in() has them

@@ -168,7 +168,10 @@ Error from_sqlite(const SQLite::Exception& e) {
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB:
         return Error{.code = Code::corrupt,
-                     .message = std::format("lol.db is damaged: {}", e.what()),
+                     .message = std::format("lol.db is damaged: {}. If you put a backup back: a "
+                                            "lol.db-wal and a lol.db-shm of the newer one were "
+                                            "beside it; delete both, then put it back again",
+                                            e.what()),
                      .fix = broken_fix("~/.lol/lol.db", "~/.lol/broken-lol.db.XXXXXX")};
     case SQLITE_READONLY: // most often a file that a `sudo lol` left
         return Error{.code = Code::sqlite,
@@ -338,6 +341,13 @@ Result<Db> Db::open(const fs::path& path, std::chrono::milliseconds busy_wait) {
             auto impl = std::make_unique<Impl>(path, busy_wait);
             std::error_code ec;
             impl->wal_is_new = !fs::exists(impl->wal(), ec) && !ec; // SQLite makes it below
+            // Before its first table, or only a VACUUM can change it: then free pages go back to
+            // the disk in steps (Maintenance::database). This alone without a sync, which the first
+            // request would wait for: the switch to WAL below syncs the page it wrote.
+            if (impl->db.execAndGet("PRAGMA page_count").getInt() == 0) {
+                impl->db.exec("PRAGMA synchronous = OFF; PRAGMA auto_vacuum = INCREMENTAL;"
+                              "PRAGMA synchronous = FULL");
+            }
             impl->db.exec(std::string(kPragmas));
             if (auto migrated = migrate(impl->db, path); !migrated) {
                 return std::unexpected(migrated.error());
