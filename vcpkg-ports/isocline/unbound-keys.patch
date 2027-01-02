@@ -9,6 +9,10 @@ and Ctrl-L moved the terminal's cursor.
 What: control characters, C1 ones too, are no text. In the history search Ctrl-U begins again, and
 Ctrl-L goes to the application's key handler, which draws what is around the input.
 
+No key at all, as after a signal, was such a character too, and drew the input anew. In a build with
+ThreadSanitizer that was the call at which the handler of the signal ran: it knows nothing of
+select(2). So such a wait ends with a call that it knows, or a SIGHUP does not end lol there.
+
 --- a/src/editline_history.c
 +++ b/src/editline_history.c
 @@ -263,6 +263,22 @@
@@ -36,7 +40,15 @@ Ctrl-L goes to the application's key handler, which draws what is around the inp
      char chr;
 --- a/src/tty.c
 +++ b/src/tty.c
-@@ -97,7 +97,7 @@
+@@ -24,6 +24,7 @@
+ #include <signal.h>
+ #include <errno.h>
+ #include <unistd.h>
++#include <time.h>
+ #include <termios.h>
+ #include <sys/ioctl.h>
+ #include <sys/select.h>
+@@ -97,7 +98,7 @@
  }
  
  ic_private bool code_is_unicode(code_t c, unicode_t* uchr) {
@@ -45,3 +57,17 @@ Ctrl-L goes to the application's key handler, which draws what is around the inp
      if (uchr != NULL) *uchr = c;
      return true;
    }
+@@ -595,7 +596,12 @@
+   FD_SET(tty->fd_in, &readset);
+   FD_SET(tty->wake_fd, &readset);
+   const int maxfd = (tty->fd_in > tty->wake_fd ? tty->fd_in : tty->wake_fd);
+-  if (select(maxfd + 1, &readset, NULL, NULL, NULL) < 0) return (errno == EINTR ? -1 : 1);
++  if (select(maxfd + 1, &readset, NULL, NULL, NULL) < 0) {
++    if (errno != EINTR) return 1;
++    const struct timespec none = { 0, 0 };
++    nanosleep(&none, NULL);  // lol: where ThreadSanitizer runs the handler of the signal
++    return -1;
++  }
+   return (FD_ISSET(tty->fd_in, &readset) ? 1 : 0);  // keys first
+ }
+ 

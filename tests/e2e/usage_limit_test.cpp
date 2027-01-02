@@ -127,7 +127,9 @@ TEST_CASE("e2e: a limit that still holds is asked once for each line, and its ne
     repl.mark();
     limit.hours = 3;
     repl.type("is it back?");
-    REQUIRE(repl.shows("(3h00m)"));
+    REQUIRE(repl.reads_until(60s, [&repl] { // a second later it is one minute less
+        return repl.since().contains("(3h00m)") || repl.since().contains("(2h59m)");
+    }));
     CHECK(repl.stays_quiet(repl.asked().size()));
     CHECK(repl.asked_with("THE-ASK") == refused + 1);
     repl.mark();

@@ -449,6 +449,7 @@ TEST_CASE("endpoint: without a key plain http goes to one's own network, and no 
                             "0300.0250.01.024",
                             "192.168.276",
                             "192.168.1.020",
+                            "010.0.0.1",
                             "[::ffff:192.168.1.20]",
                             "[::ffff:169.254.169.254]",
                             "[::ffff:8.8.8.8]",

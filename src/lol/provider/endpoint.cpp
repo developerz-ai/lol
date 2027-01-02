@@ -447,6 +447,10 @@ bool on_own_network(const std::string& host) {
         return false;
     }
     if (address.is_v4()) {
+        // macOS reads `010.0.0.1` too, which is 8.0.0.1 to who takes the zero for octal.
+        if (address.to_string() != host) {
+            return false;
+        }
         const auto b = address.to_v4().to_bytes();
         return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0U) == 16) ||
                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
