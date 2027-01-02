@@ -1094,10 +1094,8 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
     result.is_error = true;
     std::vector<Image> pictures;
     for (std::size_t i = 0; i < pages.size(); ++i) {
-        auto seen = describe(pages[i],
-                             std::move(got[i]),
-                             ctx,
-                             std::min(kMaxOutline, kMaxOutlines / pages.size()));
+        auto seen = describe(
+            pages[i], std::move(got[i]), ctx, std::min(kMaxOutline, kMaxOutlines / pages.size()));
         result.content += result.content.empty() ? "" : "\n\n";
         result.content += seen.text;
         if (seen.png_base64.empty()) {

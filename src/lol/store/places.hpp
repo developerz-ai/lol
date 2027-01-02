@@ -36,8 +36,11 @@ adopt(Db& db, std::string_view scope, const std::filesystem::path& locks_dir);
 // The sessions of directories that are gone, most recently used first, at most `limit`.
 [[nodiscard]] Result<std::vector<Session>> sessions_of_gone(Db& db, std::size_t limit);
 
-// Session `id` belongs to `scope` from now on.
-[[nodiscard]] Result<void>
-move_session(Db& db, std::int64_t id, std::string_view scope, std::string_view repo_root);
+// Session `id` belongs to `scope` from now on, and its typed lines to `typed_repo`.
+[[nodiscard]] Result<void> move_session(Db& db,
+                                        std::int64_t id,
+                                        std::string_view scope,
+                                        std::string_view repo_root,
+                                        std::string_view typed_repo);
 
 } // namespace lol::store::places

@@ -25,3 +25,9 @@
 {"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:10:56Z"}
 {"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:11:23Z", "note": "at least $0.0048: cut off in a call whose cost never came"}
 {"t": "spend", "pool": "2027-01", "usd": 0.0053, "run": "evals/results/2027-01-02-27-v1.20.0-claude-haiku-5.5.jsonl", "id": "20309d1802c849b69daa72af0f91a288", "at": "2027-01-02T13:11:23Z", "note": "at most: $0.004792 by the replies of its three calls, and one of 1 token whose cost was not told; stopped by hand, as it ran with nudges"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-glm-5.3.jsonl", "id": "eaf4a4452f454b46b2c93ca8ee83f5f6", "at": "2027-01-02T14:04:36Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.053063, "run": "evals/results/2027-01-02-tool-selection-glm-5.3.jsonl", "id": "eaf4a4452f454b46b2c93ca8ee83f5f6", "at": "2027-01-02T14:06:25Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-rest-glm-5.3.jsonl", "id": "ba9c2dc7270241d1a21045f20c457b45", "at": "2027-01-02T14:09:10Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.011867, "run": "evals/results/2027-01-02-tool-selection-rest-glm-5.3.jsonl", "id": "ba9c2dc7270241d1a21045f20c457b45", "at": "2027-01-02T14:09:29Z"}
+{"t": "spend", "pool": "2027-01", "usd": null, "run": "evals/results/2027-01-02-tool-selection-rest-v1.20.0-glm-5.3.jsonl", "id": "7b200efb17ad4cdd80815ac1d6a61bb5", "at": "2027-01-02T14:10:35Z"}
+{"t": "spend", "pool": "2027-01", "usd": 0.011772, "run": "evals/results/2027-01-02-tool-selection-rest-v1.20.0-glm-5.3.jsonl", "id": "7b200efb17ad4cdd80815ac1d6a61bb5", "at": "2027-01-02T14:10:54Z"}

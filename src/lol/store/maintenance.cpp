@@ -619,11 +619,10 @@ Result<std::string> Maintenance::heavy() {
 }
 
 Result<std::string> Maintenance::give_back(std::int64_t free) {
-    // A step holds the write lock for some ms and then leaves it to the others for longer. Measured
-    // on a 2 GB lol.db with 40 other programs at work: a save beside it waited 0.3 s at most, and
-    // 79 s for a VACUUM.
-    constexpr int kPages = 100;
-    constexpr std::chrono::milliseconds kPause{50};
+    // A step holds the write lock for about 0.1 s. Who waits for that lock asks every 100 ms at the
+    // latest (SQLite's busy handler): the pause is longer, so nobody waits for more than one step.
+    constexpr int kPages = 250;
+    constexpr std::chrono::milliseconds kPause{150};
     auto& db = db_->raw();
     const auto page_size = db.execAndGet("PRAGMA page_size").getInt64();
     const auto step = std::format("PRAGMA incremental_vacuum({})", kPages);

@@ -654,14 +654,17 @@ bool Agent::cache_cold() const {
 asio::awaitable<void> Agent::keep_warm() {
     asio::steady_timer timer(strand_);
     bool warm = context_tokens() >= kWarmFrom;
-    while (warm && warmed_ < kWarmPerWait && warmed_in_all_ < kWarmInAll && !cache_cold() &&
-           cache_life(history_) <= kShortCache) {
+    while (warm && sent_at_ && !cache_cold() && cache_life(history_) <= kShortCache &&
+           warmed_ < kWarmPerWait && warmed_in_all_ < kWarmInAll) {
         timer.expires_after(
             spec_.warm_every -
             std::chrono::duration_cast<std::chrono::milliseconds>(wall_now(services_) - *sent_at_));
         co_await timer.async_wait(asio::use_awaitable);
         // Gone by now (the machine was asleep), it would be written anew for nobody.
-        warm = !cache_cold() && co_await warm_once();
+        warm = !cache_cold();
+        if (warm) {
+            warm = co_await warm_once();
+        }
     }
     timer.expires_at(asio::steady_timer::time_point::max());
     co_await timer.async_wait(asio::use_awaitable);

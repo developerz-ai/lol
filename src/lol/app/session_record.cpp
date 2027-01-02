@@ -331,7 +331,8 @@ std::expected<void, Error> Session::open_record() {
     // Asked for by its number, and where it ran is gone: it is this directory's from now on.
     if (const auto here = store::scope_of(cwd_.string(), repo_root_.string());
         still->scope != here && store::places::gone(still->scope)) {
-        if (auto moved = store::places::move_session(*db_, session_id_, here, repo_root_.string());
+        if (auto moved = store::places::move_session(
+                *db_, session_id_, here, repo_root_.string(), typed_repo_);
             !moved) {
             log::warn("session place: {}", moved.error().message);
         }

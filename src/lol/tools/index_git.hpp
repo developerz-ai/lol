@@ -75,8 +75,9 @@ repo_files(std::filesystem::path repo_root, const Ctx& ctx);
 
 // The files of the checkout at `root` as they lie in the working tree, each path from there and
 // ended by a NUL: those git tracks, hidden by a .gitignore or not, and new ones it does not ignore.
-// One gone from the disk is among them, and one in conflict up to three times in a row. `below`: no others than those of
-// this directory or file ("" = all); `skip`: none of this directory. nullopt outside a repo.
+// One gone from the disk is among them, and one in conflict up to three times in a row. `below`: no
+// others than those of this directory or file ("" = all); `skip`: none of this directory. nullopt
+// outside a repo.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<std::string>, std::string>>
 working_files(std::filesystem::path root, std::string below, std::string skip, const Ctx& ctx);
 

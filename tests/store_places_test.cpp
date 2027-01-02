@@ -150,6 +150,9 @@ TEST_CASE("places: the sessions of directories that are gone, newest first", "[s
     CHECK(found.at(1).id == second);
     CHECK(places::sessions_of_gone(f.db, 1).value().size() == 1);
 
-    REQUIRE(places::move_session(f.db, first, f.shop.string(), f.shop.string()));
+    const auto shop = f.shop.string();
+    REQUIRE(places::move_session(f.db, first, shop, shop, shop));
     CHECK(f.sessions_at(f.shop) == 2);
+    CHECK(typed::lines(f.db, shop).value() ==
+          std::vector<std::string>{"a line of gone-1", "a line of shop"});
 }

@@ -1,7 +1,7 @@
 #pragma once
 
-// Where a symbol is defined (`grep {def}` and `grep {refs}`, contracts § 3): each file git tracks or
-// does not ignore is read, and a per-language table of definition patterns (no parser, no
+// Where a symbol is defined (`grep {def}` and `grep {refs}`, contracts § 3): each file git tracks
+// or does not ignore is read, and a per-language table of definition patterns (no parser, no
 // dependency) judges the lines that hold the name. Nothing is kept from one lookup to the next, so
 // an edit, a checkout or a new file is seen at once and a big repository costs no memory.
 

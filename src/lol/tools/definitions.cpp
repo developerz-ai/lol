@@ -237,7 +237,8 @@ void defined_in(const Source& source, std::string_view last, std::vector<Hit>& o
         }
         at += found;
         const auto end = at + last.size();
-        if (word && ((at > 0 && in_word(text[at - 1])) || (end < text.size() && in_word(text[end])))) {
+        if (word &&
+            ((at > 0 && in_word(text[at - 1])) || (end < text.size() && in_word(text[end])))) {
             at = end;
             continue;
         }
@@ -383,10 +384,8 @@ bool name_matches(std::string_view def, std::string_view query) {
     return false;
 }
 
-asio::awaitable<std::expected<Sources, std::string>>
-sources_of(const search::GrepQuery& q,
-           const std::optional<std::filesystem::path>& repo,
-           const Ctx& ctx) {
+asio::awaitable<std::expected<Sources, std::string>> sources_of(
+    const search::GrepQuery& q, const std::optional<std::filesystem::path>& repo, const Ctx& ctx) {
     if (repo) {
         // A search below the top reads no more than that; one that is spelled through a link, all.
         auto listed = co_await gitq::working_files(

@@ -3972,7 +3972,7 @@ TEST_CASE("loop: a request with more bytes than its host takes goes on without i
     // Failure first: the ninth picture of 4 MB met Anthropic's limit of 32 MB, and the run ended.
     Rig rig;
     rig.provider.known = {.window = 1'000'000, .max_output = 32'000, .images = true};
-    SizeCap host{.most = 8 * 4000, .shots = 12};
+    SizeCap host{.most = 32'000, .shots = 12};
     rig.provider.respond([&host](const auto& req) { return host(req); });
     Camera camera(4000);
     Messages history;

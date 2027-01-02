@@ -540,8 +540,8 @@ TEST_CASE("maintenance: a stop between two steps keeps what went back, and the r
     CHECK(report.back().error.transform([](const Error& e) { return e.code; }) ==
           std::optional{Code::interrupted});
     const auto left = f.db.raw().execAndGet("PRAGMA freelist_count").getInt64();
-    CHECK(left > 300);
-    CHECK(left < 500);
+    CHECK(left > 100);
+    CHECK(left < 400); // one step went back
     CHECK(small.run().back().summary.starts_with("checkpointed, gave back"));
     CHECK(f.db.raw().execAndGet("PRAGMA freelist_count").getInt64() == 0);
 }

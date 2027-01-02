@@ -49,9 +49,6 @@ struct Request {
     // Whoever spawned the agent chose `reasoning` (`task {thinking}`), off included: no default
     // by tier and role replaces it.
     bool reasoning_chosen = false;
-    // The levels the model list says this model takes; empty: it does not say. The router sets it
-    // per target.
-    std::vector<Reasoning> efforts{};
     // lol chose the model, the user did not name it: only hosts that do not keep what is sent.
     // OpenRouter can be asked for that; no other gateway lol knows can.
     bool deny_data_collection = false;
@@ -72,6 +69,9 @@ struct Request {
     // How the model list says this model takes thinking (Anthropic format); the router sets it per
     // target. Unset: a form learned from a 400, else the model's name decides.
     std::optional<ThinkingForm> thinking_form{};
+    // The levels the model list says this model takes; empty: it does not say. The router sets it
+    // per target.
+    std::vector<Reasoning> efforts{};
     // What `model` is where a gateway says so and the id does not (ModelInfo::stands_for): which
     // quirks, cache marks and thinking it takes goes by this name. The router sets it per target.
     std::string stands_for{};

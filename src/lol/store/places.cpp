@@ -181,8 +181,11 @@ Result<std::vector<Session>> sessions_of_gone(Db& db, std::size_t limit) {
     return out;
 }
 
-Result<void>
-move_session(Db& db, std::int64_t id, std::string_view scope, std::string_view repo_root) {
+Result<void> move_session(Db& db,
+                          std::int64_t id,
+                          std::string_view scope,
+                          std::string_view repo_root,
+                          std::string_view typed_repo) {
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -193,6 +196,10 @@ move_session(Db& db, std::int64_t id, std::string_view scope, std::string_view r
         q->bind(2, std::string{repo_root});
         q->bind(3, id);
         q->exec();
+        auto typed = db.stmt("UPDATE typed SET repo = ? WHERE session_id = ?");
+        typed->bind(1, std::string{typed_repo});
+        typed->bind(2, id);
+        typed->exec();
     });
     return moved ? txn->commit() : moved;
 }

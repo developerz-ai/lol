@@ -462,15 +462,17 @@ TEST_CASE("web look: a second look under the same call id leaves the first one's
     const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
     test::ToolHarness h;
     h.agent.name = "main";
+
     struct Seen {
         std::filesystem::path picture;
         std::string profile;
     };
+
     const auto look = [&] {
         h.calls = 0;
-        const auto r = h.call(
-            tools::web_tool(),
-            boost::json::parse(R"({"urls":["a.example"],"look":"desktop"})").as_object());
+        const auto r =
+            h.call(tools::web_tool(),
+                   boost::json::parse(R"({"urls":["a.example"],"look":"desktop"})").as_object());
         const auto line_after = [](const std::string& text, std::string_view word) {
             const auto at = text.find(word);
             REQUIRE(at != std::string::npos);
