@@ -493,7 +493,13 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   }
   if (has('bench')) {
     needTools(SCRIPT, ['python3']);
-    await c.steps.step('bench selftest', ['bench/selftest'], { cwd: c.root, heavy: true });
+    // It compiles the harness, which a box's own c++ (GCC 13 on Ubuntu 24.04) is too old for.
+    if (!cxxStages) cxx = await needCxx(c.run, SCRIPT, c.env);
+    await c.steps.step('bench selftest', ['bench/selftest'], {
+      cwd: c.root,
+      env: { CXX: cxx.cxx },
+      heavy: true,
+    });
     await c.steps.step('eval harness', ['bun', 'scripts/eval-tests.ts'], {
       cwd: c.root,
       env: await holds.testEnv(),
