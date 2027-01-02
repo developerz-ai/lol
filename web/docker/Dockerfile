@@ -51,4 +51,4 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=3 CMD \
 
 # By number: a kubelet can check that it is not root.
 USER 1000:1000
-ENTRYPOINT ["bun", "apps/web/server.ts"]
+CMD ["bun", "apps/web/server.ts"]
